@@ -1,6 +1,6 @@
 # 本机开发环境
 
-检查日期：2026-11-26。本文件记录当前工作区机器的观察结果，不自动更新全局环境。
+检查日期：2026-11-27。本文件记录当前工作区机器的观察结果，不自动更新全局环境。
 
 ## 已发现
 
@@ -11,12 +11,12 @@
 | Node.js / npm | 24.15.0 / 11.15.0 | 本机 Gateway 原型与测试 |
 | Rust / Cargo | 1.97.1 | 候选；未安装依赖或构建生产 Gateway |
 | Python | 3.14.3 | 已用于 pyOCD/自动化兼容检查 |
-| CMake / Ninja | 4.3.2 / 1.13.2 | 可供原生固件构建使用 |
+| CMake / Ninja | 系统版 4.3.2 / 1.13.2；IDF 注册版 4.0.3 / 1.12.1 | C5 由 IDF 环境选择注册版 |
 | Go | 未发现 | Rust/Go 比较前再补充 |
-| ESP-IDF / `idf.py` | v6.1.1 已安装；新 PowerShell 默认未激活 | 通过 `firmware/probe-c5/tools/build.ps1` 激活并构建 |
-| OpenOCD / ARM GNU 工具链 | 未发现 | 真实烧录/调试未验证 |
+| ESP-IDF / `idf.py` | v6.1.1 已安装；新 PowerShell 默认未激活 | `firmware/probe-c5/tools/build.ps1` 已成功激活并构建 |
+| ESP-IDF OpenOCD / ARM GNU 工具链 | OpenOCD ESP32 v0.12.0 已注册；ARM GNU 未发现 | 目标 MCU 调试尚未验证 |
 
-CPU/RAM 查询在当前受限会话失败，且未发现可枚举的串口设备；不填推测值。官方当前 Node 24 LTS 最新补丁为 24.22.3；本机 24.15.0 能运行原型测试，但版本落后。建议下一次本机工具更新时只更新 Node 24 LTS，不需要同时安装 Node 26。
+CPU/RAM 查询在当前会话失败，不填推测值。串口当前枚举到 COM7 CH343 和 COM8 USB 串行设备；esptool 已确认 COM7 为 ESP32-C5HF4 rev1.0、4 MiB。官方当前 Node 24 LTS 最新补丁为 24.22.3；本机 24.15.0 能运行原型测试，但版本落后。建议下一次本机工具更新时只更新 Node 24 LTS，不需要同时安装 Node 26。
 
 ## 增补（2026-11-26）
 
@@ -24,7 +24,7 @@ ESP-IDF v6.1.1 安装在 `D:\esp-idf\v6.1.1\esp-idf`。新 shell 默认没有激
 
 ## 增补（2026-11-27）
 
-本次 `export.ps1` 未识别已安装工具的注册信息并中止。C5 现有 `firmware/probe-c5/build` 配置仍绑定 ESP-IDF v6.1.1；使用该配置运行 `cmake --build build` 已构建通过。此结果不验证新 PowerShell 的 IDF 激活或全新配置。不要因注册识别失败重复安装 SDK；源码构建和硬件验收以 C5 [验收记录](../../firmware/probe-c5/docs/validation.md) 为准。
+本轮 `idf.py` 直接调用因未完整激活环境而先后选中不完整 Python 环境、缺少 IDF 版本变量和编译器 PATH；未执行烧录。随后 `firmware/probe-c5/tools/build.ps1` 正常激活 ESP-IDF v6.1.1、Python 依赖和注册工具，全量构建通过；`idf_tools.py list` 也确认工具版本已注册，不需要重装 SDK。当前标准构建结果和 COM7 运行证据见 C5 [验收记录](../../firmware/probe-c5/docs/validation.md)。
 
 ## 当前可执行
 
