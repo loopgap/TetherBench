@@ -13,12 +13,13 @@
 
 ## 当前未解决的阻塞
 
-- 本机没有 Go、OpenOCD 或 STM32 硬件工具链；ESP-IDF v6.1.1 已安装并完成 C5 构建。
+- 尚无可用于 STM32F405 真机闭环的已验证目标工具链和板卡；ESP-IDF v6.1.1 已安装。此前 OpenOCD 解析器冒烟测试不等于真实探针或 STM32 调试验收。
 - 没有确认具体 C5/P4 板卡和电气设计，不能给出引脚、SWD 时钟或 USB High-Speed 声明。
-- `gh auth status` 为 401；仓库权限、分支保护、Draft PR 和 CODEOWNERS 责任人均未验证，因而不推送远端。
-- 外接 MCU OTA 已有目标端签名双槽契约和 C5 只读 HELLO 查询（RPC 39，UART/SPI）；更新 RPC 40..45、C5 持久资源锁、STM32F405 目标 bootloader、升级密钥保护和板级启动/Flash 布局仍待实现及硬件验证。
+- 当前本机 `gh` 身份已核对为 `loopgap`；`main` 有本地提交尚未发布。只有相应验收完成后才推送。
+- C5 外接 MCU OTA RPC 39..45、manifest 预检、UART/SPI 转发和持久恢复锁已实现并有主机替身测试；目标 MCU bootloader、升级密钥保护、板级启动/Flash 布局以及目标 UART/SPI 实测仍未实现或验证。
+- COM7 上的 `main` 固件已烧录并启动；Windows 热点可关联但只协商到 802.11n/he:0，固件按契约拒绝该链路。两台 C5 以一台 SoftAP、一台 STA 完成 WPA3/802.11ax HE20 关联和 DHCP；Gateway TLS RPC、UDP 发现、双端切频协商及目标 MCU 板卡仍待验收。
 
-下一项最小工作：实现并主机验证 C5 外接 MCU OTA RPC 40..45 与掉电恢复锁，再用 COM7 和已确认的目标板验证 UART/SPI 更新、双槽试启动、回滚和恢复；完成固件硬件闭环后再推进无线控制台。
+下一项：借助已建立的 C5 HE20 AP/STA 链路完成 UDP 发现、证书固定 TLS、租约及状态 RPC 实测；再接入已确认型号的 STM32 目标验证 SWD 和 UART/SPI OTA/掉电恢复。C5 RPC 40..45 已有主机实现与回归，不再列为待编码事项。
 
 ## 后续 TODO
 
