@@ -20,7 +20,11 @@ CPU/RAM 查询在当前受限会话失败，且未发现可枚举的串口设备
 
 ## 增补（2026-11-26）
 
-ESP-IDF v6.1.1 安装在 `D:\esp-idf\v6.1.1\esp-idf`。新 shell 默认没有激活环境，直接调用 `idf.py` 不可用。运行 `firmware/probe-c5/tools/build.ps1` 会激活对应工具链；2026-11-26 复跑构建通过，最新镜像 0x11e4b0 字节。详见 C5 [验收记录](../../firmware/probe-c5/docs/validation.md)。
+ESP-IDF v6.1.1 安装在 `D:\esp-idf\v6.1.1\esp-idf`。新 shell 默认没有激活环境，直接调用 `idf.py` 不可用。2026-11-26，`firmware/probe-c5/tools/build.ps1` 成功激活并构建，镜像为 0x11e4b0 字节。详见 C5 [验收记录](../../firmware/probe-c5/docs/validation.md)。
+
+## 增补（2026-11-27）
+
+本次 `export.ps1` 未识别已安装工具的注册信息并中止。C5 现有 `firmware/probe-c5/build` 配置仍绑定 ESP-IDF v6.1.1；使用该配置运行 `cmake --build build` 已构建通过。此结果不验证新 PowerShell 的 IDF 激活或全新配置。不要因注册识别失败重复安装 SDK；源码构建和硬件验收以 C5 [验收记录](../../firmware/probe-c5/docs/validation.md) 为准。
 
 ## 当前可执行
 
