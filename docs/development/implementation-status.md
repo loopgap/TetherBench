@@ -8,7 +8,7 @@
 |---|---|---|
 | C5 共享实现 | 独立 IDF 工程、TLS RPC、租约、GPIO 总线、CMSIS-DAP、签名双槽 OTA、扫描与双频状态机 | 主机核心/OTA/DAP 回归及 ESP-IDF 6.1.1 构建通过；外接 MCU OTA C5 转发状态机已实现。AP/STA 协商、目标 MCU bootloader 和硬件回滚仍未验收 |
 | C5 真机验收 | COM7/COM8 备份、烧录启动、热点、发现、认证、故障输入、更新续传与回滚 | `main` 固件已在 COM7 写入并通过 esptool 校验；串口确认 ESP-IDF 6.1.1、双槽分区、TLS RPC 443 和 UDP 4440 启动。Windows 热点连接取得 IP，但实际为 802.11n/he:0，固件按契约拒绝并退避；TLS RPC、发现、目标总线与 OTA 仍待端到端验收 |
-| main 交付 | 契约与源码归档，适用检查通过，loopgap 推送 | 本地分层提交和完整验收仍待完成；Windows 热点不提供所需 HE20，目标 MCU 电气与 bootloader 验收未完成 |
+| main 交付 | 契约与源码归档，适用检查通过，loopgap 推送 | 当前分层改动已提交，工作树干净；完整验收未完成，Windows 热点不提供所需 HE20，目标 MCU 电气与 bootloader 验收未完成，因此暂不推送 |
 | 全链路验收 | 多设备隔离、后端互操作、错误恢复、资源预算及真机数据 | 待执行 |
 
 C5 专属文档和测试放在 firmware/probe-c5/；contracts/ 保留跨工程接口入口。编译目录、Flash 备份、证书私钥和本机凭据不提交。
