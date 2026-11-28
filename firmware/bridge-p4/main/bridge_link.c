@@ -4,16 +4,25 @@
 #include "driver/spi_master.h"
 #include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <string.h>
 
 static spi_device_handle_t device;
 static bool bus_initialized;
 static bool started;
+static SemaphoreHandle_t ready_signal;
+static bool irq_handler_installed, isr_service_owned, ready_reserved;
 static DMA_ATTR uint8_t tx_wire[TB_BRIDGE_LINK_TRANSACTION_BYTES];
 static DMA_ATTR uint8_t rx_wire[TB_BRIDGE_LINK_TRANSACTION_BYTES];
 
-#define TB_BRIDGE_LINK_RESET_HOLD_MS 10u
+static void IRAM_ATTR ready_interrupt(void *context)
+{
+    (void)context;
+    BaseType_t awakened = pdFALSE;
+    xSemaphoreGiveFromISR(ready_signal, &awakened);
+    if (awakened) portYIELD_FROM_ISR();
+}
 
 static bool gpio_ok(esp_err_t err)
 {
@@ -27,13 +36,9 @@ static void force_safe_pins(void)
     (void)gpio_set_level(GPIO_NUM_19, 1);
     (void)gpio_set_direction(GPIO_NUM_19, GPIO_MODE_OUTPUT);
 
-    (void)gpio_reset_pin(GPIO_NUM_21);
-    (void)gpio_set_level(GPIO_NUM_21, 0);
-    (void)gpio_set_direction(GPIO_NUM_21, GPIO_MODE_OUTPUT_OD);
-
     (void)gpio_reset_pin(GPIO_NUM_20);
     (void)gpio_set_direction(GPIO_NUM_20, GPIO_MODE_INPUT);
-    (void)gpio_set_pull_mode(GPIO_NUM_20, GPIO_FLOATING);
+    (void)gpio_set_pull_mode(GPIO_NUM_20, GPIO_PULLDOWN_ONLY);
     (void)gpio_reset_pin(GPIO_NUM_16);
     (void)gpio_reset_pin(GPIO_NUM_17);
     (void)gpio_reset_pin(GPIO_NUM_18);
@@ -52,17 +57,27 @@ static bool configure_safe_pins(void)
 
     ok = gpio_ok(gpio_reset_pin(GPIO_NUM_20)) && ok;
     ok = gpio_ok(gpio_set_direction(GPIO_NUM_20, GPIO_MODE_INPUT)) && ok;
-    ok = gpio_ok(gpio_set_pull_mode(GPIO_NUM_20, GPIO_FLOATING)) && ok;
-
-    ok = gpio_ok(gpio_reset_pin(GPIO_NUM_21)) && ok;
-    ok = gpio_ok(gpio_set_level(GPIO_NUM_21, 0)) && ok;
-    ok = gpio_ok(gpio_set_direction(GPIO_NUM_21, GPIO_MODE_OUTPUT_OD)) && ok;
+    /* Keep the active-high ready signal low when the C5 is disconnected. */
+    ok = gpio_ok(gpio_set_pull_mode(GPIO_NUM_20, GPIO_PULLDOWN_ONLY)) && ok;
     return ok;
 }
 
 static void release_resources(void)
 {
     started = false;
+    ready_reserved = false;
+    if (irq_handler_installed) {
+        (void)gpio_isr_handler_remove(GPIO_NUM_20);
+        irq_handler_installed = false;
+    }
+    if (isr_service_owned) {
+        (void)gpio_uninstall_isr_service();
+        isr_service_owned = false;
+    }
+    if (ready_signal) {
+        vSemaphoreDelete(ready_signal);
+        ready_signal = NULL;
+    }
     if (device) {
         (void)spi_bus_remove_device(device);
         device = NULL;
@@ -82,8 +97,6 @@ bool tb_bridge_link_init(void)
         return false;
     }
 
-    /* Keep C5 held in reset while the P4 SPI bus and CS route are installed. */
-    vTaskDelay(pdMS_TO_TICKS(TB_BRIDGE_LINK_RESET_HOLD_MS));
     spi_bus_config_t bus = {
         .mosi_io_num = TB_BRIDGE_LINK_MOSI_GPIO,
         .miso_io_num = TB_BRIDGE_LINK_MISO_GPIO,
@@ -108,16 +121,33 @@ bool tb_bridge_link_init(void)
         release_resources();
         return false;
     }
-    /* CS must be high before the reset line is released. */
-    if (gpio_set_level(GPIO_NUM_19, 1) != ESP_OK || gpio_set_level(GPIO_NUM_21, 1) != ESP_OK) {
+    if (gpio_set_level(GPIO_NUM_19, 1) != ESP_OK) {
         release_resources();
         return false;
     }
-    vTaskDelay(pdMS_TO_TICKS(1));
-    if (gpio_get_level(GPIO_NUM_19) != 1 || gpio_get_level(GPIO_NUM_21) != 1) {
+    if (gpio_get_level(GPIO_NUM_19) != 1) {
         release_resources();
         return false;
     }
+    ready_signal = xSemaphoreCreateBinary();
+    if (!ready_signal) {
+        release_resources();
+        return false;
+    }
+    esp_err_t isr_status = gpio_install_isr_service(0);
+    if (isr_status != ESP_OK && isr_status != ESP_ERR_INVALID_STATE) {
+        release_resources();
+        return false;
+    }
+    isr_service_owned = isr_status == ESP_OK;
+    if (gpio_set_intr_type(GPIO_NUM_20, GPIO_INTR_POSEDGE) != ESP_OK ||
+        gpio_isr_handler_add(GPIO_NUM_20, ready_interrupt, NULL) != ESP_OK) {
+        release_resources();
+        return false;
+    }
+    irq_handler_installed = true;
+    /* A C5 already waiting at startup has no new rising edge to deliver. */
+    if (gpio_get_level(GPIO_NUM_20) == 1) (void)xSemaphoreGive(ready_signal);
     started = true;
     return true;
 }
@@ -129,15 +159,34 @@ void tb_bridge_link_stop(void)
 
 bool tb_bridge_link_is_online(void)
 {
-    return started && device && gpio_get_level(GPIO_NUM_19) == 1 && gpio_get_level(GPIO_NUM_21) == 1 &&
-           gpio_get_level(GPIO_NUM_20) == 1;
+    return started && device && gpio_get_level(GPIO_NUM_19) == 1 && gpio_get_level(GPIO_NUM_20) == 1;
+}
+
+bool tb_bridge_link_wait_ready(uint32_t timeout_ms)
+{
+    if (!started || !device || !ready_signal || !timeout_ms || timeout_ms > 10000u)
+        return false;
+    if (ready_reserved && gpio_get_level(GPIO_NUM_20) == 1)
+        return gpio_get_level(GPIO_NUM_19) == 1;
+    ready_reserved = false;
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    for (;;) {
+        TickType_t now = xTaskGetTickCount();
+        if ((int32_t)(now - deadline) >= 0 ||
+            xSemaphoreTake(ready_signal, deadline - now) != pdTRUE) return false;
+        if (gpio_get_level(GPIO_NUM_20) == 1) {
+            ready_reserved = true;
+            return gpio_get_level(GPIO_NUM_19) == 1;
+        }
+    }
 }
 
 bool tb_bridge_link_transfer(const uint8_t tx[TB_BRIDGE_LINK_TRANSACTION_BYTES],
                              uint8_t rx[TB_BRIDGE_LINK_TRANSACTION_BYTES])
 {
-    if (!tx || !rx || !started || !device) return false;
-    if (gpio_get_level(GPIO_NUM_19) != 1 || gpio_get_level(GPIO_NUM_21) != 1) {
+    if (!tx || !rx || !started || !device || !ready_reserved) return false;
+    ready_reserved = false;
+    if (gpio_get_level(GPIO_NUM_19) != 1) {
         release_resources();
         return false;
     }

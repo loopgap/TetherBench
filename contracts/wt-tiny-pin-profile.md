@@ -1,6 +1,6 @@
 # Wireless-Tag Tiny 板级引脚配置
 
-状态：**暂定板级配置，用户已确认 C5 与 P4 均为启明云端（Wireless-Tag）TINY；已由官方资料交叉核对，尚未完成本机示波器/逻辑分析仪和 P4↔C5 实机事务验证**。
+状态：**暂定板级配置，用户已确认 C5 与 P4 均为启明云端（Wireless-Tag）TINY；已由官方资料交叉核对。2026-11-29 已通过 P4↔C5 实机 RPC、双 C5 无线 DAP INFO 和 pyOCD INFO；尚无示波器/逻辑分析仪电气测量或目标 SWD 证据**。
 
 这份配置只描述启明云端（Wireless-Tag）TINY 开发板的物理引脚和建议信号角色。它不把 COM 号、芯片 GPIO 数量或模拟器结果当作接线依据。跨工程实现必须先选择本文件中的 profile，再由设备自身执行资源和冲突校验。
 
@@ -27,7 +27,7 @@ GPIO6 接板载 RGB，GPIO25/26/27/28 和 GPIO7 属于启动相关或板级保�
 
 ## P4↔C5 高速互连 profile
 
-profile 名称：`wt-tiny-p4-c5-spi-v1`。P4 是 SPI master，C5 是 SPI slave；C5 端需要先完成 SPI slave 适配，当前 C5 的目标 MCU SPI BUS 驱动是 master，不能把现有 BUS 实现误报成已支持该互连。
+profile 名称：`wt-tiny-p4-c5-spi-v1`。P4 是 SPI master，AP C5 运行独立 SPI slave 服务；该互连与 C5 面向目标 MCU 的 SPI master BUS 是两条独立总线，不能混为一谈。C5 slave dispatcher 与 P4 TBLK codec 已有主机回归测试，P4 PING、AP-local 和 STA-peer RPC 已通过实机检查，具体轮次和限制见 P4 验证记录。
 
 P4 使用左排针前 6 个 GPIO，C5 使用上表标出的实际排针位置：
 
@@ -38,10 +38,9 @@ P4 使用左排针前 6 个 GPIO，C5 使用上表标出的实际排针位置：
 | `SPI_MISO` | GPIO18 / 左3 | GPIO8 / 右8 | C5 → P4 | C5 未选中时高阻 |
 | `SPI_CS_N` | GPIO19 / 左4 | GPIO9 / 右7 | P4 → C5 | 复位和上电阶段保持高电平 |
 | `C5_IRQ` | GPIO20 / 左5 | GPIO24 / 右5 | C5 → P4 | 推挽输出，未就绪时保持低电平 |
-| `C5_RESET_N` | GPIO21 / 左6 | `EN` / 左11 | P4 → C5 | P4 只能开漏拉低，释放依靠 C5 板上上拉 |
 | `GND` | 左9 | 左12/13/14 或右15 | — | 必须共地 |
 
-两块板分别用 USB 供电，不把两个 3.3 V 稳压输出直接并联。逻辑电平均应为 3.3 V；如需要电平参考，使用受控的 VTREF 测试点而不是反向灌电。初次接线使用 8 MHz SPI，确认片选、IRQ、复位和错误率后再提升到 20 MHz 以内；短线并在 P4 的 SCLK/MOSI/CS 源端预留 22–47 Ω 串联电阻位置。
+GPIO21/EN 不连接。P4 固件不得驱动 GPIO21，也不得依靠 P4 复位 C5；P4 可重建自身 SPI 外设，C5 按事务所有权保留 DMA 和引脚、拒绝坏帧并继续服务。两块板分别用 USB 供电，不把两个 3.3 V 稳压输出直接并联。逻辑电平均应为 3.3 V；如需要电平参考，使用受控的 VTREF 测试点而不是反向灌电。初次接线使用 8 MHz SPI，确认片选、IRQ 和错误率后再评估更高频率；短线并在 P4 的 SCLK/MOSI/CS 源端预留 22–47 Ω 串联电阻位置。
 
 P4 左排针 GPIO16–21 在官方板级表中是普通 0V/3.3V GPIO。P4 的 GPIO37/38（UART0/strap）、GPIO2–5（JTAG）、GPIO7/8（CSI/触摸 I2C）、GPIO26/27（DSI）、GPIO35/51（按键/RGB）和 GPIO39–44（SDMMC/LDO_VO4）不用于本 profile。
 
@@ -67,5 +66,5 @@ C5 的 3V3 不是目标 MCU 供电承诺；目标板必须有自己的受控电�
 
 1. 先断电，按排针丝印和本表的 GPIO 编号逐根核对；不要用“左第几脚”跨板盲接。
 2. 两板单独供电后先测信号空闲电平和 GND 连通性；任何 GPIO 不得接 5 V。
-3. 上电复位时 P4 的 GPIO16–21 必须为高阻或安全电平，尤其是 `SPI_CS_N` 保持高、`C5_RESET_N` 只能开漏拉低。
+3. 上电时 P4 的 GPIO16–20 保持安全电平，尤其是 `SPI_CS_N` 保持高；GPIO21/EN 不接线且不由固件配置。
 4. 未完成 P4 变体确认、C5↔P4 SPI slave 适配和实机帧错误率测试前，控制台只能显示“暂定 profile”，不能显示“高速 DAP 已验证”。

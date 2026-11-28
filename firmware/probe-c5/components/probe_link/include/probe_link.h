@@ -1,7 +1,7 @@
 #pragma once
 
 #include "esp_err.h"
-#include "probe_core.h"
+#include "tb_link.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,18 +28,26 @@ struct tb_probe_link_config
 
 /* A disabled configuration leaves SPI and all link pins untouched. */
 esp_err_t tb_probe_link_init(const struct tb_probe_link_config *config);
+/* Refuse to release SPI or pins while a queued transaction still owns DMA. */
 esp_err_t tb_probe_link_stop(void);
+/* Active means this component reserves SPI2 and its pins, including on errors. */
 bool tb_probe_link_active(void);
 enum tb_probe_link_profile tb_probe_link_get_profile(void);
 bool tb_probe_link_uses_gpio(int gpio);
 
 /*
- * Send one fixed-size response and receive one fixed-size request. The caller owns
- * request_payload; frame data points at that buffer only after a successful call.
- * A NULL response sends a zero-filled first response.
+ * Send one fixed-size response and receive one fixed-size request. Responses are
+ * pipelined by one SPI transaction: response is clocked while the P4 sends the
+ * next request. A NULL response sends a zero-filled first transaction.
+ *
+ * One task must own xfer/stop. TIMEOUT leaves the response unconsumed, including
+ * a completed short transaction; keep the same response for the next call.
+ * INVALID rejects a full-size frame without dispatching it. IO never releases
+ * the component's SPI/pin reservation. If completion ownership is uncertain,
+ * later calls only collect the original descriptor; DMA buffers remain intact.
  */
-enum tb_status tb_probe_link_xfer(const struct tb_target_frame *response, struct tb_target_frame *request,
-                                  uint8_t request_payload[TB_TARGET_PAYLOAD_MAX], uint32_t timeout_ms);
+enum tb_link_status tb_probe_link_xfer(const struct tb_link_frame *response, struct tb_link_frame *request,
+                                       uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

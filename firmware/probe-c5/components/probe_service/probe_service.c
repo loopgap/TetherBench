@@ -4,6 +4,7 @@
 #include "probe_io.h"
 #include "probe_ota.h"
 #include "probe_link.h"
+#include "probe_link_service.h"
 #include "probe_target_ota.h"
 #include "probe_wifi.h"
 #include "device_config.h"
@@ -14,10 +15,24 @@
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#if TB_PEER_ENABLED
+#if !CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE
+#error "C5 peer certificate pinning requires CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE"
+#endif
+#include "esp_tls.h"
+#include "esp_wifi.h"
+#include "esp_wifi_ap_get_sta_list.h"
+#include "lwip/sockets.h"
+#include "mbedtls/ssl.h"
+#include "mbedtls/x509_crt.h"
+#include <stdlib.h>
+#include <strings.h>
+#include <sys/time.h>
+#endif
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "lwip/sockets.h"
 #include "psa/crypto.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -38,6 +53,7 @@ static uint8_t response_buffer[TB_HEADER_SIZE + TB_MAX_PAYLOAD];
 static uint8_t previous_request[TB_HEADER_SIZE + TB_MAX_PAYLOAD], previous_response[TB_HEADER_SIZE + TB_MAX_PAYLOAD];
 static size_t previous_size, previous_response_size;
 static uint64_t previous_at;
+static struct tb_link_service link_service;
 static void release_service_mutexes(void)
 {
     if (rpc_mutex) {
@@ -410,6 +426,45 @@ static bool authorized(httpd_req_t *request)
         difference |= (uint8_t)value[7 + i] ^ TB_AUTH_TOKEN[i];
     return difference == 0;
 }
+
+/* rpc_mutex is held by the caller for the complete request and response lifetime. */
+static enum tb_status execute_rpc_serialized(size_t received, size_t *response_size)
+{
+    struct tb_frame frame;
+    if (!response_size || tb_decode(request_buffer, received, &frame) != TB_OK)
+        return TB_INVALID;
+    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(500)) != pdTRUE)
+        return TB_BUSY;
+
+    uint64_t now = now_ms();
+    reap(now);
+    if (previous_size == received && now - previous_at < 60000 && !memcmp(previous_request, request_buffer, received)) {
+        memcpy(response_buffer, previous_response, previous_response_size);
+        *response_size = previous_response_size;
+    } else if (previous_size && now - previous_at < 60000 && frame.request == tb_u32(previous_request + 8) &&
+               frame.op == previous_request[5] && frame.lease == tb_u64(previous_request + 16)) {
+        *response_size = tb_encode(response_buffer, &frame, TB_CONFLICT, 0);
+    } else {
+        size_t size = 0;
+        enum tb_status status = dispatch(&frame, response_buffer + TB_HEADER_SIZE, &size, now);
+        *response_size = tb_encode(response_buffer, &frame, status, size);
+        if (!*response_size) {
+            xSemaphoreGive(mutex);
+            return TB_IO;
+        }
+        if (status == TB_OK && frame.op != TB_INFO && frame.op != TB_CONFIG && frame.op != TB_OTA_STATUS &&
+            frame.op != TB_WIFI_SCAN && frame.op != TB_TARGET_INFO && frame.op != TB_TARGET_OTA_STATUS) {
+            memcpy(previous_request, request_buffer, received);
+            previous_size = received;
+            memcpy(previous_response, response_buffer, *response_size);
+            previous_response_size = *response_size;
+            previous_at = now;
+        }
+    }
+    xSemaphoreGive(mutex);
+    return *response_size ? TB_OK : TB_IO;
+}
+
 static esp_err_t rpc(httpd_req_t *request)
 {
     if (!authorized(request)) {
@@ -445,45 +500,477 @@ static esp_err_t rpc(httpd_req_t *request)
         }
         received += (size_t)count;
     }
-    struct tb_frame frame;
-    if (tb_decode(request_buffer, received, &frame) != TB_OK) {
+    size_t response_size = 0;
+    if (execute_rpc_serialized(received, &response_size) != TB_OK) {
         xSemaphoreGive(rpc_mutex);
         httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid frame");
         return ESP_FAIL;
     }
-    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
-        xSemaphoreGive(rpc_mutex);
-        return ESP_FAIL;
-    }
-    uint64_t now = now_ms();
-    reap(now);
-    size_t response_size;
-    if (previous_size == received && now - previous_at < 60000 && !memcmp(previous_request, request_buffer, received)) {
-        memcpy(response_buffer, previous_response, previous_response_size);
-        response_size = previous_response_size;
-    } else if (previous_size && now - previous_at < 60000 && frame.request == tb_u32(previous_request + 8) &&
-               frame.op == previous_request[5] && frame.lease == tb_u64(previous_request + 16)) {
-        response_size = tb_encode(response_buffer, &frame, TB_CONFLICT, 0);
-    } else {
-        size_t size = 0;
-        enum tb_status status = dispatch(&frame, response_buffer + TB_HEADER_SIZE, &size, now);
-        response_size = tb_encode(response_buffer, &frame, status, size);
-        if (status == TB_OK && frame.op != TB_INFO && frame.op != TB_CONFIG && frame.op != TB_OTA_STATUS &&
-            frame.op != TB_WIFI_SCAN && frame.op != TB_TARGET_INFO && frame.op != TB_TARGET_OTA_STATUS) {
-            memcpy(previous_request, request_buffer, received);
-            previous_size = received;
-            memcpy(previous_response, response_buffer, response_size);
-            previous_response_size = response_size;
-            previous_at = now;
-        }
-    }
-    xSemaphoreGive(mutex);
     httpd_resp_set_type(request, "application/octet-stream");
     httpd_resp_set_hdr(request, "Cache-Control", "no-store");
     esp_err_t result = httpd_resp_send(request, (const char *)response_buffer, response_size);
     xSemaphoreGive(rpc_mutex);
     return result;
 }
+
+#define TB_LINK_SPI_TIMEOUT_MS 100u
+
+#if TB_PEER_ENABLED
+#define TB_PEER_HTTP_HEADER_MAX 1024u
+#define TB_PEER_IDLE_TIMEOUT_MS 15000u
+#define TB_PEER_HOST_CHECK_MS 1000u
+
+static uint8_t peer_http_request[640];
+static uint8_t peer_http_response[TB_PEER_HTTP_HEADER_MAX + TB_HEADER_SIZE + TB_MAX_PAYLOAD];
+/* Only link_service_task may use or release this authenticated connection. */
+static struct
+{
+    esp_tls_t *tls;
+    int socket_fd;
+    char host[254];
+    uint64_t last_used;
+    uint64_t checked_at;
+} peer_connection = {.socket_fd = -1};
+
+static void peer_connection_close(void)
+{
+    if (peer_connection.tls)
+        (void)esp_tls_conn_destroy(peer_connection.tls);
+    memset(&peer_connection, 0, sizeof(peer_connection));
+    peer_connection.socket_fd = -1;
+}
+
+static bool set_socket_timeout(int socket_fd, uint64_t deadline)
+{
+    uint64_t now = now_ms();
+    if (now >= deadline)
+        return false;
+    uint64_t remaining_ms = deadline - now;
+    struct timeval timeout = {.tv_sec = (time_t)(remaining_ms / 1000),
+                              .tv_usec = (suseconds_t)((remaining_ms % 1000) * 1000)};
+    return setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+           setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+}
+
+static bool peer_write_all(esp_tls_t *tls, int socket_fd, uint64_t deadline, const uint8_t *data, size_t size)
+{
+    size_t sent = 0;
+    while (sent < size) {
+        if (!set_socket_timeout(socket_fd, deadline))
+            return false;
+        ssize_t count = esp_tls_conn_write(tls, data + sent, size - sent);
+        if (count <= 0)
+            return false;
+        sent += (size_t)count;
+    }
+    return true;
+}
+
+static ssize_t peer_read_some(esp_tls_t *tls, int socket_fd, uint64_t deadline, uint8_t *data, size_t capacity)
+{
+    if (!capacity || !set_socket_timeout(socket_fd, deadline))
+        return -1;
+    return esp_tls_conn_read(tls, data, capacity);
+}
+
+static size_t peer_hosts(char hosts[4][254])
+{
+#if TB_PEER_ENABLED
+    if (strcmp(TB_PEER_HOST, "auto")) {
+        snprintf(hosts[0], 254, "%s", TB_PEER_HOST);
+        return 1;
+    }
+    if (!tb_wifi_is_ap())
+        return 0;
+    wifi_sta_list_t stations;
+    wifi_sta_mac_ip_list_t addresses;
+    if (esp_wifi_ap_get_sta_list(&stations) != ESP_OK || stations.num <= 0 || stations.num > ESP_WIFI_MAX_CONN_NUM ||
+        esp_wifi_ap_get_sta_list_with_ip(&stations, &addresses) != ESP_OK || addresses.num <= 0)
+        return 0;
+    size_t count = (size_t)(stations.num < addresses.num ? stations.num : addresses.num);
+    if (count > 4)
+        count = 4;
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!addresses.sta[i].ip.addr)
+            continue;
+        snprintf(hosts[used], 254, IPSTR, IP2STR(&addresses.sta[i].ip));
+        if (hosts[used][0])
+            used++;
+    }
+    return used;
+#else
+    (void)hosts;
+    return 0;
+#endif
+}
+
+static bool peer_host_present(char hosts[4][254], size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (!strcmp(hosts[i], peer_connection.host))
+            return true;
+    }
+    return false;
+}
+
+static void peer_connection_reap(void)
+{
+    if (!peer_connection.tls)
+        return;
+    uint64_t now = now_ms();
+    if (!tb_wifi_is_ap() || !tb_wifi_ready() || now - peer_connection.last_used >= TB_PEER_IDLE_TIMEOUT_MS) {
+        peer_connection_close();
+        return;
+    }
+    if (now - peer_connection.checked_at >= TB_PEER_HOST_CHECK_MS) {
+        char hosts[4][254] = {{0}};
+        size_t host_count = peer_hosts(hosts);
+        if (!peer_host_present(hosts, host_count))
+            peer_connection_close();
+        else
+            peer_connection.checked_at = now;
+    }
+}
+
+static bool peer_tls_identity_matches(esp_tls_t *tls)
+{
+#if TB_PEER_ENABLED
+    mbedtls_ssl_context *ssl = esp_tls_get_ssl_context(tls);
+    const mbedtls_x509_crt *certificate = ssl ? mbedtls_ssl_get_peer_cert(ssl) : NULL;
+    if (!certificate || !certificate->raw.p || !certificate->raw.len || mbedtls_ssl_get_verify_result(ssl) != 0)
+        return false;
+    uint8_t digest[32];
+    size_t digest_size = 0;
+    if (psa_hash_compute(PSA_ALG_SHA_256, certificate->raw.p, certificate->raw.len, digest, sizeof(digest),
+                         &digest_size) != PSA_SUCCESS ||
+        digest_size != sizeof(digest))
+        return false;
+    uint8_t difference = 0;
+    for (size_t i = 0; i < sizeof(digest); i++)
+        difference |= digest[i] ^ TB_PEER_CERT_SHA256[i];
+    return difference == 0;
+#else
+    (void)tls;
+    return false;
+#endif
+}
+
+static bool peer_http_token(unsigned char value)
+{
+    return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9') ||
+           (value && strchr("!#$%&'*+-.^_`|~", value));
+}
+
+static bool peer_connection_header(const char *value, bool *close)
+{
+    for (;;) {
+        while (*value == ' ' || *value == '\t')
+            value++;
+        const char *token = value;
+        while (peer_http_token((unsigned char)*value))
+            value++;
+        size_t length = (size_t)(value - token);
+        if (!length)
+            return false;
+        if (length == 5 && !strncasecmp(token, "close", 5))
+            *close = true;
+        while (*value == ' ' || *value == '\t')
+            value++;
+        if (!*value)
+            return true;
+        if (*value++ != ',')
+            return false;
+    }
+}
+
+static bool parse_peer_http_response(esp_tls_t *tls, int socket_fd, uint64_t deadline, uint8_t *body, size_t *body_size,
+                                     bool *keep_alive)
+{
+    size_t received = 0, header_end = 0;
+    const size_t capacity = sizeof(peer_http_response);
+    while (!header_end) {
+        if (received >= TB_PEER_HTTP_HEADER_MAX || received == capacity)
+            return false;
+        size_t room = TB_PEER_HTTP_HEADER_MAX - received;
+        if (room > capacity - received)
+            room = capacity - received;
+        if (room > 512)
+            room = 512;
+        ssize_t count = peer_read_some(tls, socket_fd, deadline, peer_http_response + received, room);
+        if (count <= 0)
+            return false;
+        received += (size_t)count;
+        for (size_t i = 3; i < received; i++) {
+            if (!memcmp(peer_http_response + i - 3, "\r\n\r\n", 4)) {
+                header_end = i + 1;
+                break;
+            }
+        }
+    }
+
+    char header[TB_PEER_HTTP_HEADER_MAX + 1];
+    if (header_end >= sizeof(header) || memchr(peer_http_response, 0, header_end))
+        return false;
+    memcpy(header, peer_http_response, header_end);
+    header[header_end] = 0;
+    char *line = header;
+    char *line_end = strstr(line, "\r\n");
+    if (!line_end || (strncmp(line, "HTTP/1.1 200 ", 13) && strncmp(line, "HTTP/1.0 200 ", 13)))
+        return false;
+    bool http11 = !strncmp(line, "HTTP/1.1 ", 9), close = false;
+    line = line_end + 2;
+    bool have_length = false, have_type = false;
+    size_t content_length = 0;
+    while ((line_end = strstr(line, "\r\n")) != NULL && line_end != line) {
+        *line_end = 0;
+        char *colon = strchr(line, ':');
+        if (!colon || colon == line)
+            return false;
+        for (char *name = line; name < colon; name++) {
+            if (!peer_http_token((unsigned char)*name))
+                return false;
+        }
+        if (!strncasecmp(line, "Content-Length:", 15)) {
+            char *value = line + 15;
+            while (*value == ' ' || *value == '\t')
+                value++;
+            if (have_length || *value < '0' || *value > '9')
+                return false;
+            size_t parsed = 0;
+            while (*value >= '0' && *value <= '9') {
+                parsed = parsed * 10 + (size_t)(*value++ - '0');
+                if (parsed > TB_HEADER_SIZE + TB_MAX_PAYLOAD)
+                    return false;
+            }
+            while (*value == ' ' || *value == '\t')
+                value++;
+            if (*value || parsed < TB_HEADER_SIZE)
+                return false;
+            have_length = true;
+            content_length = parsed;
+        } else if (!strncasecmp(line, "Content-Type:", 13)) {
+            char *value = line + 13;
+            while (*value == ' ' || *value == '\t')
+                value++;
+            if (have_type || strncasecmp(value, "application/octet-stream", 24))
+                return false;
+            value += 24;
+            while (*value == ' ' || *value == '\t')
+                value++;
+            if (*value && *value != ';')
+                return false;
+            have_type = true;
+        } else if (!strncasecmp(line, "Transfer-Encoding:", 18)) {
+            return false;
+        } else if (!strncasecmp(line, "Connection:", 11)) {
+            if (!peer_connection_header(line + 11, &close))
+                return false;
+        }
+        line = line_end + 2;
+    }
+    if (!have_length || !have_type || received < header_end || received - header_end > content_length)
+        return false;
+    size_t body_received = received - header_end;
+    while (body_received < content_length) {
+        size_t need = content_length - body_received;
+        if (need > 512)
+            need = 512;
+        ssize_t count = peer_read_some(tls, socket_fd, deadline, peer_http_response + received, need);
+        if (count <= 0)
+            return false;
+        received += (size_t)count;
+        body_received += (size_t)count;
+    }
+    memcpy(body, peer_http_response + header_end, content_length);
+    *body_size = content_length;
+    *keep_alive = http11 && !close;
+    return true;
+}
+
+static bool peer_response_matches(const uint8_t *request, size_t request_size, const uint8_t *response,
+                                  size_t response_size)
+{
+    struct tb_frame frame;
+    if (tb_decode(request, request_size, &frame) != TB_OK || response_size < TB_HEADER_SIZE ||
+        memcmp(response, "TBC5", 4) || response[4] != 1 || response[5] != frame.op ||
+        !(tb_u16(response + 6) & 0x8000u) || (tb_u16(response + 6) & 0x7fffu) > TB_TIMEOUT ||
+        tb_u32(response + 8) != frame.request || tb_u64(response + 16) != frame.lease ||
+        tb_u32(response + 12) != response_size - TB_HEADER_SIZE || tb_u32(response + 12) > TB_MAX_PAYLOAD)
+        return false;
+    return true;
+}
+#endif
+
+static enum tb_link_status peer_rpc(const uint8_t *request, size_t request_size, uint8_t *response,
+                                    size_t *response_size)
+{
+#if !TB_PEER_ENABLED
+    (void)request;
+    (void)request_size;
+    (void)response;
+    (void)response_size;
+    return TB_LINK_UNAUTHORIZED;
+#else
+    const uint64_t deadline = now_ms() + TB_LINK_RPC_TIMEOUT_MS;
+    peer_connection_reap();
+    struct tb_frame rpc_frame;
+    if (!request || !response || !response_size || tb_decode(request, request_size, &rpc_frame) != TB_OK)
+        return TB_LINK_INVALID;
+    if (!tb_wifi_is_ap() || !tb_wifi_ready())
+        return TB_LINK_OFFLINE;
+
+    char hosts[4][254] = {{0}};
+    size_t host_count = peer_hosts(hosts);
+    if (peer_connection.tls && !peer_host_present(hosts, host_count))
+        peer_connection_close();
+    if (!host_count)
+        return TB_LINK_OFFLINE;
+#ifdef TB_PEER_TRACE
+    bool reused = peer_connection.tls != NULL;
+#endif
+    bool auth_failure = false;
+    for (size_t i = 0; !peer_connection.tls && i < host_count; i++) {
+        uint64_t now = now_ms();
+        if (now >= deadline)
+            return TB_LINK_TIMEOUT;
+        uint64_t remaining = deadline - now;
+        esp_tls_cfg_t config = {
+            .cacert_buf = TB_PEER_CERT_PEM,
+            .cacert_bytes = sizeof(TB_PEER_CERT_PEM),
+            .timeout_ms = (int)(remaining < 2000 ? remaining : 2000),
+            .common_name = "TetherBench C5",
+        };
+        esp_tls_t *tls = esp_tls_init();
+        if (!tls)
+            return TB_LINK_BUSY;
+        int connected = esp_tls_conn_new_sync(hosts[i], (int)strlen(hosts[i]), TB_PEER_PORT, &config, tls);
+        if (connected != 1) {
+            (void)esp_tls_conn_destroy(tls);
+            continue;
+        }
+        if (!peer_tls_identity_matches(tls)) {
+            auth_failure = true;
+            (void)esp_tls_conn_destroy(tls);
+            if (strcmp(TB_PEER_HOST, "auto"))
+                return TB_LINK_UNAUTHORIZED;
+            continue;
+        }
+        int socket_fd = -1;
+        if (esp_tls_get_conn_sockfd(tls, &socket_fd) != ESP_OK || socket_fd < 0) {
+            (void)esp_tls_conn_destroy(tls);
+            return TB_LINK_IO;
+        }
+        peer_connection.tls = tls;
+        peer_connection.socket_fd = socket_fd;
+        memcpy(peer_connection.host, hosts[i], sizeof(peer_connection.host));
+        peer_connection.last_used = peer_connection.checked_at = now_ms();
+    }
+    if (!peer_connection.tls)
+        return now_ms() >= deadline ? TB_LINK_TIMEOUT : auth_failure ? TB_LINK_UNAUTHORIZED : TB_LINK_OFFLINE;
+#ifdef TB_PEER_TRACE
+    uint64_t connected_at = now_ms();
+#endif
+    int header_size =
+        snprintf((char *)peer_http_request, sizeof(peer_http_request),
+                 "POST /v1/rpc HTTP/1.1\r\nHost: %s:%u\r\n"
+                 "Authorization: Bearer %s\r\n"
+                 "Content-Type: application/octet-stream\r\n"
+                 "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n",
+                 peer_connection.host, (unsigned)TB_PEER_PORT, (const char *)TB_PEER_TOKEN, (unsigned)request_size);
+    if (header_size < 0 || (size_t)header_size >= sizeof(peer_http_request)) {
+        peer_connection_close();
+        return TB_LINK_INVALID;
+    }
+    /* Once a write is attempted, a stale connection must never replay this RPC. */
+    bool sent = peer_write_all(peer_connection.tls, peer_connection.socket_fd, deadline, peer_http_request,
+                               (size_t)header_size) &&
+                peer_write_all(peer_connection.tls, peer_connection.socket_fd, deadline, request, request_size);
+#ifdef TB_PEER_TRACE
+    uint64_t written_at = now_ms();
+#endif
+    size_t received_size = 0;
+    bool keep_alive = false;
+    bool received = sent && parse_peer_http_response(peer_connection.tls, peer_connection.socket_fd, deadline, response,
+                                                     &received_size, &keep_alive);
+#ifdef TB_PEER_TRACE
+    ESP_LOGI("peer_trace", "reused=%u connect_ms=%" PRIu64 " write_ms=%" PRIu64 " response_ms=%" PRIu64,
+             (unsigned)reused, connected_at - (deadline - TB_LINK_RPC_TIMEOUT_MS), written_at - connected_at,
+             now_ms() - written_at);
+#endif
+    if (!received || now_ms() >= deadline) {
+        peer_connection_close();
+        return now_ms() >= deadline ? TB_LINK_TIMEOUT : TB_LINK_IO;
+    }
+    if (!peer_response_matches(request, request_size, response, received_size)) {
+        peer_connection_close();
+        return TB_LINK_INVALID;
+    }
+    *response_size = received_size;
+    peer_connection.last_used = now_ms();
+    if (!keep_alive)
+        peer_connection_close();
+    return TB_LINK_OK;
+#endif
+}
+
+static enum tb_link_status link_rpc(void *context, uint8_t op, const uint8_t *request, size_t request_size,
+                                    uint8_t *response, size_t *response_size)
+{
+    (void)context;
+    if (op == TB_LINK_PEER_WRITE)
+        return peer_rpc(request, request_size, response, response_size);
+    if (op != TB_LINK_LOCAL_WRITE || !request || !response || !response_size || request_size < TB_HEADER_SIZE ||
+        request_size > sizeof(request_buffer))
+        return TB_LINK_INVALID;
+    if (xSemaphoreTake(rpc_mutex, pdMS_TO_TICKS(5000)) != pdTRUE)
+        return TB_LINK_BUSY;
+    memcpy(request_buffer, request, request_size);
+    enum tb_status status = execute_rpc_serialized(request_size, response_size);
+    if (status == TB_OK)
+        memcpy(response, response_buffer, *response_size);
+    xSemaphoreGive(rpc_mutex);
+    return status == TB_OK ? TB_LINK_OK : (status == TB_BUSY ? TB_LINK_BUSY : TB_LINK_INVALID);
+}
+
+static void link_service_task(void *arg)
+{
+    (void)arg;
+    struct tb_link_frame outbound = {0};
+    bool outbound_valid = false;
+    bool transport_failed = false;
+    uint8_t ping[8];
+    for (;;) {
+#if TB_PEER_ENABLED
+        peer_connection_reap();
+#endif
+        struct tb_link_frame inbound = {0};
+        enum tb_link_status status =
+            tb_probe_link_xfer(outbound_valid ? &outbound : NULL, &inbound, TB_LINK_SPI_TIMEOUT_MS);
+        if (status == TB_LINK_TIMEOUT)
+            continue;
+        if (status == TB_LINK_IO || status == TB_LINK_OFFLINE) {
+            if (!transport_failed)
+                ESP_LOGW("link", "P4 SPI transport unavailable (%u); retaining link resources", (unsigned)status);
+            transport_failed = true;
+            vTaskDelay(pdMS_TO_TICKS(TB_LINK_SPI_TIMEOUT_MS));
+            continue;
+        }
+        transport_failed = false;
+        memset(ping, 0, sizeof(ping));
+        ping[0] = tb_wifi_is_ap() ? 1 : 0;
+        ping[1] = (uint8_t)tb_probe_link_get_profile();
+        ping[2] = tb_wifi_ready() ? 1 : 0;
+        ping[3] = tb_wifi_channel();
+        ping[4] = (uint8_t)(int8_t)tb_wifi_rssi();
+        tb_link_service_process(&link_service, status == TB_LINK_OK ? &inbound : NULL, now_ms(), ping, link_rpc, NULL,
+                                &outbound);
+        outbound_valid = tb_link_frame_valid(&outbound);
+        if (!outbound_valid)
+            memset(&outbound, 0, sizeof(outbound));
+    }
+}
+
 static void control(void *arg)
 {
     (void)arg;
@@ -562,6 +1049,8 @@ static void discover(void *arg)
 }
 esp_err_t tb_service_start_with_link(enum tb_probe_link_profile profile)
 {
+    if (profile != TB_PROBE_LINK_PROFILE_DISABLED && !tb_wifi_is_ap())
+        return ESP_ERR_INVALID_STATE;
     if (psa_crypto_init() != PSA_SUCCESS)
         return ESP_FAIL;
     mutex = xSemaphoreCreateMutex();
@@ -571,8 +1060,8 @@ esp_err_t tb_service_start_with_link(enum tb_probe_link_profile profile)
         return ESP_ERR_NO_MEM;
     }
     tb_io_release();
-    esp_err_t link_status = tb_probe_link_init(&(struct tb_probe_link_config){
-        .enabled = profile != TB_PROBE_LINK_PROFILE_DISABLED, .profile = profile});
+    esp_err_t link_status = tb_probe_link_init(
+        &(struct tb_probe_link_config){.enabled = profile != TB_PROBE_LINK_PROFILE_DISABLED, .profile = profile});
     if (link_status != ESP_OK) {
         release_service_mutexes();
         return link_status;
@@ -616,10 +1105,21 @@ esp_err_t tb_service_start_with_link(enum tb_probe_link_profile profile)
         cleanup_start_failure(server);
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(discover, "probe_discovery", 3072, NULL, 3, NULL) != pdPASS) {
+    TaskHandle_t discovery_task = NULL;
+    if (xTaskCreate(discover, "probe_discovery", 3072, NULL, 3, &discovery_task) != pdPASS) {
         vTaskDelete(control_task);
         cleanup_start_failure(server);
         return ESP_ERR_NO_MEM;
+    }
+    if (profile != TB_PROBE_LINK_PROFILE_DISABLED) {
+        tb_link_service_reset(&link_service);
+        TaskHandle_t link_task = NULL;
+        if (xTaskCreate(link_service_task, "probe_spi_link", 10240, NULL, 4, &link_task) != pdPASS) {
+            vTaskDelete(discovery_task);
+            vTaskDelete(control_task);
+            cleanup_start_failure(server);
+            return ESP_ERR_NO_MEM;
+        }
     }
     ESP_LOGI("probe", "TLS RPC :443/v1/rpc; discovery UDP :4440; target pins are unassigned");
     return ESP_OK;

@@ -14,7 +14,6 @@ extern "C" {
 #define TB_BRIDGE_LINK_MISO_GPIO 18
 #define TB_BRIDGE_LINK_CS_GPIO 19
 #define TB_BRIDGE_LINK_IRQ_GPIO 20
-#define TB_BRIDGE_LINK_RESET_GPIO 21
 #define TB_BRIDGE_LINK_SPI_HZ 8000000
 #define TB_BRIDGE_LINK_TRANSACTION_BYTES 1024u
 #define TB_BRIDGE_LINK_TIMEOUT_MS 100u
@@ -23,8 +22,10 @@ extern "C" {
 bool tb_bridge_link_init(void);
 void tb_bridge_link_stop(void);
 bool tb_bridge_link_is_online(void);
+/* Reserve one IRQ rising edge (or the initial high level) until transfer. */
+bool tb_bridge_link_wait_ready(uint32_t timeout_ms);
 
-/* Transfer exactly one padded TBUP transaction when C5 asserts IRQ. */
+/* Consume the wait_ready reservation once; never reuse a stale high IRQ. */
 bool tb_bridge_link_transfer(const uint8_t tx[TB_BRIDGE_LINK_TRANSACTION_BYTES],
                              uint8_t rx[TB_BRIDGE_LINK_TRANSACTION_BYTES]);
 

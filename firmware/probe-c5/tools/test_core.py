@@ -25,6 +25,12 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     str(target_link / "probe_target_ota.c"), str(ROOT / "tests/target_link_test.c"),
                     "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
+    service = ROOT / "components/probe_service"
+    subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-I", str(ROOT.parents[1] / "contracts" / "include"),
+                    "-I", str(service / "include"), str(service / "probe_link_service.c"),
+                    str(ROOT / "tests/link_service_test.c"), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True, timeout=15)
     wifi = ROOT / "components/probe_wifi"
     subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare", "-O2",
                     "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
@@ -41,8 +47,8 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
     link = ROOT / "components/probe_link"
     link_stubs = ROOT / "tests/probe_link_stubs"
     subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                    "-I", str(link_stubs), "-I", str(CORE / "include"),
-                    "-I", str(link / "include"), str(CORE / "probe_core.c"),
+                    "-I", str(link_stubs), "-I", str(ROOT.parents[1] / "contracts" / "include"),
+                    "-I", str(link / "include"),
                     str(link / "probe_link.c"), str(ROOT / "tests/probe_link_test.c"),
                     "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
@@ -57,6 +63,7 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
     subprocess.run([str(executable)], check=True, timeout=15)
     subprocess.run([sys.executable, str(ROOT / "tools/test_pyocd_transport.py")], check=True, timeout=15)
     subprocess.run([sys.executable, str(ROOT / "tests/test_service_policy.py")], check=True, timeout=15)
+    subprocess.run([sys.executable, str(ROOT / "tests/test_peer_transport.py")], check=True, timeout=30)
     subprocess.run([sys.executable, str(ROOT / "tests/test_hil_preflight.py")], check=True, timeout=15)
     subprocess.run([sys.executable, str(ROOT / "tests/test_two_c5_link.py")], check=True, timeout=15)
     subprocess.run([sys.executable, str(ROOT / "tests/test_two_c5_hil.py")], check=True, timeout=15)

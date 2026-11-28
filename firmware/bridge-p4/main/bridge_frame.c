@@ -1,4 +1,5 @@
 #include "bridge_frame.h"
+#include "tb_link.h"
 
 #include <string.h>
 
@@ -47,6 +48,33 @@ bool tb_bridge_stream_feed(struct tb_bridge_stream *stream, const uint8_t *data,
             return false;
         }
         stream->used = 0;
+    }
+    return true;
+}
+
+bool tb_bridge_cdc_stream_feed(struct tb_bridge_cdc_stream *stream, const uint8_t *data, size_t length,
+                               tb_bridge_cdc_sink sink, void *context)
+{
+    if (!stream || (!data && length) || !sink || stream->used > sizeof stream->bytes ||
+        (stream->used && stream->expected != TB_BRIDGE_FRAME_BYTES && stream->expected != TB_LINK_FRAME_BYTES))
+        return false;
+    while (length) {
+        if (!stream->used) {
+            if (*data == 'T') stream->expected = TB_LINK_FRAME_BYTES;
+            else if (*data == TB_BRIDGE_VERSION) stream->expected = TB_BRIDGE_FRAME_BYTES;
+            else { ++data; --length; continue; }
+        }
+        size_t remaining = stream->expected - stream->used;
+        size_t copy = length < remaining ? length : remaining;
+        memcpy(stream->bytes + stream->used, data, copy);
+        stream->used += copy;
+        data += copy;
+        length -= copy;
+        if (stream->used != stream->expected) continue;
+        bool accepted = sink(stream->bytes, stream->expected, context);
+        stream->used = 0;
+        stream->expected = 0;
+        if (!accepted) return false;
     }
     return true;
 }

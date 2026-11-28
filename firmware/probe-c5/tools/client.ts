@@ -29,7 +29,7 @@ export interface C5DeviceInfo {
   id: string; board: string; version: string; idf: string; protocol: number;
   maxPayload: number; dapPacket: number; leaseActive: boolean; allowedPins: number;
   freeHeap: number; minHeap: number;
-  wifi: { ip: string; ap: boolean; channel: number; rssi: number; phy: number };
+  wifi: { ip: string; ap: boolean; channel: number; rssi: number; phy: number; he20?: boolean | null };
   otaAvailable: boolean; pendingBoot: boolean; bandStage: number; capabilities: string[];
 }
 

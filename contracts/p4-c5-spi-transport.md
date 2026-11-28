@@ -1,62 +1,69 @@
-# P4-C5 SPI 传输契约
+# P4–C5 SPI transport contract
 
-状态：**v1 设计并行实现中；未完成 P4↔C5 实机波形和连续事务验收**。
+Status: the shared framing, C5 service dispatcher, P4 firmware link, Gateway TBLK client, explicit P4 routes, and console controls are implemented. On 2026-11-29 the real Gateway/P4/AP/STA chain passed identity, session, DAP INFO, pyOCD INFO and serial-reconnect checks without joining C5 Wi-Fi on the computer. Windows Hub IOCTL confirmed P4 High-Speed negotiation. Target SWD, external buses, OTA installation, power-loss recovery and payload throughput remain separate acceptance gates; simulator and unit-test results do not establish those capabilities.
 
-本契约只描述 `WT9932P4-TINY` 工作 profile 与 `WT9932C5-TINY` 之间的本地 SPI 链路。它不把 COM9/COM10、模拟器或 USB PING 当作 SPI 已通过的证据。引脚来源和排针位置以 [Wireless-Tag Tiny 板级配置](wt-tiny-pin-profile.md) 为准。
+This contract covers the `WT9932P4-TINY` to `WT9932C5-TINY` interconnect. Board identity, pin direction, and header locations are defined in the [TINY board profile](wt-tiny-pin-profile.md). It does not change the independent pure-C5 wireless route.
 
-## 物理层
+## Physical link
 
-P4 是 SPI master，C5 是 SPI slave。两块板分别由 USB 供电，只连接 GND；不得并联两个板的 3.3 V 输出。双方 I/O 必须确认是 3.3 V。
+P4 is the SPI master and C5 is the SPI slave. Each board uses its own USB supply. Connect ground; do not connect the boards' 3.3 V outputs together. Both GPIO sides use 3.3 V logic.
 
-| 信号 | P4 | C5 | 方向 |
+| Signal | P4 | C5 | Direction |
 |---|---:|---:|---|
-| `SCLK` | GPIO16 | GPIO0 | P4 → C5 |
-| `MOSI` | GPIO17 | GPIO1 | P4 → C5 |
-| `MISO` | GPIO18 | GPIO8 | C5 → P4 |
-| `CS_N` | GPIO19 | GPIO9 | P4 → C5 |
-| `IRQ` | GPIO20 | GPIO24 | C5 → P4 |
-| `RESET_N` | GPIO21 | EN | P4 → C5 |
-| `GND` | 左排针第 9 脚 | 任一 GND | — |
+| SCLK | GPIO16 | GPIO0 | P4 to C5 |
+| MOSI | GPIO17 | GPIO1 | P4 to C5 |
+| MISO | GPIO18 | GPIO8 | C5 to P4 |
+| CS_N | GPIO19 | GPIO9 | P4 to C5 |
+| IRQ | GPIO20 | GPIO24 | C5 to P4 |
+| GND | left header pin 9 | any GND | common |
 
-首轮时钟固定为 8 MHz，模式 0，MSB first。确认短线、共地、片选和错误率后才允许评估更高频率，设计上限为 20 MHz。P4 的 `RESET_N` 必须开漏输出：拉低复位，释放时高阻；C5 上电和复位期间 P4 的 SCLK、MOSI、CS_N 保持高阻或安全空闲电平，`CS_N` 为高。
+GPIO21 and C5 EN are not connected. P4 firmware must not configure GPIO21 or claim that it can reset C5. Initial SPI speed is 8 MHz, mode 0, MSB first. Increase speed only after measuring the wired link. A fixed 1024-byte DMA transaction carries one encoded `TBLK` frame.
 
-## 固定事务
+## TBLK frame
 
-每次片选有效期间传输恰好 1024 字节。短帧必须补零，长帧或非零尾部拒绝。C5 未被选中时 MISO 必须高阻。IRQ 是 C5 的电平通知线，未准备响应时保持低，准备好完整响应帧后拉高；P4 读完响应并释放片选后，C5 清除 IRQ。
+The authoritative codec is [`tb_link.h`](include/tb_link.h). A frame is always 1024 bytes: `TBLK` magic, version 1, opcode, flags, nonzero sequence, total message size, fragment offset and length, zero reserved field, up to 1000 data bytes, zero padding, and CRC-32 over bytes 0–1019. The largest assembled request or response is 4120 bytes. Receivers reject bad magic, version, CRC, reserved fields, sequence, status, bounds, or nonzero padding before dispatch.
 
-1024 字节载荷使用 C5 现有 `TBUP` 帧编码：
+Request opcodes are `PING`, `LOCAL_WRITE`, `PEER_WRITE`, `READ`, and `CANCEL`. Request flags are zero. A response sets `TB_LINK_RESPONSE_FLAG`; its low byte is a `tb_link_status`. For data responses, `total`, `offset`, and `length` describe a bounded response fragment.
 
-| 偏移 | 大小 | 字段 |
-|---:|---:|---|
-| 0 | 4 | ASCII `TBUP` |
-| 4 | 1 | 版本 `1` |
-| 5 | 1 | 操作码 `0..TB_TARGET_ABORT` |
-| 6 | 1 | 状态码 `0..TB_TARGET_TIMEOUT` |
-| 7 | 1 | 保留，必须为 `0` |
-| 8 | 4 | 非零序列号，小端 |
-| 12 | 2 | 数据长度 `0..997`，小端 |
-| 14 | 2 | 保留，必须为 `0` |
-| 16 | 0..997 | 数据 |
-| 16+length | 4 | CRC-32，覆盖偏移 `0..15+length` |
-| 20+length..1023 | 余量 | 必须全为 `0` |
+`PING` reports the AP C5 role and current link state in eight bytes: role (`1` means AP), link-profile identifier, Wi-Fi-ready byte, channel, signed RSSI, then three zero bytes. `LOCAL_WRITE` dispatches an assembled TBC5 RPC against AP C5 state. `PEER_WRITE` dispatches through the AP-to-STA TLS client. Neither operation changes which device owns target GPIOs: the AP has no target-pin ownership when configured as the SPI bridge.
 
-CRC-32 使用现有 `tb_crc32` 实现（初值和多项式保持与 C5 核心一致）。任何 magic、版本、保留位、序列号、长度、CRC 或尾部检查失败都丢弃本次事务并返回有界错误；不得把损坏帧交给 DAP、OTA 或目标总线。
+For `LOCAL_WRITE` and `PEER_WRITE`, `total` is the complete TBC5 frame size (24–4120), `offset` is the start of this fragment, and `length` is its byte count. Fragments use one opcode and sequence, have a stable total, and arrive contiguously from offset zero. Each accepted fragment receives a zero-length ACK whose `total` is the request size and whose `offset` is the next expected byte; the final ACK has `offset == total`. The final `PEER_WRITE` ACK means the request was accepted; it is not the RPC result. The caller then sends `READ` with the same sequence, `total=0`, `length=0`, and `offset` set to the desired response offset. `READ` returns up to 1000 bytes from the cached TBC5 response; its response `total` is the full response size. Requesting `offset == total` returns an empty final fragment. `LOCAL_WRITE` uses the same request and response assembly rules. An exact duplicate fragment at the same sequence and offset is idempotently ACKed; gaps, conflicting duplicates, or overlaps fail. The fixed assembly and response buffers are bounded to 4120 bytes.
 
-## USB 边界
+`CANCEL` uses `total=offset=length=0` and may discard an incomplete, not-yet-dispatched assembly or release a completed cached result. It cannot interrupt a synchronous local or peer RPC once dispatch starts. A timed-out or disconnected write can have an unknown result; clients query the cached result or status and must not replay the write with a new sequence.
 
-P4 当前的 USB CDC bridge frame 固定为 32 字节，其中只有 24 字节载荷；它与本契约的 1024 字节 `TBUP` 事务不是同一种帧。当前没有批准的分片、重组、序列号映射或操作码映射，因此 P4 不得把 USB frame 截断后直接当作 `TBUP`，也不得在丢失响应后自动重放调试写入或 OTA 写入。完成这些映射前，P4 只提供本地 `PING` 和 `LINK_OFFLINE` 响应，`tb_bridge_link` 保持显式初始化且 DAP 离线。
+## SPI transaction and response timing
 
-后续启用 DAP 或目标 OTA 前，必须先增加独立的、带版本和总长度的 USB 分片契约，明确分片顺序、超时、重复片段处理、整包 CRC、非幂等请求的未知结果恢复，以及 1024 字节 `TBUP` 的完整性检查；该契约通过后才能接入 P4 主循环。
+The C5 asserts IRQ from the SPI `post_setup_cb`, after the DMA transaction is loaded, and clears it in `post_trans_cb`. P4 captures each rising edge in a binary semaphore and consumes it once per transaction. An already-high IRQ is captured once during initialization; a previous transaction's high level must never authorize another clock. This also retains a short low/high transition that occurs before the P4 task resumes. The transaction sends the response prepared by the preceding service iteration and receives the P4's next frame. The first transaction after initialization sends zeroes. P4 clocks the request, then clocks an all-zero frame to retrieve the response. A zero input is an idle poll: C5 consumes any response sent during that transaction, ignores the invalid request frame, and does not dispatch it or replace the response with an error. It does not repeat the same `LOCAL_WRITE` or `PEER_WRITE` to collect a response. A C5 wait timeout retains the queued transaction descriptor and DMA buffers until `spi_slave_get_trans_result` returns ownership; it does not requeue or overwrite them.
 
-## 状态与恢复
+The shared header defines a 5-second C5 peer RPC budget and a 6-second P4 request budget; the Gateway waits 8 seconds per exchange. C5 peer discovery, all candidate connection attempts, TLS and HTTP share one deadline. Each connection timeout is at most 2 seconds and is clamped to the remaining budget. P4 starts its deadline when the complete USB frame enters the request queue; queue waiting, the request and all response polls share this budget. A request that expires in the queue returns `TIMEOUT` without initializing or clocking SPI. P4 makes no automatic request retry. If no IRQ arrives before the first request is clocked, P4 reports `OFFLINE`. If the request was clocked but its response is absent or malformed, P4 reports an ambiguous I/O or timeout result; the host must query state and must not replay a non-idempotent RPC.
 
-- C5 链路默认关闭。未显式选择 `wt-tiny-p4-c5-spi-v1` 且完成资源冲突检查时，两端不得驱动这些 GPIO。
-- 初始化失败、SPI 超时、IRQ 超时、CS 错误或连续两次 CRC 错误后，设备进入 `LINK_OFFLINE`，释放 SPI 资源并把 IRQ 拉低。
-- P4 只在检测到 C5 就绪 IRQ 后发起请求；单次事务超时上限为 100 ms，重试最多一次，且仅允许重试幂等的状态/查询操作。
-- 非幂等操作（目标 OTA 写入、激活、复位和调试写事务）丢失响应后必须先查询状态，禁止自动重放。
-- 恢复顺序为：停止新请求、拉低 `RESET_N` 至少 10 ms、释放为高阻、等待 C5 IRQ 就绪，重新交换能力/状态，再恢复上层租约。恢复失败保持离线，不忙等。
-- C5 复位、P4 USB 重连和 Wi-Fi 会话变化都不得清除上层持久化 OTA 状态；SPI 链路只负责有界传输。
+The AP link-service task owns at most one authenticated peer HTTPS connection.
+Before sending any token or RPC, a new connection must pass the provisioned CA,
+common-name and SHA-256 certificate-pin checks. A complete HTTP/1.1 response may
+retain that connection; HTTP/1.0 or `Connection: close` releases it. Responses
+require one bounded `Content-Length`, one `application/octet-stream` type, no
+`Transfer-Encoding`, and a complete TBC5 frame matching the request ID, opcode
+and lease. The connection is released on protocol, TLS, send or receive failure,
+Wi-Fi loss, candidate disappearance, or 15 seconds of inactivity; while idle,
+candidate membership is rechecked on the next link-task iteration after one second. Once transmission
+of the current request is attempted, failure must not reconnect or replay that
+request. A later independent request may establish a new authenticated
+connection within its own deadline. There is no connection pool or parallel
+peer dispatch. `TB_PEER_TRACE` is an optional diagnostic compile definition;
+normal firmware does not log every RPC.
 
-## 验收证据
+The C5 SPI link starts only when the AP service explicitly selects `wt-tiny-p4-c5-spi-v1`. A disabled profile leaves SPI and all interconnect GPIOs untouched. When active, SPI2 and the link pins remain reserved; conflicting C5 `PINS`, `BUS`, and target-OTA requests fail with `BUSY`. P4 initialization and recovery never touch GPIO21/EN; link failures release the P4 SPI peripheral and later requests may initialize it again without resetting C5.
 
-代码自检只能证明帧布局和资源边界；硬件验收至少需要记录：GND 连通、3.3 V 电平、`CS_N` 空闲高、复位释放波形、8 MHz 下连续 1000 个双向事务的 CRC 错误数、掉线恢复时间，以及 P4/P4X 丝印。未完成这些证据前，控制台和文档必须显示“SPI profile 待实机验收”。
+C5 keeps its SPI2 and GPIO ownership after malformed or short transactions. A completed short transaction does not dispatch an RPC and retains the outbound response for the next transaction. A complete bad-CRC frame is discarded without disabling the link. If the driver has not returned the original descriptor, C5 retains the descriptor and both DMA buffers, does not free or requeue them, and waits for ownership to return; persistent driver failure remains a fault. Explicit stop rejects a still-pending transaction, and a failed peripheral free keeps the resource reservation. The service task stays alive after transport errors; it never resets the assembly/result/sequence cache to recover, and never replays a hardware RPC.
+
+## USB boundary
+
+P4 High-Speed USB is the sole business-data path for DAP and protocol RPC. Full-Speed USB is reserved for P4 flashing and board debugging and is not built as an alternate bridge profile. The HS CDC stream accepts the legacy fixed 32-byte frame for local `PING` and fixed 1024-byte `TBLK` frames for C5 RPC. These are distinct wire formats; the parser selects by their version byte (`1`) or `TBLK` magic (`T`) and never truncates one format into the other. CDC framing does not establish USB High-Speed enumeration or native CMSIS-DAP v2 USB-class compatibility.
+
+The Gateway exposes explicit P4 port listing, connection, disconnection, and TBLK PING operations. It never selects a serial port automatically and rejects an interface identified as USB Serial/JTAG. Routed C5 operations select `wifi`, `p4-local`, or `p4-peer`; P4 routes require a successful PING, a provisioned hardware identity, and a C5 AP/STA role match. Status, session acquire/renew/release, refresh, DAP, bus operations, adapters and OTA use the selected route without requiring the computer to join C5 Wi-Fi. A new P4 connection invalidates the old route binding and requires identity validation again. After reading a complete RPC response, the client sends `CANCEL` with the same sequence to release its cache before starting another request. This applies to valid error RPC responses as well as successes; an incomplete or unknown response is not automatically replayed.
+
+The P4 USB worker is the single response writer. It accounts for partial CDC FIFO writes and faults the stream if it cannot queue a complete frame within one second. Reconnection clears partial input and queued requests; a connection generation prevents an old in-flight result from being sent to the new connection. A CDC DTR value of false does not mean the bridge is disconnected.
+
+## Verification still required
+
+Unit tests establish frame codec behavior and bounded resource handling only. Hardware acceptance requires recording P4/C5 board revisions, checking GND and 3.3 V levels, capturing CS/SCLK/MOSI/MISO/IRQ, and completing at least 1000 transactions with a measured CRC error count. Then test P4 CDC `PING`, AP `PING`, local RPC, AP-to-STA TLS RPC, fragmented response reads, disconnect/reconnect, and error recovery while the host stays off the C5 Wi-Fi network. Do not report SWD, CMSIS-DAP, or OTA as passed until each operation has a target-specific test and retained evidence.

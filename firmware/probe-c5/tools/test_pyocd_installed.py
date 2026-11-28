@@ -78,6 +78,27 @@ class DapServer(socketserver.ThreadingTCPServer):
 
 
 class InstalledPyOcdTests(unittest.TestCase):
+    def test_hil_opens_backend_without_target_commands(self):
+        try:
+            import pyocd
+        except ImportError as error:
+            self.skipTest("pyOCD is not installed: " + str(error))
+        from hil_pyocd import verify
+
+        server = DapServer(("127.0.0.1", 0), DapResponder)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            result = verify("c5-hil", server.server_address[1])
+            self.assertEqual(result["packetSize"], 1024)
+            self.assertFalse(result["targetIo"])
+            self.assertTrue(server.commands)
+            self.assertTrue(all(command[0] == 0 for command in server.commands))
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=2)
+
     def test_real_pyocd_opens_tcp_adapter(self):
         try:
             import pyocd
