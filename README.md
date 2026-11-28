@@ -3,7 +3,7 @@
 TetherBench 是面向嵌入式调试探针的本地优先工作台。规划中的系统由电脑端 Gateway、可独立构建的无线探针、成熟调试工具和浏览器控制台组成；项目不重新实现 OpenOCD、pyOCD、probe-rs 或厂商烧录器。
 
 **版本：**`0.0.1-alpha`（唯一来源为 `VERSION`）
-**当前状态：**本机 Gateway/控制台原型、C5 共享固件与协议已实现首轮版本。COM8 已烧录启动；无线验收尚未通过，目标 MCU 调试、OTA 回滚和 USB 真枚举未验证。
+**当前状态：**本机 Gateway/控制台原型、C5 共享固件与协议已有首轮实现。2026-11-29 已通过真实 Gateway/P4/AP/STA 链路、会话、DAP INFO、pyOCD INFO，以及签名 C5 OTA 的非活动槽验证/取消；这些结果尚未证明目标 MCU 调试或启动、原生 USB DAP、目标 OTA 安装与回滚。阶段状态见[实现与验收进度](docs/development/implementation-status.md)。
 
 ## 运行原型
 
@@ -22,8 +22,8 @@ npm run dev
 
 - **Gateway 与控制台：**本机回环 HTTP API、设备会话、C5 TLS 路由、C5 与目标 MCU OTA 状态/上传恢复、USB/IP 主机模型及 TypeScript 控制台；API 仍是本地 Gateway 接口，不是固件协议。
 - **Probe C5：**独立 ESP-IDF 6.1.1 组件工程，包含 TLS RPC、可配置 GPIO 总线、CMSIS-DAP、签名双槽 OTA、目标 MCU UART/SPI OTA 转发和 STA 切频协调；详细范围与验证状态见 [C5 协议](firmware/probe-c5/docs/protocol.md) 和 [验收记录](firmware/probe-c5/docs/validation.md)。
-- **硬件限制：**Windows 热点在 2.4 GHz 只协商 11bgn，在临时 5 GHz 测试中协商 11an/VHT，均不是 HE20；固件会拒绝非 Wi-Fi 6 链路。无线发现、认证、真实 DAP/SWD、OTA 与双设备切频尚未完成真机验收。USB/IP 实际枚举也待 VHCI 驱动验证。
-- **待完成：**修复或提供可用的 Wi-Fi 6 接入链路并完成真机闭环；随后再继续扩展前端管理能力。
+- **硬件限制：**P4/AP/STA 中转路径已通过 HE20 和无线 DAP INFO；Windows 热点仍未提供固件要求的 HE20，纯 C5 直连与双端切频仍待验收。P4 原生 CMSIS-DAP v2 枚举/驱动互操作、目标 MCU 的 SWD/GDB 与总线操作、目标 bootloader 的 OTA 安装/续传/掉电回滚、板级电气和有效带宽，以及 USB/IP 的 VHCI 驱动枚举均未验证。
+- **待完成：**连接有可恢复固件和明确接线的授权目标 MCU，完成真实调试与目标 OTA 恢复验收；并独立完成原生 USB DAP 与 USB/IP 系统枚举验收。不要用主机模拟、DAP INFO 或 C5 OTA 验证/取消替代这些结果。
 
 ## 目录
 
