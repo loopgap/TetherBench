@@ -16,6 +16,19 @@ powershell.exe -NoProfile -File firmware/probe-c5/tools/windows_hotspot.ps1 -Sta
 
 `provision.py --ap` 配置此 C5 为独立 Wi-Fi 6 AP；默认 STA。STA 从 `.local/wifi.json` 读取热点凭据。AP 模式无需上行热点，首次配置时生成独立网络凭据，保存在忽略提交的 `.local/ap-network.json` 并在重配时复用；连接设备时从该本机文件读取，工具不会打印密码。C5 单射频一次只工作在一个信道，AP 可按协商结果经 CSA 通知客户端切频，不是同时运行 2.4 GHz 和 5 GHz。STA 必须实际协商 HE20，否则断开并退避重连。热点已经启动不代表它支持 Wi-Fi 6。客户端在发送令牌前核对预置的完整 DER 证书，发现报文不能建立信任。每台板卡应使用独立密钥和配置。
 
+AP 向 STA 发起 TLS RPC 时，可在被忽略的 `.local/peer.json` 配置对端身份，并把 STA 的 `server.crt` 复制为 AP 工程的 `.local/peer.crt`；不要覆盖 AP 自己的 `server.crt`。证书 PEM 必须与配置的 SHA-256 指纹一致。无 `peer.json` 时 `TB_PEER_ENABLED` 为 0。文件字段如下：
+
+```json
+{
+  "TB_PEER_HOST": "auto",
+  "TB_PEER_TOKEN": "<STA 的 device.json 中 token 字段>",
+  "TB_PEER_CERT_SHA256": "<STA 的 device.json 中 certificate_sha256 字段>",
+  "TB_PEER_PORT": 443
+}
+```
+
+`TB_PEER_HOST` 支持 `auto`（由 AP 根据关联设备地址发现）、IP 地址或 DNS 主机名；端口可省略，默认 443。令牌和 64 位十六进制证书指纹必须成对提供，工具验证后写入本地生成的 `device_config.h`，不会输出其值。STA 不需要该对端文件。设备身份文件应从各自隔离的本机配置目录安全转移；不要提交 `.local/` 内容。
+
 首次烧录前确认芯片身份并备份完整 Flash。`build.ps1 -Flash` 会先用 esptool 读取芯片身份；默认 `-Port auto` 仅在当前唯一枚举到一个 ESP32-C5 时选择端口，检测到多个 C5 会停止。当前已确认的从机端口是 `COM8`，因此本机覆盖更新使用 `& firmware/probe-c5/tools/build.ps1 -Flash -Port COM8`。COM7 是历史 AP 记录，不能作为当前默认端口。本机已备份 4194304 字节至 `.local/original-flash.bin`。分区表保留原 NVS 的 `0x9000/0x6000` 边界。
 
 芯片身份探测不能区分两块都为 ESP32-C5 的 AP 与 STA；同时接入 AP C5 和从机 C5 时必须按板卡角色显式传入 `-Port COMx`，并先用对应角色的 `provision.py --ap` 或 STA 配置生成 `.local/device_config.h`。P4 会被 chip-id 检查拒绝，不会被 C5 刷写入口覆盖。

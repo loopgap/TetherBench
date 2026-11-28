@@ -39,6 +39,14 @@ The OpenOCD check compiled the pinned Arm parser with GPIO test stubs and observ
 python firmware/probe-c5/tools/pyocd_probe.py --endpoint <profile-id>=<ephemeral-port> -- list
 ```
 
+对已由 Gateway 建立且持有会话的实际适配器，可使用同一 Python 环境运行：
+
+```powershell
+& firmware/probe-c5/.local/debug-venv/Scripts/python.exe firmware/probe-c5/tools/hil_pyocd.py --identity <profile-id> --port <ephemeral-port>
+```
+
+该检查使用真正的 pyOCD 0.46.1 打开 TCP 适配器，读取 CMSIS-DAP INFO 并验证 1024 字节包和单包在途限制。不发出 CONNECT、SWD 或复位命令，因此不证明目标 MCU 调试通过。P4 全链路工具支持 `--pyocd-python <python.exe>`，在自身会话生命周期内执行这一检查。
+
 The standard-library tests cover TCP framing and plugin registration, named endpoint filtering, and error translation using small pyOCD API test doubles. The local C5 debug environment also installs pyOCD 0.46.1; tools/test_pyocd_installed.py verifies real plugin loading plus a CMSIS-DAP open against a bounded local responder. This does not prove radio, GPIO timing, an attached target, or GDB-server operation. Use the same Python environment for the tool and the pyOCD package. The client uses one in-flight packet, exact-length reads, a six-second socket bound and no automatic reconnect or command replay.
 
 Run the installed-package check with:

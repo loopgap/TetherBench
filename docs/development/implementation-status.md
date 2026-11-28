@@ -1,17 +1,18 @@
 # 实现与验收进度
 
-更新：2026-11-27。产品版本保持由根目录 VERSION 定义。
+更新：2026-11-29。产品版本保持由根目录 VERSION 定义。
 
 共享 C5 固件和契约已在 main 建立本地基线，并已将组件化固件、目标 MCU OTA 契约和恢复实现合入 wireless-console；分层提交但尚未推送。当前分支的 Gateway、控制台、调试适配和 TypeScript 迁移已提交并通过主机检查；每个阶段按实测证据标记，主机模拟不替代硬件验收。
 
 | 阶段 | 交付物与验收 | 状态 |
 |---|---|---|
-| 原型与控制台检查 | Gateway、模拟器、设备状态、OTA、适配器、界面回归；npm run check | 严格类型检查、Web 构建通过，48/48 测试通过（2026-11-27 复核） |
+| 原型与控制台检查 | Gateway、模拟器、设备状态、OTA、适配器、界面回归；npm run check | 严格类型检查、Web 构建通过，83/83 测试通过（2026-11-29） |
 | C5 共享实现 | 独立 IDF 组件工程、TLS RPC、租约、GPIO 协议、签名双槽 OTA、目标 MCU UART/SPI OTA 转发、双频事务与 AP/STA 信号遥测、Arm CMSIS-DAP | 主机核心与 OTA 回归通过；组件化构建和目标 OTA 恢复检查已合入；STA 双端协调、扫描年龄、部分切换补偿及接口测试通过；C5 AP+STA 协商、无线真机验收仍未完成 |
-| C5 真机验收 | 板卡独立备份、烧录启动、热点、发现、认证、故障输入、更新续传与回滚 | COM8 rev1.2 已独立备份并写入当前 0x120950 组件镜像，哈希校验通过，串口确认 TLS/发现服务启动；当前系统未枚举 COM7。Windows 热点在 2.4 GHz 协商 11bgn，临时 5 GHz 协商 11an/VHT，均无 HE20，固件按策略拒绝并退避，端到端无线验收未通过 |
+| C5 真机验收 | 板卡独立备份、烧录启动、热点、发现、认证、故障输入、更新续传与回滚 | AP/STA 经 IDF 6.1.1 构建，恢复版已烧录，AP 更新 TLS 复用版；按真实 INFO 核对身份/角色。双 C5 HE20、TLS、租约、DAP INFO 与 1198064 字节签名非活动槽 OTA 验证/取消通过。安装、断点/掉电与纯 C5 直连仍待分别验证 |
+| P4 高速数据桥 | HS USB TBLK/C5 RPC，FS USB 烧录与板级调试；P4 端口管理和 C5 路由 | IDF 6.1.1 构建与烧录通过；COM10 的 Windows Hub IOCTL 确认 High-Speed。P4/AP/STA 实际 RPC、P4 重启后 AP 无需复位、1000 轮 PING 与周期性 DAP INFO 通过。原生 USB DAP、有效带宽和目标 MCU 仍待验证 |
 | main 交付 | 完整验证、规范归档并使用 loopgap 推送 | 等待真机验收与必要检查；loopgap gh 认证已恢复，但不提前推送 |
-| wireless-console | 多设备列表、路由、引脚、终端、调试、C5/目标 OTA、无线页及响应布局 | TypeScript 类型检查、构建和 48/48 主机测试通过；目标 OTA info/upload/status/activate/abort 路由已加入并有模拟回归；UART/SPI 单次无线事务完成路由验证；当前系统仅枚举 COM8，COM7 和目标板不可用，真实 C5 控制仍受 HE20 接入点限制 |
-| 全链路验收 | 多设备隔离、后端互操作、错误恢复、资源预算及真机数据 | 待执行 |
+| wireless-console | 多设备列表、路由、引脚、终端、调试、C5/目标 OTA、无线页及响应布局 | TypeScript、Web 构建与 83/83 主机测试通过；显式 `wifi`/`p4-local`/`p4-peer` 路由覆盖状态、会话、DAP/BUS/OTA 与适配器。共享 P4 队列取消、租约 TTL 和 HE20 判定回归通过。浏览器全部操作和原生 USB 不据此宣告通过 |
+| 全链路验收 | 两颗 C5 经 Wi-Fi、AP C5 经 SPI 到 P4、P4 经 HS USB 到电脑、Gateway/Console 调试与恢复 | 电脑网络不变，最终 1000 轮 PING、22 次无线 DAP INFO、pyOCD INFO、签名非活动槽 OTA 验证/取消、租约和重连通过。DAP INFO 中位时延由基线 1261 ms 降为 492 ms。目标 SWD/总线、原生 USB DAP、外部 MCU OTA 与掉电恢复仍是发布门槛 |
 
 C5 专属文档和测试放在 firmware/probe-c5/；contracts/ 保留跨工程接口入口。编译目录、Flash 备份、证书私钥和本机凭据不提交。
 
@@ -23,9 +24,8 @@ Gateway、模拟器和控制台统一使用 TypeScript；C5 固件按 ESP-IDF �
 
 | 子系统 | 检查 | 状态 |
 |---|---|---|
-
 | 跨工程契约 | 固件帧协议、Gateway 浏览器 API、状态和资源恢复 | contracts 与 C5 文档已补齐；host 路由测试通过，仍需硬件验收 |
 | OpenOCD | 本机 OpenOCD 经 loopback 适配器调用固定 Arm 解析器 | ESP-IDF 配套 v0.12.0-esp32-20260831：18 条命令初始化通过；Windows 空 socket 轮询仍有 64 次 WSA 10035，GPIO 使用桩，无目标 SWD 证据 |
-| pyOCD | CMSIS-DAP TCP 适配、分帧、插件注册和错误映射 | 4 项标准库测试通过；本机 pyOCD 0.46.1 真实包列举和 CMSIS-DAP open 对本地 responder 通过；真实 C5 探针发现、GDB server 和目标 MCU 仍未验证 |
+| pyOCD | CMSIS-DAP TCP 适配、分帧、插件注册和错误映射 | 标准库与安装包测试通过；pyOCD 0.46.1 已经 Gateway/P4/AP/STA 打开后端并读取 INFO（协议 2.1.2、1024 字节包、单并发），未发目标 CONNECT、SWD 或复位命令。目标 GDB 与 SWD 尚未验证 |
 | USB/IP | DAP、UART CDC、SPI/I2C 设备模型与 USB/IP 报文 | 主机协议测试通过；Windows VHCI 驱动和系统枚举未验证，VID/PID 仍为实验分配 |
 | 全链路验收 | 多设备隔离、端到端更新、调试、错误恢复和硬件资源预算 | 未完成 |

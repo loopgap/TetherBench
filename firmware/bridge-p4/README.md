@@ -1,9 +1,30 @@
 # ESP32-P4 USB bridge
 
-This is the independent P4 route: COM9 is reserved for full-speed USB and COM10 for the board's high-speed USB path. The current firmware exposes a bounded CDC framing endpoint so host tooling can validate framing before the board profile is identified. A later board profile will bind the same frame queue to a TinyUSB vendor bulk interface and the C5 transport.
+The P4 bridge connects USB CDC to the SPI master link for the AP C5. It accepts the legacy 32-byte CDC frame for a local PING and fixed 1024-byte `TBLK` frames for the C5 RPC transport. The shared frame, fragmentation, polling, timeout, and no-replay rules are in [the P4–C5 contract](../../contracts/p4-c5-spi-transport.md).
 
-The 32-byte little-endian frame is fixed-size: version (1), opcode (1), sequence (2), payload length (2), payload (24), and CRC-16/IBM (2). Payload lengths above 24, invalid versions, bad CRC, and queue exhaustion fail closed. PING is the only operation answered without a C5 link. This USB frame has no approved mapping to the C5 link's 1024-byte `TBUP` transaction: the firmware does not truncate, guess a fragment protocol, or replay a non-idempotent request. DAP requests remain offline until a versioned USB fragmentation contract, the provisional [Wireless-Tag Tiny pin profile](../../contracts/wt-tiny-pin-profile.md), C5 SPI-slave transport, and physical frame evidence are all verified. The P4-to-C5 electrical and 1024-byte transaction rules are in the shared [P4-C5 SPI transport contract](../../contracts/p4-c5-spi-transport.md).
+The `WT9932P4-TINY` profile uses P4 GPIO16–20 for SPI and IRQ. GPIO21 is left untouched; the C5 EN wire is disconnected, so link recovery does not reset the AP C5. The C5 service must explicitly enable its matching `wt-tiny-p4-c5-spi-v1` profile. The default P4 SPI clock is 8 MHz.
 
-ESP-IDF 6.1.1 follows the official `espressif/esp_tinyusb` `^2.0.1~1` component range. Build with `tools/build.ps1` after activating the local IDF environment; generated build output stays ignored. The default `-UsbPort high` selects the ESP32-P4 High-Speed peripheral; use `-UsbPort full` for a separate Full-Speed image. `esp_tinyusb` installs one device stack per image, so these profiles are tested sequentially rather than advertised as simultaneous dual-port service. The CDC endpoint is a framing and smoke-test path; it is not a claim of USB High-Speed enumeration or CMSIS-DAP hardware support. Those require an identified P4 board profile and a captured USB descriptor/throughput result.
+Build with ESP-IDF 6.1.1 using `tools/build.ps1 -ExtraComponentDirs <local-component-cache>`. The bridge firmware always selects the P4 High-Speed USB peripheral for DAP and protocol data. There is no full-speed business firmware profile. The separate FS USB connection is reserved for P4 flashing and board-level debugging. The build setting selects the HS peripheral; only host USB descriptor and link evidence can confirm High-Speed enumeration. Keep build output local and ignored.
 
-The current board is an ESP32-P4 rev 3.2 with 16 MiB flash. After replacing the factory-test image, COM10 answered the fixed-frame PING and returned `LINK_OFFLINE` for a DAP request; COM9 did not answer. Keep `WT9932P4-TINY` as a provisional board profile and do not select C5 transport pins from the GPIO count or from COM9/COM10 numbering. See [`docs/validation.md`](docs/validation.md) for the evidence and remaining hardware gates.
+The HS CDC endpoint is a vendor-independent framed stream, not a native CMSIS-DAP v2 USB bulk interface. Legacy `DAP_REQUEST` remains offline. CMSIS-DAP requests and other supported C5 operations use the TBLK/TBC5 RPC path over HS USB and the wired P4–AP C5 link, then the selected AP-local or STA-peer route. Unit tests and firmware builds do not establish High-Speed enumeration, a working P4↔C5 signal path, or end-to-end SWD; see [the validation record](docs/validation.md).
+
+After flashing the P4 and enabling the AP C5 SPI profile, run `python tools/hil.py --port COM10` from this directory using a Python environment with pyserial. It uses only P4 USB CDC, verifies the AP PING diagnostics, and makes a local AP `INFO` RPC; it does not join Wi-Fi or replay a timed-out write.
+
+For the real Gateway-to-STA path, run from the repository root:
+
+```powershell
+node firmware/bridge-p4/tools/hil-chain.ts --port COM10 --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --cycles 1000 --pyocd-python firmware/probe-c5/.local/debug-venv/Scripts/python.exe
+```
+
+The local config must pin both hardware identities. The tool explicitly rejects direct computer-to-C5 Wi-Fi clients. It requires idle devices with no configured target pins, verifies sessions and reserved-pin rejection, opens the actual pyOCD backend when requested, and checks serial reconnect. It emits PING and wireless DAP INFO timings; these do not measure target SWD speed or effective payload bandwidth. Credentials and raw evidence stay under ignored `.local/` directories. See [collaboration rules](../../docs/development/collaboration.md) for serial, build and file ownership.
+
+To verify C5 OTA on the same hardware path, add both
+`--ota-image firmware/probe-c5/.local/profiles/sta/application.bin` and
+`--ota-key firmware/probe-c5/.local/profiles/sta/update.key`. This explicitly
+writes the STA's inactive slot. It requires an empty OTA journal and a matching
+project, board and running version, signs the existing 176-byte manifest with
+the local P-256 key, uploads once, checks `VERIFIED`, then aborts and reads back
+the empty journal. It never activates or reboots the candidate. If an upload
+fails, it queries the journal and only attempts cleanup of its own receiving
+or verified job; an unknown result is not replayed. This does not establish
+installation, startup rollback or power-cut recovery.

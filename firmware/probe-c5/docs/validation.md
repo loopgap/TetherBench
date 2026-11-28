@@ -54,3 +54,27 @@
 构建日志、串口原始日志、本机凭据在忽略提交的 `.local/`。协议与可复现工具留在源码目录。不得提交私钥、密码或原始 Flash。
 
 本机无线适配器为 RZ608 Wi-Fi 6E 80MHz，但客户端支持 11ax 不代表 Windows 热点以 11ax 提供服务。没有静默降级到 11n，也没有把 TLS 服务启动日志当作无线端到端通过。当前仅保留本地 main 基线，完整验收前不推送远端。
+
+## 2026-11-29 P4 中转路线与 SPI 恢复基线
+
+本节是当前实测，前面的历史 `OFFLINE`、空发现和热点 HE20 失败记录保留。电脑网络保持原连接，未加入 C5 AP，也未切换或配置 Windows 热点。COM7 是 AP `c5-d0cf13e78a98`（C5 N4 revision 1.0），COM8 是 STA `c5-cc68c72daab4`（C5 N4 revision 1.2）；角色以实际 INFO 校验，不按串口号猜测。
+
+SPI 恢复版经本机 ESP-IDF 6.1.1 分别构建：AP 1218576 字节（`0x129810`），STA 1198064 字节（`0x1247f0`）。COM7 烧录各段哈希校验通过并正常复位。COM8 各段写入与哈希校验均完成，但 watchdog-reset 后 USB 消失，esptool 报串口配置错误并以 1 退出；不能将整个烧录命令记为成功，也未盲目重刷。随后完整 1000 轮链路检查确认该 STA 应用正常在线。
+
+SPI 短事务、连续坏 CRC、driver 未归还 descriptor、pending-stop 与 free 失败的回归通过；其中六个新增场景在旧实现中先确认失败。服务保留 DMA、GPIO 和组包/结果/序号状态，运输错误不会删除 link task 或重放硬件操作。`tools/test_core.py` 通过，包含 Arm DAP 的 2066 条 fuzz 边界检查；不能据此推断最初物理故障的原因。
+
+电脑实际经过 P4 HS USB、AP SPI、AP 到 STA TLS 完成 1000 次 PING 及 22 次无线 DAP INFO。租约、TCP DAP、pyOCD 0.46.1 INFO、保留引脚拒绝和串口重连通过。STA 报告 HE20=true、PHY=6、信道 6、RSSI -47 dBm。初始 AP 空闲/最低堆为 112724/108252 字节，STA 为 122160/115524 字节。重启 P4 后，无需复位 AP 即可恢复 PING/INFO。
+
+复用 TLS 之前的无线 DAP INFO 中位时延为 1261.341 ms，PING 中位时延为 4.687 ms；完整分位数与原始日志入口见 [P4 验证记录](../../bridge-p4/docs/validation.md)。这不是目标 SWD、电气速度、有效带宽、OTA 安装或掉电恢复的验收。纯 C5 电脑直连路线也仍须独立验证。
+
+## 2026-11-29 TLS 复用与非活动槽 OTA
+
+最终源码在 ESP-IDF 6.1.1 下分别构建 AP `0x129e60`（1220192 字节）和 STA `0x1247f0`（1198064 字节）成功；AP OTA 槽仍剩 38%。仅 AP 需要更新 TLS peer 功能，COM7 的身份已核对，最终应用写入哈希校验及复位通过。STA 保持已验证的恢复版运行镜像，本次没有激活 OTA 候选。
+
+单条认证 TLS 连接由 link task 独占。原样抽取固件 C 区域运行的 31 个默认场景及 1 个 trace 场景通过，覆盖身份校验前不发送令牌、冷热复用、部分收发、失败不重放、5000 ms 总期限、HTTP/TBC5 边界与连接回收。完整 `tools/test_core.py` 通过，修改涉及的自有 C/C++ 文件符合项目 clang-format；默认镜像未启用逐请求 trace。
+
+真实 Gateway/P4/AP/STA 最终 HIL 通过 1000 次 PING、22 次无线 DAP INFO、pyOCD 0.46.1 INFO、租约独占/续租/释放、保留引脚拒绝及串口重连。无线 DAP INFO 中位时延 491.889 ms，p95 519.372 ms；PING 中位时延 4.704 ms，p95 5.120 ms。最终 AP 空闲/最低堆 86288/70716 字节，STA 121928/114592 字节。电脑未加入 C5 网络，前后 WLAN 配置一致。
+
+STA 非活动槽实际接收 1198064 字节镜像，上传耗时 74.984 秒，包含协议和 Flash 开销的有效镜像速率为 15977.7 字节/秒。P-256 manifest、Flash 全镜像摘要、项目和版本检查通过，状态达到完整 `VERIFIED`；随后取消并读回空 journal、无 pending boot、运行身份和版本不变。未发送激活或复位命令，因此不代表启动确认、掉电或回滚已通过。HIL 先释放 OTA 期间不用的 AP 会话，完成后重新获取，避免把正确的租约到期误判为设备故障。
+
+根目录 `npm run check` 最终 83/83 通过。Gateway acquire/显式续租/后台续租统一为 60000 ms，后台维护不延长本地截止时间；四处 HE20 消费者均使用稳定 `wifi.he20` 字段。AP/STA 双频实机切换、纯 C5 电脑直连路线、目标 MCU 和原生 USB DAP 仍待各自验收。完整命令、失败保留记录和原始日志入口见 [P4 验证记录](../../bridge-p4/docs/validation.md)。
