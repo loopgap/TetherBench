@@ -4,6 +4,8 @@
 
 此文件是 Gateway、Probe C5、未来 Bridge/Hosted 项目访问共享 C5 的契约入口。权威字段和行为放在 [C5 协议](../firmware/probe-c5/docs/protocol.md)。实现、工具、详细文档和测试随独立 C5 工程维护。改变跨工程行为时同步修改文档、实现与调用方检查。
 
+P4 USB 桥接路线使用独立的 [P4 帧契约](bridge-p4.md)，与本文件的纯 C5 无线 RPC 验收分开计证。
+
 - TLS `POST /v1/rpc` 承载有限长度二进制帧，不使用 Gateway 的模拟 HTTP API 连接固件。
 - C5 独占其 GPIO 和总线；其他固件不得依赖它的私有源码。
 - RPC 字段、状态码和事务恢复以 [C5 协议](../firmware/probe-c5/docs/protocol.md) 为准：格式错误、当前状态冲突、资源忙和 I/O 失败必须使用各自定义的状态码。
