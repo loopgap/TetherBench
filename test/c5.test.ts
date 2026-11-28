@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { once } from 'node:events';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import type { Duplex } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { Server } from 'node:http';
@@ -12,6 +12,8 @@ import { C5Registry, verifyC5CertificateFingerprint } from '../apps/gateway/c5.t
 import type { C5ClientOptions, C5Profile } from '../apps/gateway/c5.ts';
 import { uploadC5, uploadTarget } from '../apps/gateway/c5-routes.ts';
 import { createGatewayServer } from '../apps/gateway/server.ts';
+import { P4Bridge } from '../apps/gateway/p4-bridge.ts';
+import type { P4PortDescriptor, P4PortFactory, P4SerialPort } from '../apps/gateway/p4-bridge.ts';
 
 function loopbackUrl(server: Server): string {
   const address = server.address();
@@ -31,7 +33,7 @@ function fixtures() {
     clientFactory(options: C5ClientOptions) {
       const client: Record<string, any> = { ...options, lease: 0n, pins: Buffer.alloc(48), received: 0, phase: 0, job: 0n, targetReceived: 0, targetCheckpoint: 0, targetTotal: 0, targetPhase: 0, targetJob: 0n, targetProtocol: 0, targetStatusProtocol: 0, targetImage: Buffer.alloc(0), targetWriteOffsets: [], targetOverreport: false, closed: false, malformedOta: false,
         close() { this.closed = true; }, async info() { if (this.closed) throw new Error('client is closed'); if (this.fail) throw new Error('connection lost'); return { id: 'c5-00000000000' + options.id.slice(-1), board: 'esp32c5-n4', pendingBoot: Boolean(this.pendingBoot) }; },
-        async acquire() { this.lease = 42n; }, async renew(ttl = 30000) { this.renewed = true; this.renewTtl = ttl; }, async release() { this.lease = 0n; },
+        async acquire(ttl = 30000) { this.acquireTtl = ttl; this.lease = 42n; }, async renew(ttl = 30000) { this.renewed = true; this.renewTtl = ttl; }, async release() { this.lease = 0n; },
         async rpc(op: number, data: Buffer = Buffer.alloc(0)) {
           if (op === OP.PINS) { data.copy(this.pins, (data[0] - 1) * 12); return Buffer.alloc(0); }
           if (op === OP.CONFIG) return this.pins;
@@ -91,11 +93,118 @@ test('C5 frames reject truncation, mismatched owners and oversized data', () => 
   assert.throws(() => decodeResponse(encodeFrame(OP.INFO, 1, 0n, Buffer.alloc(0), 0x8004), OP.INFO, 1, 0n), ProbeError);
 });
 
+test('P4 provides identity-checked status, leases, DAP and recovery without a host Wi-Fi connection', async () => {
+  let directConnections = 0, discoveries = 0, failUnknown = false, failLease = false, wrongIdentity = false, wrongRole = false;
+  const profiles: C5Profile[] = [1, 2].map((number) => ({ id: 'probe-' + number, name: 'C5 ' + number,
+    identity: 'c5-00000000000' + number, fingerprint: String(number).repeat(64), token: String(number).repeat(64), certificate: Buffer.from('cert-' + number) }));
+  const registry = new C5Registry(profiles, { discovery: async () => { discoveries++; return []; }, clientFactory() { directConnections++; throw new Error('Host Wi-Fi must not be used.'); } });
+  class Port extends PassThrough implements P4SerialPort {
+    isOpen = true;
+    set(_options: { dtr: boolean; rts: boolean }, callback: (error: Error | null) => void) { callback(null); }
+    close(callback?: (error: Error | null) => void) { this.isOpen = false; this.end(); this.emit('close'); callback?.(null); }
+  }
+  let port: Port;
+  const ports: P4PortFactory = { async list(): Promise<P4PortDescriptor[]> { return [{ path: 'P4-HS-CANDIDATE' }]; }, async open() { port = new Port(); return port; } };
+  const seen: Array<{ route: string; op: number; payload: Buffer; lease: bigint }> = [];
+  const bridge = new P4Bridge({ ports, createClient: () => ({
+    async ping() { return { role: 'AP C5', linkProfile: 1, wifiReady: true, channel: 36, rssiDbm: -40 }; },
+    async rpc(route: 'local' | 'peer', op: number, payload: Buffer, lease: bigint) {
+      seen.push({ route, op, payload: Buffer.from(payload), lease });
+      if (op === OP.INFO) return Buffer.from(JSON.stringify({ id: wrongIdentity ? 'c5-ffffffffffff' : route === 'local' ? profiles[0].identity : profiles[1].identity,
+        board: 'esp32c5-n4', version: 'test', idf: '6.1.1', protocol: 1, maxPayload: 4096, dapPacket: 1024, leaseActive: false, allowedPins: 0,
+        freeHeap: 1000, minHeap: 900, wifi: { ip: '192.168.4.2', ap: wrongRole || route === 'local', channel: 36, rssi: -40, phy: 6, he20: true },
+        otaAvailable: true, pendingBoot: false, bandStage: 0, capabilities: [] }));
+      if (op === OP.ACQUIRE) { assert.equal(lease, 0n); const grant = Buffer.alloc(12); grant.writeBigUInt64LE(route === 'local' ? 41n : 42n); grant.writeUInt32LE(payload.readUInt32LE(), 8); return grant; }
+      if (op === OP.OTA_STATUS) return Buffer.alloc(28);
+      if (op === OP.CONFIG) return Buffer.alloc(48);
+      if (op === OP.RENEW || op === OP.RELEASE) { assert.equal(lease, route === 'local' ? 41n : 42n); return Buffer.alloc(0); }
+      if (failUnknown) throw Object.assign(new Error('CDC reply timed out.'), { code: 'p4_timeout', outcomeUnknown: true });
+      if (failLease) throw new ProbeError(4);
+      return Buffer.from([0, 0xf0]);
+    }, close() { port.destroy(); },
+  }) });
+  const server = createGatewayServer({ c5Registry: registry, p4Bridge: bridge });
+  try {
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const address = server.address(); assert.ok(address && typeof address !== 'string');
+    const base = `http://127.0.0.1:${address.port}`;
+    const peerHeaders = { 'X-TetherBench-Transport': 'p4-peer' }, localHeaders = { 'X-TetherBench-Transport': 'p4-local' };
+    const listed = await fetch(`http://127.0.0.1:${address.port}/api/v1/p4`).then((reply) => reply.json()) as { ports: Array<{ path: string; usbSpeed: string }> };
+    assert.deepEqual(listed.ports.map(({ path, usbSpeed }) => ({ path, usbSpeed })), [{ path: 'P4-HS-CANDIDATE', usbSpeed: 'not-reported' }]);
+    const connected = await fetch(`http://127.0.0.1:${address.port}/api/v1/p4/connect`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: 'P4-HS-CANDIDATE' }) });
+    assert.equal(connected.status, 200);
+    const ping = await fetch(`http://127.0.0.1:${address.port}/api/v1/p4/ping`, { method: 'POST' });
+    assert.equal(ping.status, 200);
+    assert.equal((await fetch(base + '/api/v1/c5/probe-2', { headers: peerHeaders })).status, 200);
+    assert.equal((await fetch(base + '/api/v1/c5/probe-1/refresh', { method: 'POST', headers: localHeaders })).status, 200);
+    const acquired = await fetch(base + '/api/v1/c5/probe-2/session', { method: 'POST', headers: peerHeaders });
+    assert.equal(acquired.status, 201);
+    const session = await acquired.json() as { id: string };
+    const localAcquired = await fetch(base + '/api/v1/c5/probe-1/session', { method: 'POST', headers: localHeaders });
+    assert.equal(localAcquired.status, 201);
+    const localSession = await localAcquired.json() as { id: string };
+    await registry.refresh(); await registry.maintain();
+    assert.equal(directConnections, 0); assert.equal(discoveries, 0);
+    const response = await fetch(base + '/api/v1/c5/probe-2/dap', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: session.id, data: '00f0', transport: 'p4-peer' }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as { data: string }).data, '00f0');
+    assert.deepEqual(seen.filter((item) => item.op === OP.DAP), [{ route: 'peer', op: OP.DAP, payload: Buffer.from([0, 0xf0]), lease: 42n }]);
+
+    failUnknown = true;
+    const unknown = await fetch(base + '/api/v1/c5/probe-2/dap', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: session.id, data: '00f0', transport: 'p4-peer' }),
+    });
+    assert.equal(unknown.status, 504);
+    assert.equal((await unknown.json() as { error: { code: string } }).error.code, 'p4_outcome_unknown');
+    assert.equal(registry.record('probe-2').connected, false);
+    assert.equal(registry.session('probe-2', session.id).id, session.id);
+    assert.equal(seen.filter((item) => item.op === OP.DAP).length, 2);
+    failUnknown = false; await bridge.ping();
+    assert.equal((await fetch(base + '/api/v1/c5/probe-2/refresh', { method: 'POST', headers: peerHeaders })).status, 200);
+
+    failLease = true;
+    const expired = await fetch(base + '/api/v1/c5/probe-2/dap', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: session.id, data: '00f0', transport: 'p4-peer' }) });
+    assert.equal(expired.status, 409); assert.equal(registry.record('probe-2').session, null);
+    assert.equal(registry.client(registry.record('probe-2')).lease, 0n);
+    assert.equal(bridge.status().linkState, 'ready'); failLease = false;
+
+    await bridge.disconnect(); await bridge.connect('P4-HS-CANDIDATE'); await bridge.ping();
+    wrongIdentity = true;
+    const mismatch = await fetch(base + '/api/v1/c5/probe-2/refresh', { method: 'POST', headers: peerHeaders });
+    assert.equal(mismatch.status, 409); assert.equal((await mismatch.json() as { error: { code: string } }).error.code, 'p4_identity_mismatch');
+    wrongIdentity = false; wrongRole = true;
+    const roleMismatch = await fetch(base + '/api/v1/c5/probe-2/refresh', { method: 'POST', headers: peerHeaders });
+    assert.equal(roleMismatch.status, 409); assert.equal((await roleMismatch.json() as { error: { code: string } }).error.code, 'p4_route_target_mismatch');
+    wrongRole = false;
+    assert.equal((await fetch(base + '/api/v1/c5/probe-2/refresh', { method: 'POST', headers: peerHeaders })).status, 200);
+    const reacquired = await fetch(base + '/api/v1/c5/probe-2/session', { method: 'POST', headers: peerHeaders });
+    assert.equal(reacquired.status, 201); const recovered = await reacquired.json() as { id: string };
+    assert.equal((await fetch(base + '/api/v1/c5/probe-2/session/' + recovered.id + '/renew', { method: 'POST', headers: peerHeaders })).status, 200);
+    assert.equal((await fetch(base + '/api/v1/c5/probe-2/session/' + recovered.id, { method: 'DELETE', headers: peerHeaders })).status, 200);
+    assert.equal((await fetch(base + '/api/v1/c5/probe-1/session/' + localSession.id, { method: 'DELETE', headers: localHeaders })).status, 200);
+    assert.equal(directConnections, 0); assert.equal(discoveries, 0);
+  } finally { server.close(); await once(server, 'close'); }
+});
+
 test('C5 profile identity rejects a certificate whose DER fingerprint differs from credentials', () => {
   const certificateDer = Buffer.from('certificate DER fixture');
   const fingerprint = createHash('sha256').update(certificateDer).digest('hex');
   assert.equal(verifyC5CertificateFingerprint(certificateDer, fingerprint.toUpperCase()), fingerprint);
   assert.throws(() => verifyC5CertificateFingerprint(certificateDer, '0'.repeat(64)), /does not match/);
+});
+
+test('an offline profile alias cannot bind a P4 endpoint without a hardware identity pin', async () => {
+  const { registry } = fixtures(); let routed = 0;
+  try {
+    await assert.rejects(registry.selectTransport('probe-1', { name: 'p4-peer', connectionId: 1, rpc: async () => { routed++; return Buffer.alloc(0); } }),
+      { code: 'p4_identity_unconfigured' });
+    assert.equal(routed, 0); assert.equal(registry.record('probe-1').client, null);
+  } finally { registry.close(); }
 });
 
 test('HTTPS receives a TLS socket only after the provisioned certificate matches', async () => {
@@ -138,7 +247,7 @@ function bandFixtures({ failConfirm = null, apRole = null }: { failConfirm?: num
     fingerprint: String(number).repeat(64), token: String(number).repeat(64), certificate: Buffer.from('cert-' + number) }));
   registry = new C5Registry(profiles, { now: () => 1000, discovery: async () => [], sleep: async () => {}, clientFactory(options: C5ClientOptions) {
     const number = Number(options.id.slice(-1)), currentChannel = 6, identity = 'c5-00000000000' + number;
-    const client: Record<string, any> = { ...options, lease: 0n, closed: false, renewCount: 0, wifi: { ap: apRole === number, channel: currentChannel, rssi: number === 1 ? -80 : -78, phy: 5 }, bandStage: 0,
+    const client: Record<string, any> = { ...options, lease: 0n, closed: false, renewCount: 0, wifi: { ap: apRole === number, channel: currentChannel, rssi: number === 1 ? -80 : -78, phy: 6, he20: true }, bandStage: 0,
       close() { this.closed = true; },
       async info() { return { id: identity, board: 'esp32c5-n4', bandStage: this.bandStage, wifi: { ...this.wifi } }; },
       async acquire() { this.lease = BigInt(number); }, async renew() { this.renewCount++; }, async release() { this.lease = 0n; },
@@ -174,7 +283,7 @@ function bandFixtures({ failConfirm = null, apRole = null }: { failConfirm?: num
   return { registry, clients, events };
 }
 
-test('dual-C5 band change holds both leases, measures a common AP and confirms both devices', async () => {
+test('dual-C5 HE20 phy6 band change holds both leases and verifies both devices through finalization', async () => {
   const { registry, clients, events } = bandFixtures();
   try {
     await registry.refresh();
@@ -202,6 +311,53 @@ test('dual-C5 channel negotiation rejects either AP-role device before renewing 
       assert.equal(registry.record('band-2').busy, false);
     } finally { registry.close(); }
   }
+});
+
+test('dual-C5 channel negotiation rejects either HT40 phy5 device before renewing leases or switching', async () => {
+  for (const ht40 of [[0], [1], [0, 1]]) {
+    const { registry, clients, events } = bandFixtures();
+    try {
+      await registry.refresh();
+      for (const index of ht40) Object.assign(clients[index].wifi, { phy: 5, he20: false });
+      await registry.refresh();
+      const first = await registry.acquire('band-1'), second = await registry.acquire('band-2');
+      await assert.rejects(registry.negotiateBand('band-1', first.id, 'band-2', second.id), { code: 'wifi6_sta_required' });
+      assert.deepEqual(clients.map((client) => client.renewCount), [0, 0]);
+      assert.deepEqual(clients.map((client) => client.wifi.channel), [6, 6]); assert.deepEqual(events, []);
+    } finally { registry.close(); }
+  }
+});
+
+test('current-link sampling accepts HE20 phy6 and rejects HT40 or unreported HE20 status', async () => {
+  const { registry, clients } = bandFixtures();
+  try {
+    await registry.refresh();
+    const sample = await registry.measureCurrentLink(registry.record('band-1'));
+    assert.equal(sample.rssi, -80); assert.equal(sample.loss_permille, 0); assert.equal(sample.samples, 5);
+    for (const he20 of [false, undefined, null]) {
+      Object.assign(clients[0].wifi, { phy: 5, he20 });
+      await assert.rejects(registry.measureCurrentLink(registry.record('band-1')), { code: 'wifi6_measurement_invalid' });
+    }
+  } finally { registry.close(); }
+});
+
+test('dual-C5 finalization rejects a link that reports HT40 instead of HE20', async () => {
+  const { registry, clients, events } = bandFixtures();
+  try {
+    await registry.refresh();
+    for (const client of clients) {
+      const rpc = client.rpc.bind(client);
+      client.rpc = async (op: number, data: Buffer = Buffer.alloc(0)) => {
+        const result = await rpc(op, data);
+        if (op === OP.BAND_FINALIZE) Object.assign(client.wifi, { phy: 5, he20: false });
+        return result;
+      };
+    }
+    const first = await registry.acquire('band-1'), second = await registry.acquire('band-2');
+    await assert.rejects(registry.negotiateBand('band-1', first.id, 'band-2', second.id), { code: 'band_finalize_unverified' });
+    assert.equal(events.filter(([kind]) => kind === 'cancel').length, 2);
+    assert.deepEqual(clients.map((client) => client.wifi.channel), [6, 6]);
+  } finally { registry.close(); }
 });
 
 test('dual-C5 coordinator compensates both devices after one confirmation fails', async () => {
@@ -282,6 +438,43 @@ test('C5 lease renewal extends the Gateway session by the same interval', async 
     const renewed = await registry.renew('probe-1', session.id);
     assert.equal(clients[0].renewTtl, 60000);
     assert.equal(renewed.deadline, 66000);
+  } finally { registry.close(); }
+});
+
+test('C5 acquire and maintenance use the session TTL without extending an idle session', async () => {
+  const { registry, clients, advance } = fixtures();
+  try {
+    await registry.refresh(); const session = await registry.acquire('probe-1');
+    assert.equal(clients[0].acquireTtl, 60000);
+    assert.equal(session.deadline, 61000);
+    advance(5000); await registry.maintain();
+    assert.equal(clients[0].renewTtl, 60000);
+    assert.equal(registry.session('probe-1', session.id).deadline, session.deadline);
+    advance(55000); await registry.maintain();
+    assert.equal(registry.record('probe-1').session, null);
+    assert.equal(clients[0].lease, 0n);
+  } finally { registry.close(); }
+});
+
+test('a foreground session waits for background maintenance without admitting another waiter', async () => {
+  const { registry, clients } = fixtures();
+  try {
+    await registry.refresh();
+    let finishInfo!: () => void, infoStarted!: () => void;
+    const entered = new Promise<void>((resolve) => { infoStarted = resolve; });
+    const pendingInfo = new Promise<void>((resolve) => { finishInfo = resolve; });
+    const info = clients[0].info.bind(clients[0]);
+    clients[0].info = async () => { infoStarted(); await pendingInfo; return info(); };
+    const maintenance = registry.maintain();
+    await entered;
+    const acquisition = registry.acquire('probe-1').then((session) => ({ session, error: null }), (error: unknown) => ({ session: null, error }));
+    await assert.rejects(registry.acquire('probe-1'), { code: 'device_busy' });
+    assert.equal(clients[0].lease, 0n);
+    finishInfo(); await maintenance;
+    const result = await acquisition;
+    assert.equal(result.error, null);
+    assert.equal(result.session?.deviceId, 'probe-1');
+    assert.equal(clients[0].lease, 42n);
   } finally { registry.close(); }
 });
 

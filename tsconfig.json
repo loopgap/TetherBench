@@ -13,5 +13,5 @@
     "types": ["node"],
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["apps/**/*.ts", "test/**/*.ts", "firmware/probe-c5/tools/**/*.ts"]
+  "include": ["apps/**/*.ts", "test/**/*.ts", "firmware/probe-c5/tools/**/*.ts", "firmware/bridge-p4/tools/**/*.ts"]
 }

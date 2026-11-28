@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { C5Registry, ControlError, loadC5Profiles } from './c5.ts';
 import { handleC5 } from './c5-routes.ts';
 import { C5Adapters } from './c5-adapters.ts';
+import { P4Bridge, P4BridgeError } from './p4-bridge.ts';
+import { P4LinkError } from './p4-tblk.ts';
 
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_DEVICES = 64;
@@ -67,6 +69,12 @@ function fail(status: number, code: string, message: string): never {
   throw new HttpError(status, code, message);
 }
 
+function emptyBody(request: IncomingMessage): void {
+  if (request.headers['transfer-encoding'] || Number(request.headers['content-length'] ?? 0) !== 0) {
+    fail(400, 'unexpected_body', 'This operation has no request body.');
+  }
+}
+
 async function readJson(request: IncomingMessage): Promise<unknown> {
   const deadline = setTimeout(() => request.destroy(new Error('JSON request body timed out.')), 10000);
   deadline.unref();
@@ -120,10 +128,11 @@ function publicDevice(device: GatewayDevice) {
   };
 }
 
-export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepIntervalMs = 1_000, c5Registry = new C5Registry() }: {
+export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepIntervalMs = 1_000, c5Registry = new C5Registry(), p4Bridge = new P4Bridge() }: {
   heartbeatTimeoutMs?: number;
   sweepIntervalMs?: number;
   c5Registry?: C5Registry;
+  p4Bridge?: P4Bridge;
 } = {}): Server {
   const devices = new Map<string, GatewayDevice>();
   const sessions = new Map<string, GatewaySession>();
@@ -161,7 +170,24 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       return;
     }
     const pathname = url.pathname;
-    if (await handleC5({ request, response, pathname, registry: c5Registry, adapters, readJson, json })) return;
+    if (request.method === 'GET' && pathname === '/api/v1/p4') {
+      const listed = await p4Bridge.listPorts();
+      json(response, 200, { ...p4Bridge.status(), ...listed }); return;
+    }
+    if (request.method === 'POST' && pathname === '/api/v1/p4/connect') {
+      const body = await readJson(request);
+      if (!isRecord(body) || typeof body.path !== 'string') fail(400, 'invalid_port', 'Select a serial port path explicitly.');
+      json(response, 200, await p4Bridge.connect(body.path)); return;
+    }
+    if (request.method === 'POST' && pathname === '/api/v1/p4/disconnect') {
+      emptyBody(request);
+      json(response, 200, await p4Bridge.disconnect()); return;
+    }
+    if (request.method === 'POST' && pathname === '/api/v1/p4/ping') {
+      emptyBody(request);
+      json(response, 200, await p4Bridge.ping()); return;
+    }
+    if (await handleC5({ request, response, pathname, registry: c5Registry, adapters, p4Bridge, readJson, json })) return;
 
     const staticFile = STATIC_FILES.get(pathname);
     if (request.method === 'GET' && staticFile) {
@@ -276,8 +302,15 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     void handle(request, response).catch((error: unknown) => {
       if (response.headersSent || response.destroyed) return;
-      if (error instanceof HttpError || error instanceof ControlError) {
+      if (error instanceof HttpError || error instanceof ControlError || error instanceof P4BridgeError) {
         json(response, error.status, { error: { code: error.code, message: error.message } });
+        return;
+      }
+      if (error instanceof P4LinkError) {
+        const status = ['p4_link_offline', 'p4_disconnected', 'p4_link_not_ready'].includes(error.code) ? 503
+          : ['p4_timeout', 'p4_link_timeout'].includes(error.code) ? 504
+          : ['p4_link_busy', 'p4_queue_full'].includes(error.code) ? 409 : 502;
+        json(response, status, { error: { code: error.code, message: error.message } });
         return;
       }
       if (error instanceof URIError) {
@@ -296,7 +329,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     }
   }, Math.max(10, Math.min(sweepIntervalMs, heartbeatTimeoutMs)));
   timer.unref();
-  server.once('close', () => { clearInterval(timer); adapters.close(); c5Registry.close(); });
+  server.once('close', () => { clearInterval(timer); adapters.close(); c5Registry.close(); p4Bridge.close(); });
   server.requestTimeout = 200000; server.headersTimeout = 10000;
   return server;
 }

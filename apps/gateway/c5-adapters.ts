@@ -1,7 +1,7 @@
 import { createServer } from 'node:net';
 import type { AddressInfo, Socket } from 'node:net';
 import { ControlError } from './c5.ts';
-import type { C5AdapterEntry, C5AdapterType, C5Registry } from './c5.ts';
+import type { C5AdapterEntry, C5AdapterType, C5Registry, C5RpcTransport } from './c5.ts';
 import { OP } from '../../firmware/probe-c5/tools/client.ts';
 import { C5UsbModel, startUsbIp } from '../../firmware/probe-c5/tools/usbip.ts';
 
@@ -64,6 +64,7 @@ export class C5Adapters {
   readonly registry: C5Registry;
   readonly entries: Map<string, C5AdapterEntry>;
   readonly timer: ReturnType<typeof setInterval>;
+  private closed = false;
   constructor(registry: C5Registry) {
     this.registry = registry; this.entries = new Map<string, C5AdapterEntry>();
     this.timer = setInterval(() => this.sweep(), 1000); this.timer.unref();
@@ -75,37 +76,54 @@ export class C5Adapters {
     }
   }
   list(id: string) { const entry = this.entries.get(id); return entry?.server ? [{ type: entry.type, host: '127.0.0.1', port: entry.server.port, connected: entry.server.connected }] : []; }
-  async start(id: string, sessionId: string, type: C5AdapterType): Promise<{ type: C5AdapterType; host: string; port: number; connected: boolean; configuration: string }> {
+  async start(id: string, sessionId: string, type: C5AdapterType, transport?: C5RpcTransport): Promise<{ type: C5AdapterType; host: string; port: number; connected: boolean; configuration: string }> {
     if (!['openocd', 'usb-dap', 'usb-uart', 'usb-spi', 'usb-i2c'].includes(type)) throw new ControlError(400, 'adapter_type', 'Unsupported C5 adapter.');
-    return this.registry.run(id, async (record) => {
+    if (this.closed) throw new ControlError(503, 'gateway_stopping', 'C5 adapters are stopping.');
+    this.registry.owner(this.registry.record(id), sessionId);
+    if (this.entries.has(id)) throw new ControlError(409, 'adapter_active', 'Stop the current adapter first.');
+    const entry: C5AdapterEntry = { type, sessionId, controller: new AbortController(), server: null };
+    this.entries.set(id, entry);
+    try { return await this.registry.run(id, async (record) => {
+      if (this.entries.get(id) !== entry) throw new ControlError(409, 'adapter_stopped', 'C5 adapter startup was stopped.');
       this.registry.owner(record, sessionId);
-      if (this.entries.has(id)) throw new ControlError(409, 'adapter_active', 'Stop the current adapter first.');
-      const entry: C5AdapterEntry = { type, sessionId, server: null };
-      const command = (op: number, payload: Buffer) => this.registry.command(id, sessionId, op, payload, { adapter: entry, wait: true });
+      const command = (op: number, payload: Buffer) => this.registry.command(id, sessionId, op, payload, { adapter: entry, wait: true, transport });
       let server: NonNullable<C5AdapterEntry['server']>;
       const info = record.info;
       if (!info) throw new ControlError(503, 'device_offline', 'C5 device information is unavailable.');
+      record.adapter = entry;
       if (type === 'openocd') server = await startDapTcp((payload) => command(OP.DAP, payload));
       else {
         let uart: UsbUartConfiguration | null = null;
         if (type === 'usb-uart') {
-          const data = await this.registry.client(record).rpc(OP.CONFIG, Buffer.alloc(0), 0n);
+          const data = transport
+            ? await transport(OP.CONFIG, Buffer.alloc(0), 0n)
+            : await this.registry.client(record).rpc(OP.CONFIG, Buffer.alloc(0), 0n);
           if (data.length !== 48 || !data[13]) throw new ControlError(409, 'uart_unconfigured', 'Configure UART pins before starting CDC ACM.');
           uart = { count: data[13], hz: data.readUInt32LE(16), pins: [0,1,2,3].map((index) => data.readInt8(20 + index)) };
         }
         server = await listenUsbIp(() => new UsbModel(type.slice(4), info.id, command, uart), info.id, type.slice(4));
       }
+      if (this.entries.get(id) !== entry) {
+        server.close();
+        throw new ControlError(409, 'adapter_stopped', 'C5 adapter startup was stopped.');
+      }
       entry.server = server;
-      record.adapter = entry; this.entries.set(id, entry);
       const configuration = type === 'openocd' ? ['adapter driver cmsis-dap', 'cmsis-dap backend tcp', 'cmsis-dap tcp host 127.0.0.1', 'cmsis-dap tcp port ' + server.port, 'cmsis-dap tcp min_timeout 5500', 'transport select swd', 'adapter speed 1000', '', 'pyOCD 0.46.1:', 'python firmware/probe-c5/tools/pyocd_probe.py --endpoint ' + id + '=' + server.port + ' -- list'].join(String.fromCharCode(10))
         : 'USB/IP 127.0.0.1:' + server.port + ', busid 1-1' + String.fromCharCode(10) + '需要安装支持指定端口的 USB/IP 客户端驱动。仅本机访问；挂载与系统枚举仍需验证。';
       return { ...this.list(id)[0], configuration };
-    });
+    }); } catch (error) {
+      if (this.entries.get(id) === entry) this.stop(id);
+      throw error;
+    }
   }
   stop(id: string, sessionId?: string): { stopped: true } {
     const record = this.registry.record(id); if (sessionId !== undefined) this.registry.owner(record, sessionId);
-    const entry = this.entries.get(id); if (entry) { entry.server?.close(); this.entries.delete(id); record.adapter = null; }
+    const entry = this.entries.get(id);
+    if (entry) {
+      entry.controller.abort(new ControlError(409, 'adapter_stopped', 'The C5 adapter no longer owns this device.'));
+      entry.server?.close(); this.entries.delete(id); record.adapter = null;
+    }
     return { stopped: true };
   }
-  close(): void { clearInterval(this.timer); for (const id of this.entries.keys()) this.stop(id); }
+  close(): void { this.closed = true; clearInterval(this.timer); for (const id of this.entries.keys()) this.stop(id); }
 }

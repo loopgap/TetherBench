@@ -137,6 +137,56 @@ test('device inventory escapes device text and does not turn an offline profile 
   assert.equal(view.document.getElementById('nav-device-count').textContent, '1');
 });
 
+test('P4 management shows explicit ports without claiming a USB speed, and device routes are selectable', async () => {
+  const view = await page();
+  view.run('p4 = ' + JSON.stringify({ portOpen: false, port: null, linkState: 'unchecked', ap: null, truncated: false, ports: [
+    { path: 'COM9', role: 'usb-serial-jtag', purpose: 'P4 programming and board diagnostics', selectable: false, usbSpeed: 'not-reported' },
+    { path: 'COM10', role: 'p4-app-cdc-candidate', purpose: 'P4 bridge candidate', selectable: true, usbSpeed: 'not-reported' },
+  ] }));
+  view.run('route = parseRoute("#/devices"); render()');
+  assert.match(view.root.innerHTML, /P4 数据桥/);
+  assert.match(view.root.innerHTML, /USB 速度<\/dt><dd>—<\/dd>/);
+  assert.match(view.root.innerHTML, /value="COM9"[^>]*disabled/);
+  assert.match(view.root.innerHTML, /value="COM10"/);
+  assert.match(view.root.innerHTML, /value="">手动选择端口/);
+
+  view.run('p4.portOpen = true; p4.port = p4.ports[1]; render()');
+  assert.match(view.root.innerHTML, /USB 速度未报告/);
+
+  view.run('devices = [{ id: "probe-1", name: "STA C5", host: null, connected: true, info: null, sessionActive: false, lastSeenAt: null, error: null, ota: null, adapter: null }]; transports["probe-1"] = "p4-peer"; route = parseRoute("#/devices/probe-1/debug"); render()');
+  assert.match(view.root.innerHTML, /P4 业务 USB → AP C5 → 从机 C5/);
+  assert.match(view.root.innerHTML, /value="p4-peer" selected/);
+});
+
+test('console includes the selected P4 transport in C5 RPC requests', async () => {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const view = await page(null, { fetch: async (url: string, init?: RequestInit) => {
+    requests.push({ url, init });
+    return { ok: true, json: async () => ({ data: '00f0', byteLength: 2, transactionMs: 1 }) };
+  } });
+  requests.length = 0;
+  view.run('transports["probe-1"] = "p4-peer"');
+  await view.run('command("probe-1", "dap", { data: "00f0" })');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.url, '/api/v1/c5/probe-1/dap');
+  assert.equal(JSON.parse(String(requests[0]?.init?.body)).transport, 'p4-peer');
+});
+
+test('status, refresh and session requests retain the selected P4 route in their headers', async () => {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const view = await page(null, { fetch: async (url, init) => { requests.push({ url, init }); return { ok: true, json: async () => ({ devices: [] }) }; } });
+  requests.length = 0;
+  view.run('transports["probe-1"] = "p4-peer"');
+  for (const [suffix, method] of [['', 'GET'], ['/refresh', 'POST'], ['/session', 'POST'], ['/session/saved', 'GET'], ['/session/saved/renew', 'POST'], ['/session/saved', 'DELETE']]) {
+    await view.run('api(path("probe-1", ' + JSON.stringify(suffix) + '), ' + JSON.stringify(method) + ')');
+  }
+  assert.equal(requests.length, 6);
+  for (const request of requests) {
+    assert.equal((request.init?.headers as Record<string, string>)['X-TetherBench-Transport'], 'p4-peer');
+    assert.equal(request.init?.body, undefined);
+  }
+});
+
 test('wireless scan view decodes the versioned 16-byte sample with age', async () => {
   const view = await page(), response = Buffer.alloc(20); response.writeUInt32LE(1); Buffer.from([1, 2, 3, 4, 5, 6]).copy(response, 4);
   response[10] = 40; response.writeInt8(-58, 11); response[12] = 1; response[13] = 3; response[14] = 5; response.writeUInt32LE(750, 16);

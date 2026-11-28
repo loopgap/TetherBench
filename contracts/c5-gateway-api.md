@@ -1,12 +1,20 @@
 # Local C5 Gateway API
 
-Status: implemented and covered by host tests; wireless hardware acceptance is pending. This API is separate from both the simulator API and the C5 firmware RPC. The firmware wire contract is [Probe C5](probe-c5.md).
+Status: implemented and covered by host tests. The Gateway/P4/AP/STA hardware path has passed identity, lease, DAP INFO, actual pyOCD INFO and reconnect checks; target I/O and update installation remain separate gates. This API is separate from both the simulator API and the C5 firmware RPC. The firmware wire contract is [Probe C5](probe-c5.md).
 
 ## Boundary and limits
 
 The prototype Gateway listens on loopback only and has no user authentication. Do not expose it to a LAN or forward its port. Requests use same-origin JSON unless an endpoint below specifies another content type. JSON bodies are limited to 16 KiB. C5 configuration accepts up to 16 named device profiles; responses never contain bearer tokens or private keys.
 
 Successful operations return JSON. Errors use `{ "error": { "code": "...", "message": "..." } }`. Device path segments must be URL encoded. Each physical probe grants at most one live session. The session ID is a local bearer capability, not browser-bound user authentication; keep it inside the local workspace. It is renewed while the console is active and is separate from Gateway-to-C5 TLS certificate identity verification.
+
+Acquisition, explicit renewal and background device renewal all request a
+60000 ms device lease. Explicit renewal extends the local session deadline;
+background maintenance does not extend it. An idle local session therefore
+still expires and is released rather than being kept alive indefinitely by
+maintenance.
+
+P4 PING preserves typed transport errors: offline/disconnected/not-ready return HTTP 503, timeouts return 504, queue/link busy return 409, and malformed upstream frames return 502. Unexpected internal errors still return 500. These classifications do not authorize replaying an ambiguous write.
 
 ## Discovery and status
 
@@ -15,7 +23,12 @@ Successful operations return JSON. Errors use `{ "error": { "code": "...", "mess
 | `GET /api/v1/c5` | Return `{ devices, discoveryError, limits }`; configured devices are polled and unpaired discovery replies are not trusted. Limits currently report 16 devices, 4096-byte firmware payloads and 1024-byte bus transactions. |
 | `POST /api/v1/c5/discover` | Refresh configured devices and return `{ devices, discoveryError }`. Request body must be empty. |
 | `GET /api/v1/c5/{id}` | Return `{ info, ota, pins }` for a connected device. `pins` is ordered SWD, UART, SPI, I2C. |
+| `POST /api/v1/c5/{id}/refresh` | Empty body. With `X-TetherBench-Transport: p4-local` or `p4-peer`, identify and bind that endpoint, including an initially offline profile, then return `{ info, ota, pins }`. `wifi` selects the provisioned Wi-Fi route. |
 | `GET /api/v1/c5/{id}/adapters` | Return locally active adapters, if any. |
+| `GET /api/v1/p4` | Return the bounded serial-port list and active P4 bridge state. USB speed is reported as unknown until descriptor-level evidence is available. |
+| `POST /api/v1/p4/connect` | `{ path }`; open only the explicitly selected application CDC path, keep DTR/RTS low, and do not reset the board. Reject the recognized USB Serial/JTAG programming interface. |
+| `POST /api/v1/p4/ping` | Empty JSON body; verify a live P4 TBLK link to an AP-role C5 before routed operations are enabled. |
+| `POST /api/v1/p4/disconnect` | Empty JSON body; close the selected application CDC path. |
 
 Each list item has `id`, `name`, `transport`, `host`, `connected`, `info`, `busy`, `sessionActive`, `lastSeenAt`, `error`, `ota`, and `adapter`. A missing or untrusted device stays offline.
 
@@ -27,14 +40,24 @@ Each list item has `id`, `name`, `transport`, `host`, `connected`, `info`, `busy
 | `GET /api/v1/c5/{id}/session/{sessionId}` | Empty body | Current session, or `409 session_expired` |
 | `POST /api/v1/c5/{id}/session/{sessionId}/renew` | Empty body | Session with extended deadline |
 | `DELETE /api/v1/c5/{id}/session/{sessionId}` | Empty body | Release ownership and active adapter |
-| `PUT /api/v1/c5/{id}/pins` | `{ sessionId, protocol, hz, pins }` | `protocol`: 1 SWD, 2 UART, 3 SPI, 4 I2C; device validates available GPIO and conflicts. |
-| `POST /api/v1/c5/{id}/dap` | `{ sessionId, data }` | `data` is even-length hexadecimal CMSIS-DAP bytes, at most 1024 bytes. Response contains hex `data`, `byteLength`, and `transactionMs`. |
-| `POST /api/v1/c5/{id}/bus` | `{ sessionId, protocol, address?, data?, receive?, timeoutMs? }` | `protocol` is UART=2, SPI=3, or I²C=4. TX and RX are each limited to 1024 bytes; at least one is nonempty; timeout is 1..100 ms. UART/SPI require address 0; I²C requires 0x08..0x77; full-duplex SPI requires equal TX/RX lengths. Returns received raw bytes. |
+| `PUT /api/v1/c5/{id}/pins` | `{ sessionId, protocol, hz, pins, transport? }` | `protocol`: 1 SWD, 2 UART, 3 SPI, 4 I2C; device validates available GPIO and conflicts. |
+| `POST /api/v1/c5/{id}/dap` | `{ sessionId, data, transport? }` | `data` is even-length hexadecimal CMSIS-DAP bytes, at most 1024 bytes. Response contains hex `data`, `byteLength`, and `transactionMs`. |
+| `POST /api/v1/c5/{id}/bus` | `{ sessionId, protocol, address?, data?, receive?, timeoutMs?, transport? }` | `protocol` is UART=2, SPI=3, or I²C=4. TX and RX are each limited to 1024 bytes; at least one is nonempty; timeout is 1..100 ms. UART/SPI require address 0; I²C requires 0x08..0x77; full-duplex SPI requires equal TX/RX lengths. Returns received raw bytes. |
 | `POST /api/v1/c5/{id}/wifi/scan` | `{ sessionId }` | Start or read the configured-SSID scan; the first request may return the firmware's busy status. |
 | `POST /api/v1/c5/{id}/wifi/negotiate` | `{ sessionId, peerId, peerSessionId? }` | Coordinate five-sample Wi-Fi 6 measurements for two paired STA devices. The Gateway scans both devices, matches common candidate channels (the BSSIDs may differ across bands), verifies a ≥10-point worst-link improvement, reserves both devices, then prepares and commits together. If `peerSessionId` is absent, the Gateway acquires and releases a temporary peer lease. A failed/partial switch sends BAND_CANCEL to both and retries compensation while either device reconnects. |
 | `POST /api/v1/c5/{id}/boot-confirm` or `/reboot` | `{ sessionId }` | Perform the named device operation. Reboot invalidates the session. |
 
-Mutating calls require a live `sessionId`. One operation per device is active at a time. BUS and DAP results are not automatically replayed when the connection outcome is ambiguous. After a transport failure, the Gateway creates a fresh TLS client for the same discovered host and carries the existing lease value only so the session can renew if the C5 still recognizes it; an expired device lease invalidates the local session. The device lease, pin release rules, protocol payloads, and firmware timeouts are defined in [the firmware protocol](../firmware/probe-c5/docs/protocol.md).
+Mutating calls require a live `sessionId`. One operation per device is active at a time. The optional `transport` field selects `wifi` (default), `p4-local` for a profile whose current INFO identifies it as AP, or `p4-peer` for a STA C5 reached through the connected P4/AP bridge. P4-routed calls require an explicit application CDC port selection and successful `/api/v1/p4/ping`; a role mismatch is rejected. The bridge wraps the same TBC5 RPC and session lease in TBLK over P4 USB High-Speed; the reported USB speed remains unknown until enumerated descriptors are captured. P4 write timeouts are result-unknown and are not replayed; read status before retrying.
+
+The P4 bridge uses High-Speed USB for DAP and protocol data. Full-Speed USB is reserved for P4 programming and board-level debugging and is not an alternate Gateway transport. `X-TetherBench-Transport: wifi|p4-local|p4-peer` also selects the route for device status, the per-device refresh endpoint, session acquisition/validation/renewal/release, and OTA uploads. A selected P4 route does not require a host Wi-Fi connection or a previously online profile. Omitted transport preserves an already bound route; a profile that has not selected a route retains the existing Wi-Fi behavior.
+
+A profile used for P4 must pin its hardware ID with `identity: "c5-<12 lowercase hex digits>"` in the local Gateway configuration. A hardware-shaped profile `id` or an INFO identity previously verified over the provisioned Wi-Fi TLS route can supply the same pin. Alias names alone do not establish hardware identity. Before enabling the route, the Gateway reads INFO through P4 and validates the supported board/protocol, the pinned ID, and AP role for `p4-local` or STA role for `p4-peer`. No bearer credential is sent over P4. The physical P4 connection and its provisioned C5 peer are the trust boundary for this route; ID matching does not provide USB cryptographic authentication.
+
+After binding, background refresh, lease renewal, status reads and commands use that P4 route. Global discovery refreshes already bound routes; use the per-device refresh endpoint or a status request carrying the transport header for the initial binding. Disconnects and timeouts preserve the local session ID until its deadline, mark the route unavailable, and never replay a mutation. After reopening and pinging P4, explicitly refresh each route so the Gateway rechecks the pinned ID and AP/STA role for the new connection. The device's lease-expired response clears the Gateway session and lease without misclassifying a valid protocol rejection as a USB transport failure. Changing transport while an adapter owns the device is rejected.
+
+A foreground request may wait for that device's background maintenance/refresh within the existing six-second, single-waiter bound. Foreground resource operations remain exclusive. Stopping or closing an adapter cancels pending startup and commands still waiting for device ownership or the shared P4 send queue. Cancellation is checked immediately before the first RPC fragment is transmitted and returns `409 adapter_stopped` without marking a healthy P4 offline. After the first fragment starts, the original command is allowed to finish receiving and release its cached result; failure can leave an unknown outcome and never causes replay. Adapter cancellation does not claim to interrupt a target transaction already dispatched.
+
+Each completely received TBC5 response, including a C5 error status, is followed by a TBLK CANCEL with the same sequence to release the AP result cache before the next RPC. This cleanup never resends the original RPC. The device lease, pin release rules, protocol payloads, and firmware timeouts are defined in [the firmware protocol](../firmware/probe-c5/docs/protocol.md).
 
 BUS forwards one bounded transaction over the existing wireless RPC. It does not provide continuous or asynchronous serial streaming; repeated requests are not a substitute for flow control. A future streaming transport needs its own versioned contract for duplex framing, backpressure, reconnect behavior, and lease-bound cancellation.
 

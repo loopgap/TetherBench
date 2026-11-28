@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { connect } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import { parseArgs, promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { C5Registry, loadC5Profiles } from '../../../apps/gateway/c5.ts';
+import type { C5OtaState, C5Session } from '../../../apps/gateway/c5.ts';
+import { createGatewayServer } from '../../../apps/gateway/server.ts';
+import type { C5DeviceInfo } from '../../probe-c5/tools/client.ts';
+import { createC5OtaManifest } from '../../probe-c5/tools/ota-manifest.ts';
+
+const { values } = parseArgs({ options: {
+  port: { type: 'string' }, config: { type: 'string' }, ap: { type: 'string' }, sta: { type: 'string' },
+  cycles: { type: 'string', default: '20' },
+  'pyocd-python': { type: 'string' },
+  'ota-image': { type: 'string' }, 'ota-key': { type: 'string' },
+} });
+const cycles = Number(values.cycles);
+assert(values.port && values.config && values.ap && values.sta && values.ap !== values.sta,
+  'Use --port COMx --config local-gateway.json --ap profile-id --sta profile-id [--cycles 20]');
+assert(Number.isInteger(cycles) && cycles >= 1 && cycles <= 1000, 'cycles must be 1..1000');
+assert(Boolean(values['ota-image']) === Boolean(values['ota-key']), 'OTA HIL requires both --ota-image and --ota-key');
+const profiles = await loadC5Profiles(values.config);
+for (const id of [values.ap, values.sta]) assert(profiles.find((profile) => profile.id === id)?.identity, 'A provisioned hardware identity is required for ' + id);
+const registry = new C5Registry(profiles, {
+  discovery: async () => [],
+  clientFactory() { throw new Error('Direct computer Wi-Fi is forbidden during P4 chain HIL'); },
+});
+const server = createGatewayServer({ c5Registry: registry });
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+type Route = 'p4-local' | 'p4-peer';
+type Detail = { info: C5DeviceInfo; pins: Array<{ count: number }>; ota: C5OtaState };
+const devices = [{ id: values.ap, route: 'p4-local' as Route }, { id: values.sta, route: 'p4-peer' as Route }];
+const sessions = new Map<string, C5Session>();
+const dapTimes: number[] = [];
+let otaCleanup: { id: string; jobId: string } | null = null;
+let stage = 'connect';
+async function api<T>(path: string, method = 'GET', route?: Route, body?: unknown, expected = 200): Promise<T> {
+  const response = await fetch(base + '/api/v1/' + path, { method,
+    headers: { ...(route ? { 'X-TetherBench-Transport': route } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30000),
+  });
+  const data = await response.json();
+  if (response.status !== expected) {
+    throw Object.assign(new Error(`${method} ${path}: ${JSON.stringify(data)}`),
+      { code: (data as { error?: { code?: string } }).error?.code });
+  }
+  return data as T;
+}
+async function detailWhenReady(id: string, route: Route): Promise<Detail> {
+  const deadline = performance.now() + 45000;
+  for (;;) {
+    try { return await api<Detail>('c5/' + id, 'GET', route); }
+    catch (error) {
+      // INFO is read-only; allow the STA's bounded reconnect backoff after AP reboot.
+      if (route !== 'p4-peer' || !(error instanceof Error) || !error.message.includes('P4/C5 link returned OFFLINE')
+        || performance.now() >= deadline) throw error;
+      await api('p4/disconnect', 'POST');
+      await delay(2000);
+      await api('p4/connect', 'POST', undefined, { path: values.port });
+      await api('p4/ping', 'POST');
+    }
+  }
+}
+async function dapInfo(id: string, route: Route): Promise<void> {
+  const started = performance.now();
+  const result = await api<{ data: string }>('c5/' + id + '/dap', 'POST', undefined,
+    { sessionId: sessions.get(id)!.id, transport: route, data: '00ff' });
+  assert.equal(result.data, '00020004', 'DAP reports a 1024-byte packet');
+  if (route === 'p4-peer') dapTimes.push(performance.now() - started);
+}
+function timings(samples: number[]) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const percentile = (fraction: number) => sorted[Math.ceil(sorted.length * fraction) - 1];
+  return { count: sorted.length, min: sorted[0], median: percentile(0.5),
+    p95: percentile(0.95), p99: percentile(0.99), max: sorted.at(-1) };
+}
+async function tcpDap(port: number): Promise<void> {
+  const socket = connect({ host: '127.0.0.1', port });
+  socket.on('error', () => {});
+  try {
+    await once(socket, 'connect');
+    const reply = new Promise<Buffer>((resolve, reject) => {
+      let data = Buffer.alloc(0);
+      socket.setTimeout(10000, () => reject(new Error('DAP TCP timed out; request was not replayed')));
+      socket.once('error', reject);
+      socket.once('close', () => reject(new Error('DAP TCP closed before a complete response')));
+      socket.on('data', (chunk) => {
+        data = Buffer.concat([data, chunk]);
+        if (data.length > 1032) reject(new Error('Oversized DAP TCP response'));
+        else if (data.length >= 8 && data.length === 8 + data.readUInt16LE(4)) resolve(data);
+      });
+    });
+    const request = Buffer.from('444150000200010000ff', 'hex');
+    socket.write(request);
+    assert.equal((await reply).toString('hex'), '444150000400020000020004');
+  } finally { socket.destroy(); }
+}
+
+try {
+  await api('p4/connect', 'POST', undefined, { path: values.port });
+  await api('p4/ping', 'POST');
+  const hardware: C5DeviceInfo[] = [];
+  for (const { id, route } of devices) {
+    stage = 'identity/session/' + id;
+    console.error(stage);
+    const detail = await detailWhenReady(id, route);
+    assert.equal(detail.info.id, profiles.find((profile) => profile.id === id)!.identity);
+    assert.equal(detail.info.wifi.ap, route === 'p4-local');
+    if (route === 'p4-peer') assert.equal(detail.info.wifi.he20, true);
+    assert.equal(detail.info.leaseActive, false, 'HIL requires an idle device');
+    assert(detail.pins.every((pin) => pin.count === 0), 'HIL never drives or reconfigures target pins');
+    assert(!detail.ota.pendingBoot && [0, 4, 5].includes(detail.ota.phase), 'HIL requires idle or terminal OTA');
+    hardware.push(detail.info);
+    console.error(JSON.stringify({ stage: 'identity', profile: id, route, info: detail.info }));
+  }
+  for (const { id, route } of devices) {
+    stage = 'session/DAP/' + id;
+    sessions.set(id, await api<C5Session>('c5/' + id + '/session', 'POST', route, undefined, 201));
+    await api('c5/' + id + '/session', 'POST', route, undefined, 409);
+    await dapInfo(id, route);
+    await api('c5/' + id + '/session/' + sessions.get(id)!.id + '/renew', 'POST', route);
+  }
+  stage = 'DAP TCP adapter';
+  const sta = devices[1];
+  const adapter = await api<{ port: number }>('c5/' + sta.id + '/adapters', 'POST', undefined,
+    { sessionId: sessions.get(sta.id)!.id, transport: sta.route, type: 'openocd' }, 201);
+  await tcpDap(adapter.port);
+  let pyocd: unknown = null;
+  if (values['pyocd-python']) {
+    stage = 'pyOCD INFO via P4/wireless';
+    const { stdout } = await promisify(execFile)(values['pyocd-python'], [
+      fileURLToPath(new URL('../../probe-c5/tools/hil_pyocd.py', import.meta.url)),
+      '--identity', sta.id, '--port', String(adapter.port),
+    ], { windowsHide: true, timeout: 30000, maxBuffer: 65536 });
+    pyocd = JSON.parse(stdout);
+  }
+  await api('c5/' + sta.id + '/adapters/stop', 'POST', undefined, { sessionId: sessions.get(sta.id)!.id });
+
+  let ota: unknown = null;
+  if (values['ota-image'] && values['ota-key']) {
+    stage = 'signed inactive-slot OTA upload/verify/abort';
+    const before = await api<Detail>('c5/' + sta.id, 'GET', sta.route);
+    assert.equal(before.ota.phase, 0, 'OTA HIL requires an empty journal');
+    const image = await readFile(values['ota-image']);
+    const manifest = createC5OtaManifest(image, await readFile(values['ota-key']), before.info);
+    const wire = Buffer.concat([manifest, image]), jobId = manifest.readBigUInt64LE().toString();
+    // The AP owns no target operation during a long STA upload; let its lease go.
+    const ap = devices[0];
+    await api('c5/' + ap.id + '/session/' + sessions.get(ap.id)!.id, 'DELETE', ap.route);
+    sessions.delete(ap.id);
+    otaCleanup = { id: sta.id, jobId };
+    const uploadStarted = performance.now();
+    // One upload attempt: an ambiguous failure must be inspected, never replayed.
+    const response = await fetch(base + '/api/v1/c5/' + sta.id + '/ota', { method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(wire.length),
+        'X-TetherBench-Session': sessions.get(sta.id)!.id, 'X-TetherBench-Transport': sta.route },
+      body: wire, signal: AbortSignal.timeout(190000) });
+    const state = await response.json() as C5OtaState;
+    assert.equal(response.status, 200, JSON.stringify(state));
+    assert.equal(state.jobId, jobId); assert.equal(state.phase, 2);
+    assert.equal(state.received, image.length); assert.equal(state.checkpoint, image.length);
+    assert.equal(state.total, image.length); assert.equal(state.pendingBoot, false);
+    const uploadMs = performance.now() - uploadStarted;
+    const verified = await api<Detail>('c5/' + sta.id, 'GET', sta.route);
+    assert.deepEqual(verified.ota, state);
+    await api('c5/' + sta.id + '/ota/abort', 'POST', undefined,
+      { sessionId: sessions.get(sta.id)!.id, transport: sta.route, jobId });
+    const after = await api<Detail>('c5/' + sta.id, 'GET', sta.route);
+    assert.equal(after.ota.phase, 0); assert.equal(after.ota.jobId, '0');
+    assert.equal(after.info.id, before.info.id); assert.equal(after.info.version, before.info.version);
+    assert.equal(after.info.pendingBoot, false);
+    otaCleanup = null;
+    ota = { imageBytes: image.length, uploadMs, bytesPerSecond: image.length * 1000 / uploadMs,
+      verified: true, aborted: true, activated: false };
+    console.error(JSON.stringify({ stage: 'inactive-slot OTA', result: ota }));
+    sessions.set(ap.id, await api<C5Session>('c5/' + ap.id + '/session', 'POST', ap.route, undefined, 201));
+  }
+
+  stage = 'SPI reserved pins';
+  await api('c5/' + values.ap + '/pins', 'PUT', undefined,
+    { sessionId: sessions.get(values.ap)!.id, transport: 'p4-local', protocol: 2, pins: [0, 1], hz: 115200 }, 409);
+  stage = 'sustained PING and wireless DAP';
+  const times: number[] = [], started = performance.now();
+  for (let i = 0; i < cycles; i++) {
+    const before = performance.now();
+    await api('p4/ping', 'POST');
+    times.push(performance.now() - before);
+    if (i % 50 === 0) await dapInfo(sta.id, sta.route);
+  }
+  stage = 'serial disconnect/reconnect';
+  await api('p4/disconnect', 'POST');
+  await api('p4/connect', 'POST', undefined, { path: values.port });
+  await api('p4/ping', 'POST');
+  const afterHardware: C5DeviceInfo[] = [];
+  for (const { id, route } of devices) {
+    await api('c5/' + id + '/refresh', 'POST', route);
+    await api('c5/' + id + '/session/' + sessions.get(id)!.id + '/renew', 'POST', route);
+    await dapInfo(id, route);
+    await api('c5/' + id + '/session/' + sessions.get(id)!.id, 'DELETE', route);
+    sessions.delete(id);
+    const detail = await api<Detail>('c5/' + id, 'GET', route);
+    assert.equal(detail.info.leaseActive, false);
+    afterHardware.push(detail.info);
+  }
+  console.log(JSON.stringify({ result: 'passed', cycles, elapsedMs: Math.round(performance.now() - started),
+    pingMs: timings(times), wirelessDapInfoMs: timings(dapTimes),
+    hardware, afterHardware, pyocd, ota, checks: ['identity', 'Wi-Fi HE20', 'status/OTA status/CONFIG', 'lease exclusivity/renew/release',
+      'CMSIS-DAP INFO', 'DAP TCP adapter', 'reserved pin rejection', 'serial reconnect'],
+    notTested: ['USB negotiated speed', 'native USB CMSIS-DAP enumeration', 'target SWD/UART/SPI transactions',
+      'OTA install or power-cut recovery', 'AP/STA band switching'],
+  }, null, 2));
+} catch (error) {
+  console.error(JSON.stringify({ result: 'failed', stage, error: error instanceof Error ? error.message : String(error) }));
+  process.exitCode = 1;
+} finally {
+  if (otaCleanup) {
+    try {
+      const { id, jobId } = otaCleanup, detail = await api<Detail>('c5/' + id, 'GET', 'p4-peer');
+      if (detail.ota.jobId === jobId && [1, 2].includes(detail.ota.phase)) {
+        await api('c5/' + id + '/ota/abort', 'POST', undefined,
+          { sessionId: sessions.get(id)!.id, transport: 'p4-peer', jobId });
+      }
+    } catch { console.error('OTA cleanup unconfirmed; inspect the device journal before another update'); }
+  }
+  for (const { id, route } of devices) {
+    const session = sessions.get(id);
+    if (session) {
+      try { await api('c5/' + id + '/session/' + session.id, 'DELETE', route); }
+      catch { console.error('Lease cleanup unconfirmed for ' + id + '; wait for the device lease timeout'); }
+    }
+  }
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}

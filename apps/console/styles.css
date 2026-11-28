@@ -142,6 +142,16 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
 .workspace-tabs a { display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 44px; padding: 9px 17px; border: 1px solid transparent; border-radius: 9px; color: #626b7f; text-decoration: none; font-size: 12px; transition: background-color 180ms, color 180ms, box-shadow 180ms; }
 .workspace-tabs a:hover { color: var(--accent); background: #ffffff73; }
 .workspace-tabs a[aria-current="page"] { border-color: #e0e5f3; color: #3b56b6; background: #fff; box-shadow: 0 2px 5px #31457e0a; font-weight: 550; }
+.route-select { display: grid; align-content: center; gap: 4px; min-width: 210px; color: var(--muted); font-size: 10px; text-align: left; }
+.route-select select { min-height: 44px; max-width: 300px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: #fff; font: inherit; }
+.p4-panel { margin: 0 0 24px; background: linear-gradient(135deg, #fff 44%, #f1f3ff); }
+.p4-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.p4-heading p { max-width: 720px; margin: 4px 0 0; }
+.p4-facts { max-width: 820px; }
+.p4-controls { display: grid; grid-template-columns: minmax(220px, 1fr) auto; align-items: end; gap: 16px; margin-top: 16px; }
+.p4-controls label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; }
+.p4-controls select { min-height: 46px; min-width: 0; padding: 10px 12px; border: 1px solid #dce1ed; border-radius: 9px; background: #fbfcff; color: var(--ink); font: inherit; }
+.p4-controls .form-actions { margin: 0; }
 .back-link { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; margin: -16px 0 13px; color: var(--muted); text-decoration: none; font-size: 11px; }
 .back-link .icon { width: 14px; height: 14px; transition: transform 220ms var(--ease); }
 .back-link:hover .icon { transform: translateX(-3px); }
@@ -234,6 +244,8 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
   .console-main, #prototype-view { padding: 28px 20px 34px; }
   .page-heading { gap: 18px; margin-bottom: 24px; } .eyebrow { font-size: 8px; letter-spacing: .14em; margin-bottom: 8px; } .subheading { font-size: 12px; margin-top: 8px; }
   .toolbar { width: 100%; } .toolbar .button { flex: 1; }
+  .route-select { flex: 1 1 100%; min-width: 100%; } .route-select select { max-width: none; width: 100%; }
+  .p4-heading { align-items: flex-start; flex-direction: column; } .p4-controls { grid-template-columns: minmax(0, 1fr); }
   .metrics { margin-bottom: 27px; padding-block: 19px; border-radius: 14px; } .metric { padding-inline: 16px; } .metric strong { font-size: 29px; } .metric span { font-size: 10px; } .metric small { display: none; }
   .section-heading { margin-bottom: 12px; } .section-heading h3 { font-size: 13px; } .section-caption { font-size: 9px; }
   .probe-card, .control-panel { padding: 20px; border-radius: 14px; } .probe-glyph { flex-basis: 46px; width: 46px; height: 46px; border-radius: 13px; } .probe-glyph .icon { width: 26px; height: 26px; }
