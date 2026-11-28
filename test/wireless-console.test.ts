@@ -195,6 +195,24 @@ test('wireless scan view decodes the versioned 16-byte sample with age', async (
   assert.throws(() => view.run('decodeScan("0100000001020304050628c601030500000000")'), /扫描响应长度无效/);
 });
 
+test('wireless status reads HE20 from the negotiated capability, not the PHY diagnostic value', async () => {
+  const view = await page();
+  view.run('devices = [{ id: "probe-1", name: "C5", host: null, connected: true, info: { id: "probe-1", version: "test", idf: "6.1.1", allowedPins: 0, freeHeap: 0, minHeap: 0, pendingBoot: false, wifi: { ap: false, ip: "192.168.4.2", channel: 6, rssi: -40, phy: 6, he20: true }, bandStage: 0 }, sessionActive: false, lastSeenAt: null, error: null, ota: null, adapter: null }]; route = parseRoute("#/devices/probe-1/wifi"); render()');
+  assert.match(view.root.innerHTML, /PHY（诊断）<\/dt><dd>6<\/dd>/);
+  assert.match(view.root.innerHTML, /Wi-Fi 6 HE20<\/dt><dd>已协商<\/dd>/);
+
+  view.run('devices[0].info.wifi = { ap: false, ip: "192.168.4.2", channel: 6, rssi: -40, phy: 5, he20: false }; render()');
+  assert.match(view.root.innerHTML, /PHY（诊断）<\/dt><dd>5<\/dd>/);
+  assert.match(view.root.innerHTML, /Wi-Fi 6 HE20<\/dt><dd>未协商<\/dd>/);
+
+  view.run('devices[0].info.wifi = { ap: false, ip: "192.168.4.2", channel: 6, rssi: -40, phy: 6 }; render()');
+  assert.match(view.root.innerHTML, /Wi-Fi 6 HE20<\/dt><dd>未报告<\/dd>/);
+  assert.doesNotMatch(view.root.innerHTML, /Wi-Fi 6 HE20<\/dt><dd>已协商<\/dd>/);
+
+  view.run('devices[0].info.wifi = { ap: true, ip: "192.168.4.1", channel: 6, rssi: -40, phy: -1, he20: null }; render()');
+  assert.match(view.root.innerHTML, /Wi-Fi 6 HE20<\/dt><dd>未报告<\/dd>/);
+});
+
 test('saved C5 session survives a temporary validation failure for a later retry', async () => {
   const saved = JSON.stringify({ 'c5-probe': { id: 'session-1', deviceId: 'c5-probe', deadline: 4102444800000 } });
   const view = await page(saved);
