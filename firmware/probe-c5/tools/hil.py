@@ -50,7 +50,7 @@ def preflight(client):
     info = client.info()
     if info["board"] != "esp32c5-n4" or info["protocol"] != 1:
         raise RuntimeError("Unexpected C5 identity or protocol")
-    if not (info["wifi"]["ap"] or info["wifi"]["he20"] is True):
+    if not (info["wifi"]["ap"] or info["wifi"].get("he20") is True):
         raise RuntimeError("STA must negotiate HE20 before HIL")
     config = client.rpc(CONFIG, lease=0)
     ota_status = client.rpc(OTA_STATUS, lease=0)

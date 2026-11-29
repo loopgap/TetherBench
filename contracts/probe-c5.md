@@ -23,3 +23,7 @@ P4 USB 桥接路线使用独立的 [P4 帧契约](bridge-p4.md)，与本文件�
 - C5 自身支持签名双槽 OTA；外部 MCU OTA 使用 [Target MCU OTA v1](target-mcu-ota.md)，C5 已实现 UART/SPI 转发、manifest 预检、持久资源锁和恢复状态查询。目标 MCU bootloader、独立验签与回滚能力以及 UART/SPI 真机闭环仍未验证，不能据此宣称目标 MCU OTA 已可用。
 
 产品版本仍以 `VERSION` 为单一来源。线协议版本独立，不兼容变更必须升级线协议版本。
+
+## 版本兼容
+
+兼容规则和分层验收见 [ADR 0009](../docs/adr/0009-protocol-compatibility.md)。TBC5 帧版本和 INFO.protocol 当前均只接受 1，不要求设备产品版本字符串一致。INFO 新增 JSON 字段及能力字符串不改变已知操作的含义；必需字段缺失或范围非法仍拒绝。`wifi.he20` 缺失或 null 只表示未知，不能用 `wifi.phy` 数值补成已协商。Python `confirm` 在取得租约、发送 BOOT_CONFIRM 前校验 INFO，拒绝不兼容候选；这不替代升级与目标硬件验收。

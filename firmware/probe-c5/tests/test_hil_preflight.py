@@ -50,6 +50,20 @@ class HilPreflightTests(unittest.TestCase):
         client.acquire.assert_not_called()
         client.release.assert_not_called()
 
+    def test_legacy_sta_without_he20_stops_before_further_rpc(self):
+        client = Mock()
+        info = safe_info()
+        info["wifi"] = {"ap": False}
+        client.info.return_value = info
+
+        with self.assertRaisesRegex(RuntimeError, "STA must negotiate HE20 before HIL"):
+            preflight(client)
+
+        client.info.assert_called_once_with()
+        client.rpc.assert_not_called()
+        client.acquire.assert_not_called()
+        client.release.assert_not_called()
+
     def test_rejects_nonempty_or_malformed_bus_configuration(self):
         ota = struct.pack("<QIIIII", 0, 0, 0, 0, 0, 0)
         configured = bytearray(empty_config())

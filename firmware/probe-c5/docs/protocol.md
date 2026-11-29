@@ -55,6 +55,8 @@ INFO、CONFIG、OTA_STATUS 仅要求有效设备认证，其他操作必须拥�
 
 INFO 字段：id、board、version、idf、protocol、maxPayload、dapPacket、leaseActive、allowedPins、freeHeap、minHeap、wifi（ip/ap/channel/rssi/phy/he20）、otaAvailable、pendingBoot、bandStage、capabilities。STA 模式的 wifi.rssi 是关联 AP 的信号强度；AP 模式返回已关联客户端中的最低 RSSI，未关联或读取失败时为 -127。它表示当前链路，不预测候选信道。`wifi.he20` 是稳定的协议布尔字段：STA 模式下仅当驱动确认实际协商为 802.11ax HE20 时为 true；AP 模式为 null，因为固件只读取关联客户端的 11ax 能力位，不能据此证明每帧都使用 HE20。`wifi.phy` 仅供诊断，表示当前 ESP-IDF 的 `wifi_phy_mode_t` 数值；ESP-IDF 6.1.1 中 HE20=6，STA 查询失败或 AP 模式为 -1。控制器必须按 `wifi.he20` 判断 STA 的协议条件，不得硬编码 SDK 枚举。
 
+产品版本和 IDF 报告字符串不是线协议兼容判断依据。INFO 可以增加 JSON 字段或能力字符串；接收端仍检查现有必需字段。旧 INFO 可以缺少可选的 `wifi.he20`，其含义为未知，不得推断为 true。Python `confirm` 先读取并校验 INFO，再获取租约和确认候选固件；不兼容或格式非法的报告不会触发 BOOT_CONFIRM。其他版本与恢复边界见 [ADR 0009](../../../docs/adr/0009-protocol-compatibility.md)。
+
 ## 引脚与数据事务
 
 12 字节配置：protocol u8、count u8、reserved u16=0、hz u32、pins[4] i8。负载长度不是 12 或 reserved 非零返回 INVALID；字段范围错误返回 INVALID、GPIO 冲突返回 CONFLICT、驱动配置失败返回 IO；C5 自身 OTA 或切频事务活动期间返回 STATE。未用脚为 -1。count=0、hz=0、四脚全 -1 表示释放该协议。同协议重配先释放原驱动；新驱动失败时会清理新驱动并保持该协议未配置。参数/冲突校验在释放旧驱动之前完成，因此这些校验失败时旧配置保留。不同协议禁止共用任何 GPIO。CONFIG 按 SWD/UART/SPI/I2C 返回四条记录。

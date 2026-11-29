@@ -1,17 +1,21 @@
 import http.client
+import json
 import pathlib
 import ssl
 import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
 from client import (
+    ACQUIRE,
+    BOOT_CONFIRM,
     Client,
     HEADER,
     INFO,
+    RELEASE,
     RpcError,
     SPI,
     TARGET_HELLO_SIZE,
@@ -26,7 +30,29 @@ from client import (
     TARGET_STATUS_SIZE,
     UART,
     decode_response,
+    main as client_main,
 )
+
+
+def device_info():
+    return {
+        "id": "c5-0123456789ab",
+        "board": "esp32c5-n4",
+        "version": "0.0.1-alpha",
+        "idf": "v6.1.1",
+        "protocol": 1,
+        "maxPayload": 4096,
+        "dapPacket": 1024,
+        "leaseActive": False,
+        "allowedPins": 0xFFFF,
+        "freeHeap": 65536,
+        "minHeap": 60000,
+        "otaAvailable": True,
+        "pendingBoot": True,
+        "bandStage": 0,
+        "capabilities": ["cmsis-dap", "ota"],
+        "wifi": {"ip": "192.168.4.1", "ap": True, "channel": 6, "rssi": -40, "phy": 0, "he20": None},
+    }
 
 
 def target_manifest():
@@ -40,6 +66,145 @@ def target_manifest():
     return bytes(manifest)
 
 class ClientTests(unittest.TestCase):
+    def read_info(self, info):
+        client = Client.__new__(Client)
+        client.rpc = Mock(return_value=json.dumps(info).encode())
+        result = client.info()
+        client.rpc.assert_called_once_with(INFO, lease=0)
+        return result
+
+    def test_info_accepts_new_product_versions_and_unknown_fields(self):
+        info = device_info()
+        info.update(version="9.9.0-candidate", idf="v7.2-custom", future={"enabled": True})
+        info["capabilities"].append("future-capability")
+        info["wifi"]["future"] = "retained"
+        self.assertEqual(self.read_info(info), info)
+
+    def test_info_accepts_optional_he20_only_when_unknown_or_boolean(self):
+        for he20 in (None, False, True):
+            with self.subTest(he20=he20):
+                info = device_info()
+                info["wifi"]["he20"] = he20
+                self.assertEqual(self.read_info(info), info)
+        info = device_info()
+        del info["wifi"]["he20"]
+        self.assertEqual(self.read_info(info), info)
+        for he20 in ("true", 0, 1, [], {}):
+            with self.subTest(invalid_he20=he20), self.assertRaises(ValueError):
+                info = device_info()
+                info["wifi"]["he20"] = he20
+                self.read_info(info)
+
+    def test_info_requires_all_gateway_mandatory_fields(self):
+        for field in device_info():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                info = device_info()
+                del info[field]
+                self.read_info(info)
+        for field in ("ip", "ap", "channel", "rssi", "phy"):
+            with self.subTest(wifi_field=field), self.assertRaises(ValueError):
+                info = device_info()
+                del info["wifi"][field]
+                self.read_info(info)
+        for malformed in (None, [], "info", 1, True, {"wifi": []}):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                self.read_info(malformed)
+
+    def test_info_enforces_gateway_integer_ranges_and_types(self):
+        bounds = {
+            "protocol": (1, 1), "maxPayload": (4096, 4096), "dapPacket": (1024, 1024),
+            "allowedPins": (0, 0xFFFFFFFF), "freeHeap": (0, 0xFFFFFFFF),
+            "minHeap": (0, 0xFFFFFFFF), "bandStage": (0, 4),
+        }
+        wifi_bounds = {"channel": (0, 255), "rssi": (-128, 127), "phy": (-1, 0x7FFFFFFF)}
+        for nested, fields in ((False, bounds), (True, wifi_bounds)):
+            for field, (minimum, maximum) in fields.items():
+                for value in (minimum, maximum, float(minimum)):
+                    with self.subTest(field=field, valid=value):
+                        info = device_info()
+                        (info["wifi"] if nested else info)[field] = value
+                        self.assertEqual(self.read_info(info), info)
+                for value in (minimum - 1, maximum + 1, minimum + 0.5, True, None, "1", float("nan"), float("inf")):
+                    with self.subTest(field=field, invalid=value), self.assertRaises(ValueError):
+                        info = device_info()
+                        (info["wifi"] if nested else info)[field] = value
+                        self.read_info(info)
+
+    def test_info_enforces_identity_text_capabilities_and_wifi(self):
+        for field in ("leaseActive", "otaAvailable", "pendingBoot"):
+            for value in (0, 1, None, "false"):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    info = device_info()
+                    info[field] = value
+                    self.read_info(info)
+        invalid = {
+            "id": ("c5-0123456789AB", "c5-0123456789ab\n", "other-0123456789ab", 1),
+            "board": ("esp32p4", None),
+            "version": ("", "x" * 33, "x\n", "x\x7f", 1),
+            "idf": ("", "x" * 65, "x\t", None),
+            "capabilities": (None, "ota", [""], [1], ["x\n"], ["x" * 129], ["ota"] * 65),
+        }
+        for field, values in invalid.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    info = device_info()
+                    info[field] = value
+                    self.read_info(info)
+        for field, values in {"ip": ("::1", "127.1", "192.168.004.1", "256.1.1.1", "", 1),
+                              "ap": (0, 1, "true", None)}.items():
+            for value in values:
+                with self.subTest(wifi_field=field, value=value), self.assertRaises(ValueError):
+                    info = device_info()
+                    info["wifi"][field] = value
+                    self.read_info(info)
+        info = device_info()
+        info.update(version="😀" * 16, idf="x" * 64, capabilities=["x" * 128] * 64)
+        self.assertEqual(self.read_info(info), info)
+        info["version"] += "x"
+        with self.assertRaises(ValueError):
+            self.read_info(info)
+
+    def test_confirm_checks_compatibility_before_acquire_or_confirm(self):
+        for change in ({"protocol": 2}, {"board": "other-board"}, {}):
+            info = device_info()
+            info.update(change)
+            if not change:
+                del info["bandStage"]
+            client = Client.__new__(Client)
+            client.lease = 0
+            client.rpc = Mock(return_value=json.dumps(info).encode())
+            client.close = Mock()
+            with self.subTest(change=change), patch("client.Client", return_value=client), \
+                    patch("pathlib.Path.read_text", return_value='{"token":"unused"}'), \
+                    patch("sys.argv", ["client.py", "confirm", "--host", "127.0.0.1"]), \
+                    self.assertRaises(ValueError):
+                client_main()
+            client.rpc.assert_called_once_with(INFO, lease=0)
+            client.close.assert_called_once()
+
+    def test_confirm_validates_then_confirms_and_reports_latest_info(self):
+        before = device_info()
+        before.update(version="2.0.0", idf="v7.2-custom")
+        after = device_info()
+        after.update(version="2.0.0", idf="v7.2-custom", pendingBoot=False)
+        client = Client.__new__(Client)
+        client.lease = 0
+        client.rpc = Mock(side_effect=[json.dumps(before).encode(), struct.pack("<QI", 7, 30000),
+                                      b"", b"", json.dumps(after).encode()])
+        client.close = Mock()
+        with patch("client.Client", return_value=client), \
+                patch("pathlib.Path.read_text", return_value='{"token":"unused"}'), \
+                patch("sys.argv", ["client.py", "confirm", "--host", "127.0.0.1"]), \
+                patch("builtins.print") as output:
+            client_main()
+        self.assertEqual(client.rpc.call_args_list, [
+            call(INFO, lease=0), call(ACQUIRE, struct.pack("<I", 30000), lease=0),
+            call(BOOT_CONFIRM), call(RELEASE), call(INFO, lease=0),
+        ])
+        self.assertEqual(client.lease, 0)
+        self.assertEqual(json.loads(output.call_args.args[0]), after)
+        client.close.assert_called_once()
+
     def test_response_boundaries(self):
         good = HEADER.pack(b"TBC5", 1, INFO, 0x8000, 42, 2, 0) + b"{}"
         self.assertEqual(decode_response(good, INFO, 42, 0), b"{}")

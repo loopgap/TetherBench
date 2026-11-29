@@ -4,6 +4,7 @@ import { connect } from 'node:tls';
 import type { ConnectionOptions, TLSSocket } from 'node:tls';
 import type { Duplex } from 'node:stream';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 
 export const OP = Object.freeze({ INFO: 1, ACQUIRE: 2, RENEW: 3, RELEASE: 4, PINS: 5, CONFIG: 6,
   DAP: 16, BUS: 17, OTA_BEGIN: 32, OTA_WRITE: 33, OTA_FINISH: 34, OTA_ACTIVATE: 35,
@@ -90,7 +91,9 @@ export function decodeTargetOta(data: Buffer): C5TargetOtaState {
   const state = { jobId: data.readBigUInt64LE(0).toString(), phase: data[8], bootResult: data[9],
     received: data.readUInt32LE(12), checkpoint: data.readUInt32LE(16), total: data.readUInt32LE(20),
     rollbackIndex: data.readBigUInt64LE(24).toString(), activeVersion: fixedString(data, 32, 32) };
-  if (state.phase > 7 || state.bootResult > 3 || data.readUInt16LE(10) !== 0 || state.received > state.total || state.checkpoint > state.received) {
+  if (state.phase > 7 || state.bootResult > 3 || data.readUInt16LE(10) !== 0 || state.received > state.total || state.checkpoint > state.received
+    || state.bootResult !== [0, 0, 0, 1, 2, 0, 3, 0][state.phase] || (state.phase !== 0 && state.total === 0)
+    || ([2, 3, 4, 6].includes(state.phase) && (state.received !== state.total || state.checkpoint !== state.total))) {
     throw new Error('Invalid target OTA state.');
   }
   if (state.phase === 0 && (state.jobId !== '0' || state.bootResult !== 0 || state.received !== 0 || state.checkpoint !== 0 || state.total !== 0 || state.rollbackIndex !== '0' || state.activeVersion !== '')) {
@@ -105,7 +108,8 @@ export function decodeTargetInfo(data: Buffer): C5TargetInfo {
     maxImageLength: data.readUInt32LE(8), maxChunk: data.readUInt16LE(12), boardId: fixedString(data, 16, 32),
     activeVersion: fixedString(data, 48, 32), bootloaderVersion: fixedString(data, 80, 16), uniqueId: data.subarray(96, 108).toString('hex'),
     rollbackIndex: data.readBigUInt64LE(108).toString(), status: decodeTargetOta(data.subarray(116)) };
-  if (info.protocolMajor !== 1 || (info.capabilities & ~0xff) !== 0 || !info.maxImageLength || !info.maxChunk || !info.uniqueId.match(/^(?!0+$)[0-9a-f]{24}$/)) {
+  if (info.protocolMajor !== 1 || (info.capabilities & ~0xff) !== 0 || !info.maxImageLength || !info.maxChunk || info.maxChunk > 983
+    || !info.uniqueId.match(/^(?!0+$)[0-9a-f]{24}$/)) {
     throw new Error('Invalid target information.');
   }
   return info;
@@ -203,16 +207,22 @@ export class C5Client {
 }
 
 function isC5DeviceInfo(value: unknown): value is C5DeviceInfo {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const info = value as Record<string, unknown>;
   const wifi = info.wifi;
-  if (wifi === null || typeof wifi !== 'object') return false;
+  if (!wifi || typeof wifi !== 'object' || Array.isArray(wifi)) return false;
   const wifiInfo = wifi as Record<string, unknown>;
-  return typeof info.id === 'string' && typeof info.board === 'string' && typeof info.version === 'string'
-    && typeof info.idf === 'string' && typeof info.protocol === 'number' && typeof info.maxPayload === 'number'
-    && typeof info.dapPacket === 'number' && typeof info.leaseActive === 'boolean' && typeof info.allowedPins === 'number'
-    && typeof info.freeHeap === 'number' && typeof info.minHeap === 'number' && typeof info.otaAvailable === 'boolean'
-    && typeof info.pendingBoot === 'boolean' && typeof info.bandStage === 'number' && Array.isArray(info.capabilities)
-    && typeof wifiInfo.ip === 'string' && typeof wifiInfo.ap === 'boolean'
-    && typeof wifiInfo.channel === 'number' && typeof wifiInfo.rssi === 'number' && typeof wifiInfo.phy === 'number';
+  const integerBetween = (item: unknown, minimum: number, maximum: number): boolean => Number.isInteger(item)
+    && (item as number) >= minimum && (item as number) <= maximum;
+  const text = (item: unknown, maximum: number): boolean => typeof item === 'string' && item.length > 0
+    && item.length <= maximum && !/[\u0000-\u001f\u007f]/.test(item);
+  return typeof info.id === 'string' && typeof info.board === 'string' && text(info.version, 32)
+    && text(info.idf, 64) && typeof info.protocol === 'number' && typeof info.maxPayload === 'number'
+    && typeof info.dapPacket === 'number' && typeof info.leaseActive === 'boolean' && integerBetween(info.allowedPins, 0, 0xffffffff)
+    && integerBetween(info.freeHeap, 0, 0xffffffff) && integerBetween(info.minHeap, 0, 0xffffffff) && typeof info.otaAvailable === 'boolean'
+    && typeof info.pendingBoot === 'boolean' && integerBetween(info.bandStage, 0, 4) && Array.isArray(info.capabilities)
+    && info.capabilities.length <= 64 && info.capabilities.every((capability) => text(capability, 128))
+    && typeof wifiInfo.ip === 'string' && isIP(wifiInfo.ip) === 4 && typeof wifiInfo.ap === 'boolean'
+    && integerBetween(wifiInfo.channel, 0, 255) && integerBetween(wifiInfo.rssi, -128, 127) && integerBetween(wifiInfo.phy, -1, 0x7fffffff)
+    && (wifiInfo.he20 === undefined || wifiInfo.he20 === null || typeof wifiInfo.he20 === 'boolean');
 }

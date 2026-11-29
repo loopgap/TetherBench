@@ -1,8 +1,10 @@
 """Bounded C5 RPC client with exact provisioned TLS certificate matching."""
 import argparse
 import http.client
+import ipaddress
 import json
 import pathlib
+import re
 import secrets
 import socket
 import ssl
@@ -111,7 +113,40 @@ class Client:
                 raise
 
     def info(self):
-        return json.loads(self.rpc(INFO, lease=0))
+        info = json.loads(self.rpc(INFO, lease=0))
+        if not isinstance(info, dict) or not isinstance(info.get("wifi"), dict):
+            raise ValueError("Invalid C5 information response")
+        wifi, capabilities = info["wifi"], info.get("capabilities")
+
+        def integer(value, minimum, maximum):
+            return type(value) in (int, float) and minimum <= value <= maximum and value == int(value)
+
+        def text(value, maximum):
+            # The Gateway counts UTF-16 code units rather than Unicode code points.
+            return (isinstance(value, str) and 0 < len(value.encode("utf-16-le", "surrogatepass")) <= 2 * maximum
+                    and not any(ord(char) < 32 or ord(char) == 127 for char in value))
+
+        if (not isinstance(info.get("id"), str) or not re.fullmatch(r"c5-[a-f0-9]{12}", info["id"])
+                or info.get("board") != "esp32c5-n4" or not text(info.get("version"), 32)
+                or not text(info.get("idf"), 64) or not integer(info.get("protocol"), 1, 1)
+                or not integer(info.get("maxPayload"), 4096, 4096) or not integer(info.get("dapPacket"), 1024, 1024)
+                or type(info.get("leaseActive")) is not bool
+                or not integer(info.get("allowedPins"), 0, 0xFFFFFFFF)
+                or not integer(info.get("freeHeap"), 0, 0xFFFFFFFF) or not integer(info.get("minHeap"), 0, 0xFFFFFFFF)
+                or type(info.get("otaAvailable")) is not bool or type(info.get("pendingBoot")) is not bool
+                or not integer(info.get("bandStage"), 0, 4)
+                or not isinstance(capabilities, list) or len(capabilities) > 64
+                or not all(text(capability, 128) for capability in capabilities)
+                or not isinstance(wifi.get("ip"), str) or type(wifi.get("ap")) is not bool
+                or not integer(wifi.get("channel"), 0, 255) or not integer(wifi.get("rssi"), -128, 127)
+                or not integer(wifi.get("phy"), -1, 0x7FFFFFFF)
+                or (wifi.get("he20") is not None and type(wifi["he20"]) is not bool)):
+            raise ValueError("Invalid C5 information response")
+        try:
+            ipaddress.IPv4Address(wifi["ip"])
+        except ipaddress.AddressValueError as error:
+            raise ValueError("Invalid C5 information response") from error
+        return info
 
     def acquire(self, ttl=30000):
         data = self.rpc(ACQUIRE, struct.pack("<I", ttl), lease=0)
@@ -244,6 +279,7 @@ def main():
     )
     try:
         if args.command == "confirm":
+            client.info()
             client.acquire()
             client.rpc(BOOT_CONFIRM)
             client.release()

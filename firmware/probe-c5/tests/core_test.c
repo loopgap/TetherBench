@@ -260,6 +260,11 @@ static void target_frames(void)
     assert(tb_target_spi_decode(spi, sizeof spi, &decoded, spi_payload) == TB_OK);
     assert(decoded.op == frame.op && decoded.sequence == frame.sequence && decoded.size == sizeof data &&
            !memcmp(decoded.data, data, sizeof data));
+    spi[7] = 1;
+    tb_put32(spi + 16 + sizeof data, tb_crc32(spi, 16 + sizeof data));
+    assert(tb_target_spi_decode(spi, sizeof spi, &decoded, spi_payload) == TB_INVALID);
+    spi[7] = 0;
+    tb_put32(spi + 16 + sizeof data, tb_crc32(spi, 16 + sizeof data));
     spi[TB_TARGET_SPI_SIZE - 1] = 1;
     assert(tb_target_spi_decode(spi, sizeof spi, &decoded, spi_payload) == TB_INVALID);
     spi[TB_TARGET_SPI_SIZE - 1] = 0;
@@ -288,12 +293,29 @@ static void target_records(void)
     assert(hello.protocol_major == 1 && hello.max_data_chunk == 983 && hello.rollback_index == 9 &&
            !strcmp(hello.board_id, "test-mcu") && hello.update.phase == TB_TARGET_EMPTY);
     assert(tb_target_hello_decode(hello_wire, sizeof hello_wire - 1, &hello) == TB_INVALID);
+    // A newer minor keeps the fixed layout and does not relax unknown capability bits.
+    const uint16_t compatible_minors[] = {1, UINT16_MAX};
+    for (size_t i = 0; i < sizeof compatible_minors / sizeof compatible_minors[0]; i++) {
+        tb_put16(hello_wire + 2, compatible_minors[i]);
+        assert(tb_target_hello_decode(hello_wire, sizeof hello_wire, &hello) == TB_OK);
+        assert(hello.protocol_major == 1 && hello.protocol_minor == compatible_minors[i]);
+        tb_put32(hello_wire + 4, TB_TARGET_CAPABILITY_MASK | 0x100);
+        assert(tb_target_hello_decode(hello_wire, sizeof hello_wire, &hello) == TB_INVALID);
+        tb_put32(hello_wire + 4, TB_TARGET_CAPABILITY_MASK);
+    }
+    tb_put16(hello_wire + 2, 0);
+    tb_put16(hello_wire + 12, 984);
+    assert(tb_target_hello_decode(hello_wire, sizeof hello_wire, &hello) == TB_INVALID);
+    tb_put16(hello_wire + 12, 983);
+    assert(tb_target_hello_decode(hello_wire, sizeof hello_wire, &hello) == TB_OK && hello.max_data_chunk == 983);
     tb_put32(hello_wire + 4, TB_TARGET_CAPABILITY_MASK | 0x100);
     assert(tb_target_hello_decode(hello_wire, sizeof hello_wire, &hello) == TB_INVALID);
     tb_put32(hello_wire + 4, TB_TARGET_CAPABILITY_MASK);
     tb_put16(hello_wire + 14, 1);
     assert(tb_target_hello_decode(hello_wire, sizeof hello_wire, &hello) == TB_INVALID);
     tb_put16(hello_wire + 14, 0);
+    tb_put16(hello_wire, 0);
+    assert(tb_target_hello_decode(hello_wire, sizeof hello_wire, &hello) == TB_UNSUPPORTED);
     tb_put16(hello_wire, 2);
     assert(tb_target_hello_decode(hello_wire, sizeof hello_wire, &hello) == TB_UNSUPPORTED);
     tb_put16(hello_wire, 1);
