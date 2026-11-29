@@ -18,16 +18,40 @@ node firmware/bridge-p4/tools/hil-chain.ts --port COM10 --config firmware/probe-
 
 The local config must pin both hardware identities. The tool explicitly rejects direct computer-to-C5 Wi-Fi clients. It requires idle devices with no configured target pins, verifies sessions and reserved-pin rejection, opens the actual pyOCD backend when requested, and checks serial reconnect. It emits PING and wireless DAP INFO timings; these do not measure target SWD speed or effective payload bandwidth. Credentials and raw evidence stay under ignored `.local/` directories. See [collaboration rules](../../docs/development/collaboration.md) for serial, build and file ownership.
 
+To explicitly add one STA C5 reboot and recovery check, run:
+
+```powershell
+node firmware/bridge-p4/tools/hil-chain.ts --port COM10 --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --cycles 20 --reboot-sta
+```
+
+The tool releases any AP lease it owns and checks both devices' idle state before
+acquiring the STA reboot session. It sends REBOOT once. The 90-second recovery
+budget starts when that request begins and includes its acknowledgement and
+response body, serial AP/STA observations, a new STA session, DAP INFO, release,
+and the final idle refresh. Preparation before REBOOT is outside this budget.
+Each recovery HTTP request uses at most 32 seconds or the remaining budget,
+whichever is smaller; response bodies count toward the deadline. Only complete,
+explicit transient HTTP errors permit bounded sequential read-only observation
+retries. A timeout, network failure, unparseable response or reported unknown
+outcome stops the run without further RPCs, including renewal or cleanup. The
+tool only closes local resources; wait for lease expiry and inspect the device
+manually before another run. Budget expiry also stops further requests.
+`--reboot-sta` is off by default and cannot be combined with `--preflight-only`;
+preflight-only also excludes OTA and debugger checks. Software tests do not prove
+that real STA recovery completes within 90 seconds.
+
 To verify C5 OTA on the same hardware path, add both
 `--ota-image firmware/probe-c5/.local/profiles/sta/application.bin` and
 `--ota-key firmware/probe-c5/.local/profiles/sta/update.key`. This explicitly
 writes the STA's inactive slot. It requires an empty OTA journal and a matching
 project, board and running version, signs the existing 176-byte manifest with
 the local P-256 key, uploads once, checks `VERIFIED`, then aborts and reads back
-the empty journal. It never activates or reboots the candidate. If an upload
-fails, it queries the journal and only attempts cleanup of its own receiving
-or verified job; an unknown result is not replayed. This does not establish
-installation, startup rollback or power-cut recovery.
+the empty journal. It never activates or reboots the candidate. After a complete,
+definitive upload failure, it may query the journal and only attempts cleanup of
+its own receiving or verified job. If the result is unknown, it sends no journal
+query or cleanup RPC: it only closes local resources, leaves the lease to expire,
+and requires manual inspection before another run. It never replays the upload.
+This does not establish installation, startup rollback or power-cut recovery.
 
 For a Node exit that loses its JavaScript stack, run the same command once through
 the PowerShell 7 diagnostic parent, from the intended working directory:

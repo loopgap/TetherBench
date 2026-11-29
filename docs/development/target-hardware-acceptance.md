@@ -20,11 +20,23 @@
 node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <本机Gateway配置.json> --ap <AP配置ID> --sta <STA配置ID> --preflight-only
 ```
 
-这个入口会开一个临时 loopback Gateway，验证 P4 PING，经 `p4-local` / `p4-peer` 读取两块 C5 的 INFO、CONFIG 和 C5 OTA 状态，检查固定硬件 ID、AP/STA 角色、STA HE20、空闲租约、无切频/待启动 OTA、OTA 服务可用及四条未配置的目标引脚记录。成功输出 `mode=preflight-only`、两路快照和 `targetIo=false`。它不获取租约、不发送 DAP/PINS、不上传/激活 OTA；链路离线时直接失败，不自动重连或重放。结束时关闭本次 Gateway 与串口。`--preflight-only` 不能与 OTA 参数或 `--pyocd-python` 同用，混用在打开串口前拒绝。
+这个入口会开一个临时 loopback Gateway，验证 P4 PING，经 `p4-local` / `p4-peer` 读取两块 C5 的 INFO、CONFIG 和 C5 OTA 状态，检查固定硬件 ID、AP/STA 角色、STA HE20、空闲租约、无切频/待启动 OTA、OTA 服务可用及四条未配置的目标引脚记录。成功输出 `mode=preflight-only`、两路快照和 `targetIo=false`。它不获取租约、不发送 DAP/PINS、不上传/激活 OTA；链路离线时直接失败，不自动重连或重放。结束时关闭本次 Gateway 与串口。`--preflight-only` 不能与 OTA 参数、`--pyocd-python` 或 `--reboot-sta` 同用，混用在打开串口前拒绝。
 
-如果预检失败，先读取错误和现有拥有者/更新状态，不为了让预检通过而清除配置、终止别人的租约或 ABORT 未知更新。TARGET OTA 的持久锁不由此入口完整核实；后续 PINS 仍由固件作最终资源校验，拒绝时停止并按对应更新记录恢复。
+如果预检失败，先检查本次错误记录。仅在请求已完整结束且结果明确时，再核实拥有者/更新状态；超时、网络失败、无法解析响应或报告结果未知时，不继续发 RPC，按下述停止要求处理。不为了让预检通过而清除配置、终止别人的租约或 ABORT 未知更新。TARGET OTA 的持久锁不由此入口完整核实；后续 PINS 仍由固件作最终资源校验，拒绝时停止并按对应更新记录恢复。
 
 预检通过后，可另行运行原有 HIL（去掉 `--preflight-only`），验收租约、DAP INFO、同步/异步 INFO 字节比对、保留引脚拒绝和断开重连；这是主动测试，仍不证明目标 SWD。原有 HIL 不用于已经配置目标引脚或有其他拥有者的设备。
+
+## 可选 STA 重启恢复验收
+
+只有显式添加 `--reboot-sta` 才会重启 STA C5；它不重启目标 MCU，仍要求目标引脚全部未配置。使用已核实的端口和配置运行：
+
+```powershell
+node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <本机Gateway配置.json> --ap <AP配置ID> --sta <STA配置ID> --cycles 20 --reboot-sta
+```
+
+工具先释放自身持有的 AP/STA 租约，再重新检查两端身份、角色、STA HE20、空闲租约/切频/OTA 和空 CONFIG，取得 STA 重启会话后只发送一次 REBOOT。**90 秒预算从 REBOOT 请求开始**，包含确认响应及响应体、串行读取 AP/STA 恢复状态、新 STA 会话、DAP INFO、释放和最终空闲 refresh；重启前释放租约、预检和取得重启会话不计入这 90 秒。
+
+恢复时直接使用 refresh 返回的详情，每个 HTTP 请求最多使用 `min(32000 毫秒, 剩余预算)`，消费响应体后再次核对总期限。只有完整、明确的暂态 HTTP 错误才允许有界、顺序的只读观察重试。超时、网络失败、无法解析响应或报告结果未知时立即结束本轮，不再查询、续租、重绑、断连或发送清理 RPC，也不重放 REBOOT；工具只关闭本地资源，等待设备租约到期后再人工检查。预算到期也不再开始新请求。此入口的软件回归不能证明实体 STA 已通过 90 秒恢复，须保留本次最终结果和实机证据。
 
 ## 断电接线
 

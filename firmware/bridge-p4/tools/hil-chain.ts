@@ -6,14 +6,16 @@ import { fileURLToPath } from 'node:url';
 import { connect } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { parseArgs, promisify } from 'node:util';
-import { setTimeout as delay } from 'node:timers/promises';
 import { C5Registry, loadC5Profiles } from '../../../apps/gateway/c5.ts';
 import type { C5OtaState, C5Session } from '../../../apps/gateway/c5.ts';
 import { createGatewayServer } from '../../../apps/gateway/server.ts';
+import { P4Bridge } from '../../../apps/gateway/p4-bridge.ts';
 import type { C5DeviceInfo } from '../../probe-c5/tools/client.ts';
 import { createC5OtaManifest } from '../../probe-c5/tools/ota-manifest.ts';
 import { validateChainPreflight } from './hil-preflight.ts';
 import type { ChainDetail } from './hil-preflight.ts';
+import { HilHttpClient, detailWhenReady, rebootStaAndRecover } from './hil-recovery.ts';
+import type { HilRequestOptions } from './hil-recovery.ts';
 
 type Route = 'p4-local' | 'p4-peer';
 type Snapshot = { profile: string; route: Route; detail: ChainDetail };
@@ -50,62 +52,45 @@ const { values } = parseArgs({ options: {
   port: { type: 'string' }, config: { type: 'string' }, ap: { type: 'string' }, sta: { type: 'string' },
   cycles: { type: 'string', default: '20' },
   'preflight-only': { type: 'boolean', default: false },
+  'reboot-sta': { type: 'boolean', default: false },
   'pyocd-python': { type: 'string' },
   'ota-image': { type: 'string' }, 'ota-key': { type: 'string' },
 } });
 const cycles = Number(values.cycles);
 assert(values.port && values.config && values.ap && values.sta && values.ap !== values.sta,
-  'Use --port COMx --config local-gateway.json --ap profile-id --sta profile-id [--preflight-only | --cycles 20]');
+  'Use --port COMx --config local-gateway.json --ap profile-id --sta profile-id [--preflight-only | --cycles 20 [--reboot-sta]]');
 assert(Number.isInteger(cycles) && cycles >= 1 && cycles <= 1000, 'cycles must be 1..1000');
 assert(Boolean(values['ota-image']) === Boolean(values['ota-key']), 'OTA HIL requires both --ota-image and --ota-key');
-assert(!values['preflight-only'] || !(values['ota-image'] || values['pyocd-python']),
-  '--preflight-only cannot be combined with OTA or debugger checks');
+assert(!values['preflight-only'] || !(values['ota-image'] || values['pyocd-python'] || values['reboot-sta']),
+  '--preflight-only cannot be combined with OTA or debugger checks or --reboot-sta');
 const profiles = await loadC5Profiles(values.config);
 for (const id of [values.ap, values.sta]) assert(profiles.find((profile) => profile.id === id)?.identity, 'A provisioned hardware identity is required for ' + id);
 const registry = new C5Registry(profiles, {
   discovery: async () => [],
   clientFactory() { throw new Error('Direct computer Wi-Fi is forbidden during P4 chain HIL'); },
 });
-const server = createGatewayServer({ c5Registry: registry });
+// This private HIL instance explicitly sequences both routes on one shared P4.
+// Automatic maintenance would add concurrent INFO/renewal RPCs every five seconds.
+clearInterval(registry.timer);
+const bridge = new P4Bridge();
+const server = createGatewayServer({ c5Registry: registry, p4Bridge: bridge });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+const http = new HilHttpClient(base);
 type Detail = ChainDetail;
 const devices = [{ id: values.ap, route: 'p4-local' as Route }, { id: values.sta, route: 'p4-peer' as Route }];
 const sessions = new Map<string, C5Session>();
 const dapTimes: number[] = [];
 let otaCleanup: { id: string; jobId: string } | null = null;
 let stage = 'connect';
-async function api<T>(path: string, method = 'GET', route?: Route, body?: unknown, expected = 200): Promise<T> {
-  const response = await fetch(base + '/api/v1/' + path, { method,
-    headers: { ...(route ? { 'X-TetherBench-Transport': route } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
-    ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30000),
-  });
-  const data = await response.json();
-  if (response.status !== expected) {
-    throw Object.assign(new Error(`${method} ${path}: ${JSON.stringify(data)}`),
-      { code: (data as { error?: { code?: string } }).error?.code });
-  }
-  return data as T;
+async function api<T>(path: string, method = 'GET', route?: Route, body?: unknown, expected = 200,
+  options?: HilRequestOptions): Promise<T> {
+  return http.request<T>(path, method, route, body, expected, options);
 }
 async function renewSessions(force = false): Promise<void> {
   await renewHilSessions(devices, sessions, (id, sessionId, route) =>
     api<C5Session>('c5/' + id + '/session/' + sessionId + '/renew', 'POST', route), force);
-}
-async function detailWhenReady(id: string, route: Route): Promise<Detail> {
-  const deadline = performance.now() + 45000;
-  for (;;) {
-    try { return await api<Detail>('c5/' + id, 'GET', route); }
-    catch (error) {
-      // INFO is read-only; allow the STA's bounded reconnect backoff after AP reboot.
-      if (values['preflight-only'] || route !== 'p4-peer' || !(error instanceof Error) || !error.message.includes('P4/C5 link returned OFFLINE')
-        || performance.now() >= deadline) throw error;
-      await api('p4/disconnect', 'POST');
-      await delay(2000);
-      await api('p4/connect', 'POST', undefined, { path: values.port });
-      await api('p4/ping', 'POST');
-    }
-  }
 }
 async function dapInfo(id: string, route: Route): Promise<void> {
   const started = performance.now();
@@ -195,7 +180,7 @@ try {
   for (const { id, route } of devices) {
     stage = 'identity/session/' + id;
     console.error(stage);
-    const detail = await detailWhenReady(id, route);
+    const detail = await detailWhenReady(http, id, route, { retry: !values['preflight-only'] });
     validateChainPreflight(detail, profiles.find((profile) => profile.id === id)!.identity!, route === 'p4-local');
     hardware.push(detail.info);
     snapshots.push({ profile: id, route, detail });
@@ -252,12 +237,9 @@ try {
       otaCleanup = { id: sta.id, jobId };
       const uploadStarted = performance.now();
       // One upload attempt: an ambiguous failure must be inspected, never replayed.
-      const response = await fetch(base + '/api/v1/c5/' + sta.id + '/ota', { method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(wire.length),
-          'X-TetherBench-Session': sessions.get(sta.id)!.id, 'X-TetherBench-Transport': sta.route },
-        body: wire, signal: AbortSignal.timeout(190000) });
-      const state = await response.json() as C5OtaState;
-      assert.equal(response.status, 200, JSON.stringify(state));
+      const state = await api<C5OtaState>('c5/' + sta.id + '/ota', 'POST', sta.route, undefined, 200,
+        { timeoutMs: 190000, rawBody: wire, headers: { 'Content-Type': 'application/octet-stream',
+          'Content-Length': String(wire.length), 'X-TetherBench-Session': sessions.get(sta.id)!.id } });
       assert.equal(state.jobId, jobId); assert.equal(state.phase, 2);
       assert.equal(state.received, image.length); assert.equal(state.checkpoint, image.length);
       assert.equal(state.total, image.length); assert.equal(state.pendingBoot, false);
@@ -298,7 +280,8 @@ try {
     await api('p4/ping', 'POST');
     const afterHardware: C5DeviceInfo[] = [];
     for (const { id, route } of devices) {
-      await api('c5/' + id + '/refresh', 'POST', route);
+      const rebound = await api<Detail>('c5/' + id + '/refresh', 'POST', route);
+      assert.equal(rebound.info.id, snapshots.find((snapshot) => snapshot.profile === id)!.detail.info.id);
       sessions.set(id, await api<C5Session>('c5/' + id + '/session/' + sessions.get(id)!.id + '/renew', 'POST', route));
       await dapInfo(id, route);
       await api('c5/' + id + '/session/' + sessions.get(id)!.id, 'DELETE', route);
@@ -308,9 +291,17 @@ try {
       assert.deepEqual(detail.pins, snapshots.find((snapshot) => snapshot.profile === id)!.detail.pins);
       afterHardware.push(detail.info);
     }
+    let staRebootRecovery: unknown = null;
+    if (values['reboot-sta']) {
+      stage = 'STA single reboot and 90-second recovery';
+      staRebootRecovery = await rebootStaAndRecover(http, {
+        ap: { id: values.ap, identity: profiles.find((profile) => profile.id === values.ap)!.identity! },
+        sta: { id: values.sta, identity: profiles.find((profile) => profile.id === values.sta)!.identity! }, sessions,
+      });
+    }
     console.log(JSON.stringify({ result: 'passed', cycles, elapsedMs: Math.round(performance.now() - started),
       pingMs: timings(times), wirelessDapInfoMs: timings(dapTimes),
-      hardware, afterHardware, tcpCrossCheck, pyocd, ota, checks: ['identity', 'Wi-Fi HE20', 'status/OTA status/CONFIG', 'lease exclusivity/renew/release',
+      hardware, afterHardware, tcpCrossCheck, pyocd, ota, staRebootRecovery, checks: ['identity', 'Wi-Fi HE20', 'status/OTA status/CONFIG', 'lease exclusivity/renew/release',
         'CMSIS-DAP INFO', 'DAP TCP adapter', 'reserved pin rejection', 'serial reconnect'],
       notTested: ['USB negotiated speed', 'native USB CMSIS-DAP enumeration', 'target SWD/UART/SPI transactions',
         'OTA install or power-cut recovery', 'AP/STA band switching'],
@@ -320,7 +311,8 @@ try {
   console.error(JSON.stringify({ result: 'failed', stage, error: error instanceof Error ? error.message : String(error) }));
   process.exitCode = 1;
 } finally {
-  if (otaCleanup) {
+  if (!http.canContinue) console.error('HIL stopped; no cleanup RPCs will be sent. Inspect device state and wait for lease expiry before another run.');
+  if (http.canContinue && otaCleanup) {
     try {
       const { id, jobId } = otaCleanup, detail = await api<Detail>('c5/' + id, 'GET', 'p4-peer');
       if (detail.ota.jobId === jobId && [1, 2].includes(detail.ota.phase)) {
@@ -330,12 +322,17 @@ try {
     } catch { console.error('OTA cleanup unconfirmed; inspect the device journal before another update'); }
   }
   for (const { id, route } of devices) {
+    if (!http.canContinue) break;
     const session = sessions.get(id);
     if (session) {
       try { await api('c5/' + id + '/session/' + session.id, 'DELETE', route); }
       catch { console.error('Lease cleanup unconfirmed for ' + id + '; wait for the device lease timeout'); }
     }
   }
+  // Local teardown sends no device RPCs and prevents an aborted HTTP handler
+  // from continuing with subsequent INFO/CONFIG/OTA steps during shutdown.
+  registry.close();
+  bridge.close();
   server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
