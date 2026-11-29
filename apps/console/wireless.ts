@@ -377,7 +377,7 @@ root.addEventListener('submit', (event) => {
       if (!device?.info) throw new Error('设备状态未就绪，请先读取状态。');
       const spec = PROTOCOLS[protocol];
       const value = pinSelection(protocol, spec.roles.map((_, index) => data.get(`pin-${protocol}-${index}`)), Number(data.get(`hz-${protocol}`)), device.info.allowedPins);
-      await api(path(id, '/pins'), 'PUT', { sessionId: sessions[id]?.id, ...value }); await readStatus(id); drafts.delete(JSON.stringify(route)); report('引脚配置已应用。');
+      await api(path(id, '/pins'), 'PUT', { sessionId: sessions[id]?.id, transport: transportFor(id), ...value }); await readStatus(id); drafts.delete(JSON.stringify(route)); report('引脚配置已应用。');
     } else if (type === 'bus') { const protocol = Number(data.get('protocol')); output(id, type, await command(id, 'bus', { protocol, data: hexText(data.get('data')), address: protocol === 4 ? Number(data.get('address')) : 0, receive: Number(data.get('receive')), timeoutMs: Number(data.get('timeoutMs')) })); report('协议事务已完成。'); }
     else if (type === 'dap') { output(id, type, await command(id, 'dap', { data: hexText(data.get('dap-data')) })); report('CMSIS-DAP 响应已收到。'); }
     else if (type === 'ota') { const manifest = data.get('manifest'), image = data.get('image'); if (!(manifest instanceof File) || !(image instanceof File)) throw new Error('请选择签名 manifest 和 C5 固件镜像。'); if (manifest.size !== 176 || image.size < 288 || image.size > 0x1e0000) throw new Error('manifest 必须为 176 B，镜像须符合 C5 分区大小。'); cacheOta(id, await upload<C5Ota>(id, 'ota', new Blob([manifest, image]))); await readStatus(id); report('镜像已由设备校验，可以单独激活。'); }

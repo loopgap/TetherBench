@@ -16,11 +16,13 @@ async function page(savedSessions: string | null = null, options: { fetch?: (url
   };
   class Element {
     [key: string]: any;
+    listeners = new Map<string, (event: any) => unknown>();
     constructor(tagName: string, attributes: Record<string, string> = {}) { this.tagName = tagName; this.attributes = attributes; this.name = attributes.name; this.type = attributes.type; this.value = ''; this.files = []; this.dataset = {}; }
     getAttribute(name: string): string | null { return this.attributes[name] ?? null; }
     setAttribute(name: string, value: string): void { this.attributes[name] = value; }
     removeAttribute(name: string): void { delete this.attributes[name]; }
-    addEventListener(_event: string, _callback: (event: any) => unknown): void {}
+    addEventListener(event: string, callback: (event: any) => unknown): void { this.listeners.set(event, callback); }
+    closest(): this { return this; }
     matches(selector: string): boolean { return selector === ':disabled' && this.disabled; }
     focus() { document.activeElement = this; }
     setSelectionRange(start: number, end: number): void { this.selectionStart = start; this.selectionEnd = end; }
@@ -42,7 +44,7 @@ async function page(savedSessions: string | null = null, options: { fetch?: (url
     const title = new Element('H2', { id: 'c5-page-title', tabindex: '-1' });
     root.fields.push(title); elements.set('c5-page-title', title); document.activeElement = null;
   } });
-  const context: any = vm.createContext({ ...model, document, location: { hash: '#/devices' },
+  const context: any = vm.createContext({ ...model, Element, document, location: { hash: '#/devices' },
     sessionStorage: { getItem(key: string) { return storage.get(key) ?? null; }, setItem(key: string, value: string) { storage.set(key, value); }, removeItem(key: string) { storage.delete(key); } },
     fetch: options.fetch ?? (async (url: string) => {
       if (savedSessions && url === '/api/v1/c5') {
@@ -170,6 +172,28 @@ test('console includes the selected P4 transport in C5 RPC requests', async () =
   assert.equal(requests.length, 1);
   assert.equal(requests[0]?.url, '/api/v1/c5/probe-1/dap');
   assert.equal(JSON.parse(String(requests[0]?.init?.body)).transport, 'p4-peer');
+});
+
+test('the pins form keeps its selected P4 route in the request body after reconnect', async () => {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const device = { id: 'sta', name: 'STA', connected: true, info: { allowedPins: (1 << 8) | (1 << 9) } };
+  const view = await page(null, { fetch: async (url, init) => {
+    requests.push({ url, init });
+    return { ok: true, json: async () => url === '/api/v1/c5' ? { devices: [device] } : {} };
+  } });
+  const values: Record<string, string> = { 'pin-1-0': '8', 'pin-1-1': '9', 'pin-1-2': '', 'hz-1': '1000000' };
+  view.context.FormData = class { get(name: string) { return values[name] ?? ''; } };
+  view.run('sessions.sta = { id: "owner", deviceId: "sta", deadline: 4102444800000 }; transports.sta = "p4-peer"; route = parseRoute("#/devices/sta/pins")');
+  const form = new view.Element('FORM'); form.dataset.form = 'pins'; form.dataset.protocol = '1';
+  requests.length = 0;
+  await view.root.listeners.get('submit')({ target: form, preventDefault() {} });
+  const writes = requests.filter(({ init }) => init?.method === 'PUT');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].url, '/api/v1/c5/sta/pins');
+  assert.equal((writes[0].init?.headers as Record<string, string>)['X-TetherBench-Transport'], 'p4-peer');
+  assert.deepEqual(JSON.parse(String(writes[0].init?.body)), {
+    sessionId: 'owner', transport: 'p4-peer', protocol: 1, pins: [8, 9], hz: 1000000,
+  });
 });
 
 test('status, refresh and session requests retain the selected P4 route in their headers', async () => {
