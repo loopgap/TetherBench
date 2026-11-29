@@ -221,7 +221,7 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
             return decoded;
         if (tb_ota_busy() || band.stage != TB_BAND_IDLE)
             return TB_STATE;
-        if (tb_target_ota_busy())
+        if (tb_target_ota_busy() && pins.protocol != tb_target_ota_protocol())
             return TB_BUSY;
         if (tb_probe_link_active() && (pins.protocol == TB_SPI || link_pin_conflict(&pins)))
             return TB_BUSY;

@@ -1,9 +1,14 @@
+import os
 import pathlib
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 
-SERVICE = pathlib.Path(__file__).resolve().parents[1] / "components/probe_service/probe_service.c"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SERVICE = ROOT / "components/probe_service/probe_service.c"
 
 
 class ServicePolicyTests(unittest.TestCase):
@@ -49,12 +54,34 @@ class ServicePolicyTests(unittest.TestCase):
             r"vTaskDelete\(control_task\);\s*cleanup_start_failure\(server\);",
         )
 
-    def test_pin_changes_are_rejected_during_target_ota(self):
+    def test_target_ota_pin_recovery_after_release_expiry_and_restart(self):
+        compiler = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+        self.assertIsNotNone(compiler, "A host C compiler is required for target OTA recovery checks.")
         source = SERVICE.read_text(encoding="utf-8")
-        match = re.search(r"case TB_PINS:.*?case TB_DAP:", source, re.DOTALL)
-        self.assertIsNotNone(match)
-        self.assertRegex(match.group(), r"if \(tb_target_ota_busy\(\)\)\s*return TB_BUSY;")
-        self.assertNotIn("pins.protocol != tb_target_ota_protocol()", match.group())
+        helpers = source[source.index("static bool link_pin_conflict("):
+                         source.index("static enum tb_status dispatch(")]
+        control = source[source.index("    if (!tb_owned(&lease, now, f->lease))"):
+                         source.index("    case TB_DAP:")]
+        with tempfile.TemporaryDirectory(prefix="tetherbench-target-") as folder:
+            directory = pathlib.Path(folder)
+            (directory / "probe_control_under_test.inc").write_text(
+                helpers + "\nstatic enum tb_status test_service_control(const struct tb_frame *f, uint64_t now)\n"
+                "{\n    const uint8_t *p = f->data;\n" + control +
+                "    default: return TB_UNSUPPORTED;\n    }\n}\n", encoding="utf-8")
+            executable = directory / ("target_test.exe" if os.name == "nt" else "target_test")
+            subprocess.run([
+                compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                "-I", str(directory), "-I", str(ROOT / "tests/stubs"),
+                "-I", str(ROOT / "components/probe_core/include"),
+                "-I", str(ROOT / "components/probe_target_ota/include"),
+                "-I", str(ROOT / "components/probe_ota/include"),
+                "-I", str(ROOT / "components/probe_link/include"),
+                "-I", str(ROOT.parents[1] / "contracts/include"),
+                str(ROOT / "components/probe_core/probe_core.c"),
+                str(ROOT / "components/probe_target_ota/probe_target_ota.c"),
+                str(ROOT / "tests/target_link_test.c"), "-o", str(executable),
+            ], check=True)
+            subprocess.run([str(executable)], check=True, timeout=15)
 
     def test_target_ota_status_is_not_cached(self):
         source = SERVICE.read_text(encoding="utf-8")

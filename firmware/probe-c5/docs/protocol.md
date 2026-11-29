@@ -161,7 +161,7 @@ TARGET_INFO 是只读预检，要求唯一 UART/SPI 总线已配置，并返回�
 
 opcode 44 兼容两种查询形式：空负载只读取当前持久化更新任务，必须已有更新锁；单字节 UART/SPI 协议号用于无更新锁时读取该总线 HELLO 中的状态记录。无锁查询仍要求该总线已配置且另一 UART/SPI 总线未配置。持锁时可省略协议号；若提供，必须与 journal 记录的协议一致。无锁 HELLO 状态查询不创建或清除更新锁。
 
-目标帧响应的状态码非 OK 时 payload 必须为空；携带 payload 的错误响应按格式错误处理。目标 OTA 持久锁期间所有 PINS 请求均被拒绝，包括 journal 所选的同一 UART/SPI 协议；目标存储状态故障也封锁 PINS。锁定期间 DAP、原始 BUS、切频及 C5 OTA 写入均被拒绝。C5 只在目标明确报告 CONFIRMED、ABORTED 或 ROLLED_BACK 后清锁。目标 UID 校验会在每次更新 RPC 前多产生一次 HELLO 总线事务，吞吐开销需要后续在每种总线上测量；目前没有目标板实测数据。
+目标帧响应的状态码非 OK 时 payload 必须为空；携带 payload 的错误响应按格式错误处理。目标 OTA 持久锁期间只允许 journal 所选的同一 UART/SPI 协议重配 PINS，仍校验引脚、时钟、资源占用及 P4 互连冲突。租约释放、到期或 C5 重启会释放电气驱动但保留 journal；重新取得租约并核对实际接线后，可恢复该协议的引脚，再查询状态或继续更新。重配引脚本身不会清除更新锁；journal 损坏或目标存储状态故障时仍封锁所有 PINS。锁定期间其他协议的 PINS、DAP、原始 BUS、切频及 C5 OTA 写入均被拒绝。C5 只在目标明确报告 CONFIRMED、ABORTED 或 ROLLED_BACK 后清锁。目标 UID 校验会在每次更新 RPC 前多产生一次 HELLO 总线事务，吞吐开销需要后续在每种总线上测量；目前没有目标板实测数据。
 
 ## Wi-Fi 和协商切频
 

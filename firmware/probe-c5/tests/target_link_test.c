@@ -6,6 +6,7 @@
 #include "probe_target_ota.h"
 #include "probe_ota.h"
 #include "probe_io.h"
+#include "probe_link.h"
 
 static struct tb_pins test_pin_config[TB_PROTOCOL_COUNT];
 static uint8_t mock_mode, mock_status, mock_response[TB_TARGET_UART_MAX];
@@ -24,6 +25,56 @@ static bool persisted, staged_write, staged_erase;
 static bool valid_manifest = true, fail_save, fail_erase, fail_commit;
 static bool fail_target_begin;
 static bool defer_checkpoint;
+static bool link_active;
+static struct tb_lease lease;
+static struct tb_band band;
+static size_t previous_size;
+
+bool tb_ota_busy(void)
+{
+    return false;
+}
+bool tb_probe_link_active(void)
+{
+    return link_active;
+}
+bool tb_probe_link_uses_gpio(int gpio)
+{
+    return gpio == TB_PROBE_LINK_SCLK_GPIO || gpio == TB_PROBE_LINK_MOSI_GPIO || gpio == TB_PROBE_LINK_MISO_GPIO ||
+           gpio == TB_PROBE_LINK_CS_GPIO || gpio == TB_PROBE_LINK_IRQ_GPIO;
+}
+static enum tb_status tb_wifi_switch(uint8_t channel)
+{
+    (void)channel;
+    return TB_OK;
+}
+static void tb_dap_reset(void) {}
+static void tb_dap_configure(uint32_t hz)
+{
+    (void)hz;
+}
+
+void tb_io_release(void)
+{
+    memset(test_pin_config, 0, sizeof test_pin_config);
+    for (unsigned i = 0; i < TB_PROTOCOL_COUNT; i++)
+        memset(test_pin_config[i].pin, -1, sizeof test_pin_config[i].pin);
+}
+
+enum tb_status tb_io_configure(const struct tb_pins *pins)
+{
+    uint32_t occupied = 0;
+    for (unsigned i = 1; i < TB_PROTOCOL_COUNT; i++)
+        if (i != pins->protocol)
+            for (unsigned k = 0; k < test_pin_config[i].count; k++)
+                occupied |= 1u << test_pin_config[i].pin[k];
+    enum tb_status status = tb_validate_pins(pins, 0x1fffffffu, occupied);
+    if (status == TB_OK)
+        test_pin_config[pins->protocol] = *pins;
+    return status;
+}
+
+#include "probe_control_under_test.inc"
 
 enum tb_status tb_io_get_config(unsigned protocol, struct tb_pins *pins)
 {
@@ -340,6 +391,10 @@ static void reset_mock(void)
     fail_commit = false;
     fail_target_begin = false;
     defer_checkpoint = false;
+    link_active = false;
+    lease = (struct tb_lease){0};
+    band = (struct tb_band){0};
+    previous_size = 0;
     fill_hello();
     assert(tb_target_ota_init() == TB_OK && !tb_target_ota_busy());
 }
@@ -365,6 +420,131 @@ static enum tb_status write_target_chunk(uint64_t job_id, uint32_t offset, const
     tb_put32(request + 8, offset);
     memcpy(request + 12, bytes, count);
     return tb_target_ota_write(request, 12 + count, out, size);
+}
+
+static enum tb_status configure_pins(unsigned protocol, int first_pin, uint32_t hz)
+{
+    uint8_t wire[12] = {0};
+    wire[0] = (uint8_t)protocol;
+    wire[1] = protocol == TB_SPI ? 4 : 2;
+    tb_put32(wire + 4, hz);
+    memset(wire + 8, -1, 4);
+    wire[8] = (uint8_t)first_pin;
+    for (unsigned i = 1; i < wire[1]; i++)
+        wire[8 + i] = (uint8_t)(4 + i);
+    struct tb_frame frame = {.op = TB_PINS, .lease = lease.id, .data = wire, .size = sizeof wire};
+    return test_service_control(&frame, (uint64_t)mock_time / 1000);
+}
+
+static void acquire_lease(void)
+{
+    assert(tb_acquire(&lease, (uint64_t)mock_time / 1000, 0x1234, 60000) == TB_OK);
+}
+
+static void exercise_pin_recovery(void)
+{
+    const uint64_t job_id = 0x8877665544332211ULL;
+    uint8_t out[TB_TARGET_HELLO_SIZE], id[8];
+    tb_put64(id, job_id);
+    size_t size;
+    for (unsigned protocol = TB_UART; protocol <= TB_SPI; protocol++) {
+        for (unsigned recovery = 0; recovery < 3; recovery++) {
+            reset_mock();
+            tb_io_release();
+            acquire_lease();
+            assert(configure_pins(protocol, 4, 1000000) == TB_OK);
+            make_manifest(job_id, 32);
+            assert(tb_target_ota_begin(protocol, target_manifest, sizeof target_manifest, out, &size) == TB_OK);
+            if (recovery == 0) {
+                struct tb_frame release = {.op = TB_RELEASE, .lease = lease.id};
+                assert(test_service_control(&release, (uint64_t)mock_time / 1000) == TB_OK);
+            } else if (recovery == 1) {
+                mock_time = (int64_t)lease.deadline * 1000;
+                previous_size = 1;
+                reap(lease.deadline);
+                assert(!previous_size);
+            } else {
+                tb_io_release();
+                lease = (struct tb_lease){0};
+                assert(tb_target_ota_init() == TB_OK);
+            }
+            assert(!lease.id && !test_pin_config[protocol].count && tb_target_ota_busy() && persisted);
+            assert(tb_target_ota_protocol() == protocol);
+            assert(tb_target_ota_status(protocol, out, &size) == TB_STATE && !size);
+            acquire_lease();
+            for (unsigned other = TB_SWD; other < TB_PROTOCOL_COUNT; other++)
+                if (other != protocol)
+                    assert(configure_pins(other, 4, 1000000) == TB_BUSY);
+            enum tb_status restored = configure_pins(protocol, 4, 1000000);
+            if (restored != TB_OK)
+                fprintf(stderr, "target OTA pin recovery: protocol %u path %u returned %d\n", protocol, recovery,
+                        restored);
+            assert(restored == TB_OK);
+            assert(configure_pins(protocol, 4, 0) == TB_INVALID);
+            assert(configure_pins(protocol, 5, 1000000) == TB_CONFLICT);
+            link_active = true;
+            assert(configure_pins(protocol, TB_PROBE_LINK_SCLK_GPIO, 1000000) == TB_BUSY);
+            if (protocol == TB_SPI)
+                assert(configure_pins(protocol, 4, 1000000) == TB_BUSY);
+            link_active = false;
+            assert(tb_target_ota_status(protocol, out, &size) == TB_OK && out[8] == TB_TARGET_RECEIVING);
+            assert(tb_target_ota_begin(protocol, target_manifest, sizeof target_manifest, out, &size) == TB_OK);
+            hello[96] ^= 1;
+            assert(tb_target_ota_status(protocol, out, &size) == TB_CONFLICT && !size);
+            assert(tb_target_ota_abort(id, sizeof id, out, &size) == TB_CONFLICT);
+            assert(tb_target_ota_busy() && persisted);
+            hello[96] ^= 1;
+            assert(tb_target_ota_abort(id, sizeof id, out, &size) == TB_OK && out[8] == TB_TARGET_ABORTED);
+            assert(!tb_target_ota_busy() && !persisted);
+        }
+    }
+
+    const uint8_t phases[] = {TB_TARGET_VERIFIED,  TB_TARGET_TRIAL,   TB_TARGET_FAILED,
+                              TB_TARGET_CONFIRMED, TB_TARGET_ABORTED, TB_TARGET_ROLLED_BACK};
+    for (size_t i = 0; i < sizeof phases; i++) {
+        reset_mock();
+        make_manifest(job_id, 32);
+        assert(tb_target_ota_begin(TB_UART, target_manifest, sizeof target_manifest, out, &size) == TB_OK);
+        target_status[8] = phases[i];
+        if (phases[i] != TB_TARGET_FAILED && phases[i] != TB_TARGET_ABORTED) {
+            tb_put32(target_status + 12, 32);
+            tb_put32(target_status + 16, 32);
+        }
+        target_status[9] = phases[i] == TB_TARGET_TRIAL         ? TB_TARGET_BOOT_TRIAL_PENDING
+                           : phases[i] == TB_TARGET_CONFIRMED   ? TB_TARGET_BOOT_CONFIRMED
+                           : phases[i] == TB_TARGET_ROLLED_BACK ? TB_TARGET_BOOT_ROLLED_BACK
+                                                                : TB_TARGET_BOOT_NONE;
+        if (phases[i] == TB_TARGET_CONFIRMED)
+            tb_put64(target_status + 24, 5);
+        tb_io_release();
+        assert(tb_target_ota_init() == TB_OK && tb_target_ota_busy());
+        acquire_lease();
+        assert(configure_pins(TB_UART, 4, 1000000) == TB_OK);
+        assert(tb_target_ota_busy() && persisted);
+        assert(configure_pins(TB_SPI, 4, 1000000) == TB_BUSY);
+        assert(tb_target_ota_status(TB_UART, out, &size) == TB_OK && out[8] == phases[i]);
+        bool terminal =
+            phases[i] == TB_TARGET_CONFIRMED || phases[i] == TB_TARGET_ABORTED || phases[i] == TB_TARGET_ROLLED_BACK;
+        assert(tb_target_ota_busy() == !terminal && persisted == !terminal);
+    }
+
+    for (unsigned fault = 0; fault < 2; fault++) {
+        reset_mock();
+        make_manifest(job_id, 32);
+        fail_save = fault == 0;
+        assert(tb_target_ota_begin(TB_UART, target_manifest, sizeof target_manifest, out, &size) ==
+               (fault == 0 ? TB_IO : TB_OK));
+        if (fault == 1) {
+            durable[durable_size - 1] ^= 1;
+            assert(tb_target_ota_init() == TB_INTEGRITY);
+        }
+        tb_io_release();
+        acquire_lease();
+        assert(tb_target_ota_busy() && !tb_target_ota_protocol());
+        for (unsigned protocol = TB_SWD; protocol < TB_PROTOCOL_COUNT; protocol++)
+            assert(configure_pins(protocol, 4, 1000000) == TB_BUSY);
+        assert(tb_target_ota_busy());
+    }
 }
 
 static void exercise_target_update(void)
@@ -538,6 +718,7 @@ int main(void)
     test_pin_config[TB_SPI].count = 0;
     assert(tb_target_ota_info(TB_SPI, out, &size) == TB_STATE);
     assert(tb_target_ota_info(TB_I2C, out, &size) == TB_INVALID);
+    exercise_pin_recovery();
     exercise_target_update();
     puts("target link: UART framing, SPI polling, status mapping and deadlines passed");
 }
