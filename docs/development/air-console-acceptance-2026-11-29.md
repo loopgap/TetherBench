@@ -108,6 +108,25 @@ HIL 不适用于已配置目标引脚、有其他拥有者或更新中的设备�
 
 证据统一放在忽略的 `build/diagnostics-20261129/`：`discovery/` 保存发现范围与 canary；`test-runner/` 保存原测试的有界诊断；`upstream/` 保存官方资料、校验及版本对照；`cwd-regression-before/` 保存目录回归的修复前失败；`final/checks.json` 指向最终隔离和工作区输出；`management/collaborator-verification.json` 保存协作者内容核对。C 定向编译产物在 `build/branch-link-service-20261129/`。可复用工具和正式回归分别留在所属工程 `tools/` 与 `test/`，历史证据不搬动或删除，具体规则见[目录与证据管理](collaboration.md#目录与证据管理)。
 
+## 同日补充：版本兼容
+
+本轮代码与契约提交为 `bcf4ae9`，基于 `97c9dc1`。设计规则见 [ADR 0009](../adr/0009-protocol-compatibility.md)：产品版本不作为线协议版本使用；INFO 允许新字段及合法新能力字符串，保留旧 `he20` 缺省表示未知；未知二进制版本、目标能力位和非法状态仍拒绝。目标 HELLO 的主版本 1 可接受保持既有结构和语义的其他次版本，不能以此声称旧固件支持所有新功能。
+
+| 负责范围 | 已验证结果 | 仍需满足的条件 |
+|---|---|---|
+| TypeScript 客户端及正式兼容回归 | INFO 校验与 Gateway 已知字段范围一致；目标 OTA 校验 phase/result、非零任务长度、完成状态及 1..983 字节分块；97/97 兼容回归 | 未知 INFO 能力字符串只被接收，不据此自动启用功能；Gateway 上传路径原本已有 983 上限，本次统一的是通用解码行为 |
+| Python 客户端、确认命令及 HIL | `INFO → ACQUIRE → BOOT_CONFIRM → RELEASE → INFO` 顺序回归通过；不兼容 INFO 仅发出查询，未获取租约或确认；旧 STA 缺少 HE20 字段时明确拒绝且无后续 RPC | INFO 检查只验证当前接口前提，不是自动批准镜像的完整功能或硬件验收 |
+| C 主机边界回归 | minor 1/65535 在合法既有记录下接受；major 0/2、未知能力位、984 字节分块及带有效 CRC 的未知 SPI 标志被拒绝 | 生产 C 固件及帧格式未改变；没有新增 ESP-IDF 构建或烧录 |
+| 主代理集成与文件管理 | 两位子代理交接冻结后相互只读审查；独立范围 241/241、完整协作工作区 363/363 | 协作者的 Gateway 调度与 HTTP 边界实现仍待其独立提交验收，不纳入本次 commit |
+
+**可复现验证。** 将全新 `97c9dc1` Git archive 解包到系统临时目录，仅复制新增回归时，未修复 TypeScript 为 35 通过、62 失败（包含失败父测试）；Python 客户端新增回归失败，旧 HIL 对缺失 HE20 抛出 KeyError。覆盖本轮明确列出的 11 份实现、测试和契约文件后，便携 Node 24.20.0 下 `npm run check` 241/241；完整工作区同一命令 363/363。两者均包含严格类型检查、Web 构建，0 失败、0 跳过、0 取消。新增定向回归在全局 Node 24.15.0 与便携 24.20.0 下分别 97/97；这不是所有 Node 24 补丁或后续大版本的认证。
+
+已执行 `CC=D:/mingw64/bin/gcc.exe` 环境下的 `python firmware/probe-c5/tools/test_core.py`，7 个 C 主机测试程序均编译、运行成功，另有 49 项 Python 回归及 7 项 pyOCD 传输回归通过。Python 使用已安装的 3.14.3 环境；C 编译采用脚本现有告警和错误选项。测试用模型和 doubles 不建立实体目标、电气或掉电证明。
+
+**协作者改动。** 起始 28 个 modified/untracked 文件中，27 个 SHA-256 完全不变；未跟踪的 `test/c5-security.test.ts` 只把模拟 ABORT 回复的 phase 从 6（ROLLED_BACK）改为 5（ABORTED），其余字节还原比较一致。这是让既有 fixture 满足原契约，没有降低新校验；该协作者文件没有纳入本轮提交。没有修改 VERSION、全局工具链、网络或任何设备。
+
+证据放在忽略的 `build/compatibility-20261129/`：`before-node/`、`before-python-*.log` 保存修复前失败；`isolated-check/`、`workspace-check/` 和两个 `node24.*` 目录保存原始输出及真实退出状态；`firmware-host.log` 保存 C/Python 检查；`owned-source.json` 和 `collaborator-verification.json` 分别核对本轮来源与协作者内容；`checks.json` 汇总结果。没有把该轮合成版本测试记作旧新实体 P4/AP/STA 互联验收，STA 恢复时限和历史恢复脚本的问题继续保留。
+
 ## 尚未闭环的功能
 
 按[人工目标接入指南](target-hardware-acceptance.md)确认目标板型号、I/O 电压、独立供电、SWD 线序和 UART/SPI/I2C 夹具后，才能实测目标协议正向事务。SWD 应接 STA C5 GPIO8/9；AP 对应引脚被 P4 SPI link 占用，两板 3V3 不并联。UART 回环、SPI 已知响应端、I2C 地址与上拉分别确认，不能从 INFO 或拒绝结果推定其可用。
