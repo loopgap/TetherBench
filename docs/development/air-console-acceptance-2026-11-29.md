@@ -147,12 +147,36 @@ HIL 不适用于已配置目标引脚、有其他拥有者或更新中的设备�
 
 本轮只离线检查已有P4/AP/STA镜像元数据及SHA-256，并核对历史烧录/启动记录，没有重新构建、烧录或独立读回当前Flash。AP/STA本地产物的ELF摘要分别以前缀 `8c11cd876`、`5541264bc` 开头；P4本地产物的应用版本为构建来源字符串 `e17678e-dirty`，不是根目录产品VERSION的替代值。这些来源限制记入 `firmware-provenance.json`；本次真实结果仅覆盖当前既有部署，不能扩展为所有历史/第三方TBLK版本1的兼容证明。
 
-**浏览器仍未验收。** 读取窗口仅得到禁用窗格，激活失败；按要求改为新Chrome会话后，浏览器接入服务不可用，原生Chrome启动又等待审批超时。没有取得新浏览器中的页面交互、桌面或移动端实际渲染证据。仅用于软件浏览器验收的空配置loopback Gateway已停止，未留下本轮测试服务；没有操作电脑Wi-Fi或关闭他人进程。
+**此前浏览器未验收（下节已补齐部分范围）。** 读取窗口仅得到禁用窗格，激活失败；按要求改为新Chrome会话后，浏览器接入服务不可用，原生Chrome启动又等待审批超时。没有取得新浏览器中的页面交互、桌面或移动端实际渲染证据。仅用于软件浏览器验收的空配置loopback Gateway已停止，未留下本轮测试服务；没有操作电脑Wi-Fi或关闭他人进程。
 
 原始证据统一放在忽略目录 `build/recovery-integration-20261129/`：`checks.json`汇总最终结果；`collaborator-baseline.json`、`host-check.json/.log`、`hil-frozen.json`、`final-check.json/.log`、`offline-final-check.json/.log`保存输入范围和检查；`browser-attempt.json`、`firmware-provenance.json`保存限制。`preflight/`、`reboot-sta/`、`post-stop-preflight/`、`reboot-sta-known-offline/`、`reboot-sta-audited/`各自包含诊断父进程记录的命令、stdout/stderr和真实退出码；`reboot-http.jsonl`、`sta-audited-boot.log`及`audited-capture.json`对应最后一轮重启审计。可执行隔离副本位于系统临时目录，未进入正式测试发现范围；凭据仍留在忽略的 `.local/`。
+
+## 同日补充：内置浏览器验收
+
+本轮从 `0b00488` 继续。ChatGPT 内置浏览器已可用，替代前轮接入阻塞；此前的审批超时和失败记录仍保留。先使用无 C5 配置、关闭发现的隔离 loopback Gateway 验证软件，再使用现有双 C5 配置验证实际 P4/AP/STA；没有修改凭据、电脑网络或设备固件。
+
+| 浏览器范围 | 已验证结果 | 验收边界 |
+|---|---|---|
+| 主导航与路由 | 五个主导航、空态、未知路由、返回及前进/后退；键盘跳转到 main-content；桌面与 390×844 移动布局 | 已浏览所有 STA 子页；页面可见不等于所有硬件操作可用 |
+| 原型模拟器 | 添加与重复添加禁用、获取/释放会话、刷新恢复会话；中文/表情/特殊字符 52 字节准确回显；4098 字节拒绝后仍可发送 12 字节数据 | 软件模拟，不是无线字节准确度或目标硬件证明 |
+| Gateway 断线恢复 | 实际停止后显示未连接；同端口恢复后旧设备/会话状态清理并可重新添加 | 本轮独占的隔离进程，不涉及其他服务 |
+| P4/AP/STA | COM10 打开与 PING；AP/STA 分别绑定 p4-local/p4-peer 并核对身份、角色和路径；STA 信道6、HE20已协商 | 当前既有部署；USB速度由界面明确显示未报告，不据此推断带宽 |
+| 真实 DAP INFO | STA 会话内发送 `00 f0`，收到 `00023100`（4 B）；畸形 `00 f` 被拒绝且保留输入及上一响应；会话成功释放并禁用发送 | 页面单次记录146.38 ms，仅为观测，不作性能结论；未启动OpenOCD/pyOCD/USB-IP适配器 |
+| 子页与操作保护 | 概览、引脚、协议事务、调试后端、固件更新、无线页均实际导航；未持有会话时写入/扫描按钮禁用；OTA空闲、无待确认启动 | 未配置引脚、执行目标总线、上传/激活OTA、扫描或切频 |
+| 移动端 | STA六个子页在390px viewport下的documentWidth均等于clientWidth（375px），无整页横向溢出，导航焦点为c5-page-title；原型按钮44px | 保留桌面及移动端JPEG截图；不是所有设备/浏览器组合认证 |
+
+**首次串口写入失败仍待定位。** 由受限Node子进程启动的Gateway成功打开端口后，首次PING返回 `Writing to COM port (GetOverlappedResult): Invalid handle`。客户端使该连接失效并关闭端口，没有自动重连或重放。停止该进程后，以相同配置启动独立系统进程，浏览器完成上述真实链路及DAP INFO。当前证据不能确定是进程环境、驱动或其他原因；后续通过不表示根因已修复。
+
+**浏览器发现的缓存在线缺陷已修复。** 点击“断开P4”后，链路看板已标为未连接，但统计和设备卡片仍使用Registry列表缓存中的 `connected:true`，显示2台在线并提供控制入口。控制台现复用看板已有的 `deviceConnectionState()`，统一统计、卡片、获取控制权、六个设备子页及导航自动读取的判定；P4不可用、Gateway失败或所选路径与绑定路径不符时禁用设备操作。缓存、路由和原会话保留，释放会话仍可用；P4失败不禁用直连Wi-Fi设备。没有修改Gateway、固件、后台轮询或重放规则。
+
+新增4项正式回归覆盖P4断开、P4状态读取失败、Gateway不可达和路径不匹配。先添加的3项回归在旧实现上失败；修复后隔离编译及两份聚焦测试40/40通过。主代理独立检查差异，集中运行Node 24.20.0的 `npm run check`，严格类型检查、Web构建及 **413/413** 通过，0失败、跳过或取消。这是本轮新运行，前轮409/409记录保留为历史结果。
+
+随后用修复后的构建重新启动独占loopback Gateway，浏览器选择COM10、PING并分别绑定AP/STA。在线数量为2时点击断开，立即读回0台在线，两张卡片均为“P4未就绪”，不再显示可获取控制权；STA页面的获取、读取状态和DAP发送均禁用。此轮未获取会话或执行DAP；前表DAP结果来自本轮较早的独立浏览器操作。结束后已断开P4、关闭本轮全部临时Gateway并确认监听端口释放；viewport临时设置已恢复，未关闭他人进程。原型和真实链路页面最终采集的error/warn日志均为空，首次串口失败另行保留。
+
+证据留在忽略目录 `build/browser-acceptance-20261129/`：`prototype.json`、Gateway停止/恢复JSON、桌面及移动端JPEG、AP/STA与DAP的DOM快照保存操作结果；`p4-first-failure-*`与`p4-elevated-ping-dom.txt`保留首次失败及独立进程通过；`ui-online-before.log`、`ui-online-after.log`、`final-check.json/.log`保存回归和实际退出状态；`online-fix-connected-dom.txt`、`online-fix-disconnected-dom.txt`、`online-fix-browser.json`、`online-fix-actions.json`及`desktop-p4-disconnected-fixed.jpg`保存修复后的真机浏览器复验；`cleanup.json`、`online-fix-cleanup.json`及`checks.json`记录收尾与范围。原始日志、截图、临时脚本和本机配置均不提交。
 
 ## 尚未闭环的功能
 
 按[人工目标接入指南](target-hardware-acceptance.md)确认目标板型号、I/O 电压、独立供电、SWD 线序和 UART/SPI/I2C 夹具后，才能实测目标协议正向事务。SWD 应接 STA C5 GPIO8/9；AP 对应引脚被 P4 SPI link 占用，两板 3V3 不并联。UART 回环、SPI 已知响应端、I2C 地址与上拉分别确认，不能从 INFO 或拒绝结果推定其可用。
 
-以下仍是独立的交付或验收门槛：真实SWD/GDB/Flash与UART/SPI/I2C收发；STM32目标bootloader；Hosted C5独立工程；P4原生USB CMSIS-DAP v2 Bulk；USB/IP Windows VHCI与系统枚举；目标OTA安装、断点/掉电恢复；真实电气波形、误帧率和有效带宽；双STA切频；新旧实体固件逐组合互联；浏览器实际交互。STA在当前部署的90秒INFO业务恢复已于本轮通过，不再列为同一未完成项。前序[多后端记录](debug-backend-validation-2026-11-29.md)中的pyOCD旧回调限制和OpenOCD WSA 10035告警也继续保留。
+以下仍是独立的交付或验收门槛：真实SWD/GDB/Flash与UART/SPI/I2C收发；STM32目标bootloader；Hosted C5独立工程；P4原生USB CMSIS-DAP v2 Bulk；USB/IP Windows VHCI与系统枚举；目标OTA安装、断点/掉电恢复；真实电气波形、误帧率和有效带宽；双STA切频；新旧实体固件逐组合互联；尚未执行的浏览器硬件操作。STA在当前部署的90秒INFO业务恢复已于本轮通过，不再列为同一未完成项。前序[多后端记录](debug-backend-validation-2026-11-29.md)中的pyOCD旧回调限制和OpenOCD WSA 10035告警也继续保留。

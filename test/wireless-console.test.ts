@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import * as model from '../apps/console/control-model.ts';
-import { renderChainDashboard } from '../apps/console/chain-dashboard.ts';
+import { deviceConnectionState, renderChainDashboard } from '../apps/console/chain-dashboard.ts';
 
 const source = (await readFile(new URL('../build/console/wireless.js', import.meta.url), 'utf8')).replace(/^import[^\n]+\n/gm, '');
 
@@ -56,7 +56,7 @@ async function page(savedSessions: string | null = null, options: { fetch?: (url
     const title = new Element('H2', { id: 'c5-page-title', tabindex: '-1' });
     root.fields.push(title); elements.set('c5-page-title', title); document.activeElement = null;
   } });
-  const context: any = vm.createContext({ ...model, renderChainDashboard, Element, document, location: { hash: '#/devices' },
+  const context: any = vm.createContext({ ...model, deviceConnectionState, renderChainDashboard, Element, document, location: { hash: '#/devices' },
     sessionStorage: { getItem(key: string) { return storage.get(key) ?? null; }, setItem(key: string, value: string) { storage.set(key, value); }, removeItem(key: string) { storage.delete(key); } },
     fetch: options.fetch ?? (async (url: string) => {
       if (savedSessions && url === '/api/v1/c5') {
@@ -163,6 +163,67 @@ test('the unified dashboard reports a failed refresh without presenting cached P
   assert.match(view.root.innerHTML, /最近请求失败/);
   assert.doesNotMatch(view.root.innerHTML, /badge online/);
 });
+
+for (const failure of ['disconnect', 'p4-status', 'gateway', 'route'] as const) {
+  test(`cached routed devices cannot stay actionable after ${failure}`, async () => {
+    const requests: string[] = [];
+    const info = { id: 'c5-000000000001', allowedPins: 0x1fffffff,
+      wifi: { ap: false, ip: '192.168.4.2', channel: 36, rssi: -40, he20: true } };
+    const devices = [{ id: 'sta', name: 'Routed STA', host: 'p4-peer', connected: true, info, sessionActive: false, error: null },
+      { id: 'wifi', name: 'Direct Wi-Fi', host: '192.168.4.3', connected: true,
+        info: { ...info, id: 'c5-000000000002' }, sessionActive: false, error: null }];
+    let disconnected = false;
+    const bridge = { portOpen: true, port: null, linkState: 'ready', ap: { role: 'AP C5', channel: 36, rssiDbm: -40 } };
+    const view = await page(null, { fetch: async (url) => {
+      requests.push(url);
+      if (url === '/api/v1/c5') return { ok: true, json: async () => ({ devices }) };
+      if (url === '/api/v1/p4') return { ok: true, json: async () => disconnected
+        ? { ...bridge, portOpen: false, linkState: 'unchecked', ap: null } : bridge };
+      if (url === '/api/v1/p4/disconnect') { disconnected = true; return { ok: true, json: async () => ({ disconnected: true }) }; }
+      throw new Error('Unexpected request: ' + url);
+    } });
+    view.run('transports.sta = "p4-peer"; render()');
+    if (failure === 'disconnect') {
+      const disconnect = new view.Element('BUTTON'); disconnect.dataset.action = 'p4-disconnect';
+      await view.root.listeners.get('click')({ target: disconnect });
+      assert.equal(requests.filter((url) => url.endsWith('/disconnect')).length, 1);
+    } else view.run(failure === 'p4-status' ? 'p4Error = "port status unavailable"; render()'
+      : failure === 'gateway' ? 'gatewayOnline = false; render()' : 'transports.sta = "p4-local"; render()');
+    assert.match(view.root.innerHTML, new RegExp('当前在线</span><strong>' + (failure === 'gateway' ? 0 : 1) + '<small>台'));
+    const inventory = [...view.root.innerHTML.matchAll(/<article class="probe-card">[\s\S]*?<\/article>/g)].map(([html]) => html);
+    const routed = inventory.find((html) => html.includes('Routed STA'))!;
+    assert.doesNotMatch(routed, /badge online|已连接 · 可获取控制权/);
+    assert.equal(inventory.filter((html) => /badge online/.test(html)).length, failure === 'gateway' ? 0 : 1);
+    view.run('route = parseRoute("#/sessions"); render()');
+    const acquire = view.root.innerHTML.match(/<button[^>]*data-action="acquire"[^>]*data-id="sta"[^>]*>/)?.[0];
+    assert.ok(acquire); assert.match(acquire, / disabled/);
+    view.run('sessions.sta = { id: "owner", deviceId: "sta", deadline: Date.now() + 60000 }; details.set("sta", { info: devices[0].info, pins: [] })');
+    const requestsBeforeRender = requests.length;
+    for (const tab of Object.keys(model.VIEWS)) {
+      view.run('route = parseRoute("#/devices/sta/' + tab + '"); render()');
+      assert.doesNotMatch(view.root.innerHTML, /<fieldset(?! disabled)/, tab);
+      for (const action of ['reboot', 'status', 'adapter-start', 'adapter-stop', 'wifi/scan']) {
+        const button = view.root.innerHTML.match(new RegExp('<button[^>]*data-action="' + action + '"[^>]*>'))?.[0];
+        if (button) assert.match(button, / disabled/, tab + ': ' + action);
+      }
+    }
+    const release = view.root.innerHTML.match(/<button[^>]*data-action="release"[^>]*data-id="sta"[^>]*>/)?.[0];
+    assert.ok(release); assert.doesNotMatch(release, / disabled/);
+    view.run('location.hash = "#/devices/sta/overview"');
+    await view.run('navigate()');
+    assert.equal(requests.length, requestsBeforeRender);
+    assert.equal(view.run('sessions.sta.id'), 'owner');
+    assert.equal(view.run('transports.sta'), failure === 'route' ? 'p4-local' : 'p4-peer');
+    assert.equal(view.run('details.has("sta")'), true);
+    assert.equal(view.run('devices[0].connected'), true);
+    view.run('gatewayOnline = true; p4Error = null; transports.sta = "p4-peer"; p4 = ' + JSON.stringify(bridge) + '; route = parseRoute("#/devices"); render()');
+    assert.match(view.root.innerHTML, /当前在线<\/span><strong>2<small>台/);
+    view.run('route = parseRoute("#/devices/sta/pins"); render()');
+    assert.doesNotMatch(view.root.innerHTML, /<fieldset disabled/);
+    assert.match(view.root.innerHTML, /本页持有会话/);
+    assert.equal(requests.length, requestsBeforeRender);
+  });
+}
 
 test('P4 management shows explicit ports without claiming a USB speed, and device routes are selectable', async () => {
   const view = await page();

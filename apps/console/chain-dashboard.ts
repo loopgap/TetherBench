@@ -43,21 +43,24 @@ const routes: Record<Transport, string> = {
 const boundRoute = (device: Device): Transport | null => device.host === 'p4-local' || device.host === 'p4-peer'
   ? device.host : device.host ? 'wifi' : null;
 
+export function deviceConnectionState(device: Device, state: Pick<ChainDashboardState, 'p4' | 'transports' | 'p4Error' | 'gatewayOnline'>): string {
+  const { p4, transports, p4Error, gatewayOnline } = state;
+  if (gatewayOnline === false) return '状态待刷新';
+  if (!device.connected) return '离线';
+  const route = transports[device.id] ?? 'wifi';
+  if (boundRoute(device) !== route) return '路径待刷新';
+  if (route !== 'wifi' && (p4Error || !p4?.portOpen || p4.linkState !== 'ready' || !p4.ap)) return 'P4 未就绪';
+  if (!device.info) return '身份未读取';
+  if (route !== 'wifi' && (!device.info.wifi || device.info.wifi.ap !== (route === 'p4-local'))) return '角色不匹配';
+  return '在线';
+}
+
 export function renderChainDashboard(state: ChainDashboardState): string {
   const { p4, devices, transports, details, gatewayOnline, p4Error } = state;
   const selectedRoute = (device: Device): Transport => transports[device.id] ?? 'wifi';
   const usbOpen = gatewayOnline !== false && !p4Error && p4?.portOpen === true;
   const bridgeReady = usbOpen && p4?.linkState === 'ready' && p4.ap !== null;
-  const deviceState = (device: Device): string => {
-    if (gatewayOnline === false) return '状态待刷新';
-    if (!device.connected) return '离线';
-    const route = selectedRoute(device);
-    if (boundRoute(device) !== route) return '路径待刷新';
-    if (route !== 'wifi' && !bridgeReady) return 'P4 未就绪';
-    if (!device.info) return '身份未读取';
-    if (route !== 'wifi' && (!device.info.wifi || device.info.wifi.ap !== (route === 'p4-local'))) return '角色不匹配';
-    return '在线';
-  };
+  const deviceState = (device: Device): string => deviceConnectionState(device, state);
   const apDevices = devices.filter((device) => selectedRoute(device) === 'p4-local' && deviceState(device) === '在线');
   const staDevices = devices.filter((device) => selectedRoute(device) === 'p4-peer' && deviceState(device) === '在线');
   const steps: Array<{ name: string; status: string; online?: boolean; description: string }> = [
