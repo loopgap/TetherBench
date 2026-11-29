@@ -19,8 +19,10 @@ const pending: { current: ParserRequest | null } = { current: null };
 try {
   const executable = join(folder, process.platform === 'win32' ? 'dap_stdio.exe' : 'dap_stdio');
   const compile = spawnSync(process.env.CC ?? 'gcc', ['-std=c11', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter', '-DTB_HOST_TEST',
-    '-I', resolve(root, 'main'), '-I', resolve(root, 'tests'), '-I', resolve(root, 'third_party/CMSIS-DAP/Include'),
-    ...['main/probe_core.c', 'third_party/CMSIS-DAP/Source/DAP.c', 'third_party/CMSIS-DAP/Source/SW_DP.c', 'tests/dap_stdio.c'].map((path) => resolve(root, path)), '-o', executable],
+    '-I', resolve(root, 'components/probe_core/include'), '-I', resolve(root, 'components/probe_dap/include'),
+    '-I', resolve(root, 'components/probe_dap/private'),
+    '-I', resolve(root, 'tests'), '-I', resolve(root, 'third_party/CMSIS-DAP/Include'),
+    ...['components/probe_core/probe_core.c', 'third_party/CMSIS-DAP/Source/DAP.c', 'third_party/CMSIS-DAP/Source/SW_DP.c', 'tests/dap_stdio.c'].map((path) => resolve(root, path)), '-o', executable],
   { encoding: 'utf8', timeout: 30000, windowsHide: true });
   assert.equal(compile.error, undefined, compile.error?.message);
   assert.equal(compile.status, 0, compile.stderr);

@@ -7,6 +7,7 @@ import { encodeFrame, OP, ProbeError } from '../firmware/probe-c5/tools/client.t
 class FakeP4 extends Duplex {
   readonly fragments = new Map<number, Buffer>();
   readonly rpcReplies = new Map<number, Buffer>();
+  writes = 0;
   active = 0;
   maxActive = 0;
   linkStatus = 0;
@@ -23,6 +24,7 @@ class FakeP4 extends Duplex {
   _read(): void {}
 
   _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    this.writes++;
     this.active++; this.maxActive = Math.max(this.maxActive, this.active);
     let response: Buffer | null = null;
     try { response = this.respond(decodeTblkFrame(Buffer.from(chunk))); }
@@ -140,6 +142,28 @@ test('one CDC client serializes concurrent P4 operations', async () => {
   try {
     const [first, second] = await Promise.all([client.ping(), client.ping()]);
     assert.equal(first.channel, 11); assert.equal(second.channel, 11); assert.equal(stream.maxActive, 1);
+  } finally { client.close(); }
+});
+
+test('P4 queue rejects its seventeenth operation without a write and recovers after draining', async () => {
+  const stream = new FakeP4(), client = new P4TblkClient(stream);
+  try {
+    const results = await Promise.allSettled(Array.from({ length: 17 }, () => client.ping()));
+    for (const result of results.slice(0, 16)) {
+      assert.equal(result.status, 'fulfilled');
+      if (result.status === 'fulfilled') assert.equal(result.value.channel, 11);
+    }
+    const overflow = results[16];
+    assert.equal(overflow.status, 'rejected');
+    if (overflow.status === 'rejected') {
+      assert.ok(overflow.reason instanceof P4LinkError);
+      assert.equal(overflow.reason.code, 'p4_queue_full');
+      assert.equal(overflow.reason.outcomeUnknown, false);
+    }
+    assert.equal(stream.writes, 16);
+    assert.equal(stream.maxActive, 1);
+    assert.equal((await client.ping()).channel, 11);
+    assert.equal(stream.writes, 17);
   } finally { client.close(); }
 });
 

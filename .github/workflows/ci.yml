@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "feat/**", wireless-console]
   pull_request:
 
 permissions:
@@ -16,4 +16,8 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
+      - run: npm ci
       - run: npm run check
+      - run: python -m pip install cryptography==48.0.1
+      - run: python firmware/probe-c5/tools/test_core.py
+      - run: python -m unittest discover -s firmware/bridge-p4/tests -v

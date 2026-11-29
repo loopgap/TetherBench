@@ -8,6 +8,22 @@
 #endif
 
 /* Host-only parser transport. GPIO stubs do not represent an attached target. */
+static uint32_t pins[3] = {1, 1, 1};
+uint32_t tb_gpio_read(unsigned role)
+{
+    return pins[role];
+}
+void tb_gpio_write(unsigned role, uint32_t value)
+{
+    pins[role] = value;
+}
+void tb_swd_direction(bool value)
+{
+    (void)value;
+}
+void tb_swd_on(void) {}
+void tb_swd_off(void) {}
+
 int main(void)
 {
 #ifdef _WIN32

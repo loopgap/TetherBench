@@ -1,4 +1,4 @@
-"""Build and run portable firmware checks with an installed host C compiler."""
+"""Run portable firmware checks with a host C compiler and Python cryptography."""
 import os
 import pathlib
 import shutil
@@ -62,8 +62,5 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     str(ROOT / "tests/dap_test.c"), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
     subprocess.run([sys.executable, str(ROOT / "tools/test_pyocd_transport.py")], check=True, timeout=15)
-    subprocess.run([sys.executable, str(ROOT / "tests/test_service_policy.py")], check=True, timeout=15)
-    subprocess.run([sys.executable, str(ROOT / "tests/test_peer_transport.py")], check=True, timeout=30)
-    subprocess.run([sys.executable, str(ROOT / "tests/test_hil_preflight.py")], check=True, timeout=15)
-    subprocess.run([sys.executable, str(ROOT / "tests/test_two_c5_link.py")], check=True, timeout=15)
-    subprocess.run([sys.executable, str(ROOT / "tests/test_two_c5_hil.py")], check=True, timeout=15)
+    subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+                    "-p", "test_*.py", "-v"], check=True, timeout=90)
