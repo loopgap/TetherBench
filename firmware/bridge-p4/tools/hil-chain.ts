@@ -81,25 +81,64 @@ function timings(samples: number[]) {
   return { count: sorted.length, min: sorted[0], median: percentile(0.5),
     p95: percentile(0.95), p99: percentile(0.99), max: sorted.at(-1) };
 }
-async function tcpDap(port: number): Promise<void> {
+async function tcpDap(port: number) {
   const socket = connect({ host: '127.0.0.1', port });
   socket.on('error', () => {});
+  socket.setNoDelay(true);
   try {
     await once(socket, 'connect');
-    const reply = new Promise<Buffer>((resolve, reject) => {
-      let data = Buffer.alloc(0);
-      socket.setTimeout(10000, () => reject(new Error('DAP TCP timed out; request was not replayed')));
-      socket.once('error', reject);
-      socket.once('close', () => reject(new Error('DAP TCP closed before a complete response')));
-      socket.on('data', (chunk) => {
-        data = Buffer.concat([data, chunk]);
-        if (data.length > 1032) reject(new Error('Oversized DAP TCP response'));
-        else if (data.length >= 8 && data.length === 8 + data.readUInt16LE(4)) resolve(data);
+    // INFO only: compare the same ordered requests without driving target pins.
+    const requests = [0xf0, 0xfe, 0xff, 1, 2, 4, 0xf0, 0xff].map((selector) =>
+      Buffer.from([0x44, 0x41, 0x50, 0, 2, 0, 1, 0, 0, selector]));
+    function exchange(batch: Buffer[], split: boolean): Promise<Buffer[]> {
+      return new Promise((resolve, reject) => {
+        let data: Buffer = Buffer.alloc(0);
+        const replies: Buffer[] = [];
+        const cleanup = () => {
+          clearTimeout(timer); socket.off('data', read); socket.off('error', fail); socket.off('close', closed);
+        };
+        const fail = (error: Error) => { cleanup(); socket.destroy(); reject(error); };
+        const closed = () => fail(new Error('DAP TCP closed before all responses; no requests were replayed'));
+        const timer = setTimeout(() => fail(new Error('DAP TCP timed out; no requests were replayed')), 30000);
+        const read = (chunk: Buffer) => {
+          try {
+            data = Buffer.concat([data, chunk]);
+            assert(data.length <= batch.length * 1032, 'Oversized DAP TCP response batch');
+            while (data.length >= 8) {
+              const count = data.readUInt16LE(4);
+              assert.equal(data.readUInt32LE(), 0x00504144);
+              assert.equal(data[6], 2); assert.equal(data[7], 0);
+              assert(count >= 1 && count <= 1024, 'Invalid DAP TCP response length');
+              if (data.length < 8 + count) break;
+              replies.push(Buffer.from(data.subarray(8, 8 + count))); data = data.subarray(8 + count);
+            }
+            assert(replies.length <= batch.length, 'Duplicate DAP TCP response');
+            if (replies.length === batch.length) {
+              assert.equal(data.length, 0, 'Unexpected trailing DAP TCP bytes'); cleanup(); resolve(replies);
+            }
+          } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+        };
+        socket.on('data', read); socket.once('error', fail); socket.once('close', closed);
+        const wire = Buffer.concat(batch);
+        if (split) { socket.write(wire.subarray(0, 3)); socket.write(wire.subarray(3, 11)); socket.write(wire.subarray(11)); }
+        else socket.write(wire);
       });
-    });
-    const request = Buffer.from('444150000200010000ff', 'hex');
-    socket.write(request);
-    assert.equal((await reply).toString('hex'), '444150000400020000020004');
+    }
+    const sequential: Buffer[] = [], sequentialStarted = performance.now();
+    for (const request of requests) sequential.push(...await exchange([request], false));
+    const sequentialMs = performance.now() - sequentialStarted;
+    for (const reply of sequential) {
+      assert.equal(reply[0], 0, 'DAP INFO response command');
+      assert.equal(reply[1], reply.length - 2, 'DAP INFO response length');
+    }
+    assert.equal(sequential[0][2] & 1, 1, 'DAP must advertise SWD');
+    assert.equal(sequential[0][2] & 2, 0, 'JTAG is not implemented');
+    assert.deepEqual(sequential.slice(1, 3).map((reply) => reply.toString('hex')), ['000101', '00020004']);
+    const pipelinedStarted = performance.now();
+    const pipelined = await exchange(requests, true);
+    const pipelinedMs = performance.now() - pipelinedStarted;
+    assert.deepEqual(pipelined, sequential, 'Sequential and pipelined DAP INFO must match byte for byte and in order');
+    return { requestsPerMode: requests.length, byteIdentical: true, sequentialMs, pipelinedMs, targetIo: false };
   } finally { socket.destroy(); }
 }
 
@@ -131,7 +170,7 @@ try {
   const sta = devices[1];
   const adapter = await api<{ port: number }>('c5/' + sta.id + '/adapters', 'POST', undefined,
     { sessionId: sessions.get(sta.id)!.id, transport: sta.route, type: 'openocd' }, 201);
-  await tcpDap(adapter.port);
+  const tcpCrossCheck = await tcpDap(adapter.port);
   let pyocd: unknown = null;
   if (values['pyocd-python']) {
     stage = 'pyOCD INFO via P4/wireless';
@@ -211,7 +250,7 @@ try {
   }
   console.log(JSON.stringify({ result: 'passed', cycles, elapsedMs: Math.round(performance.now() - started),
     pingMs: timings(times), wirelessDapInfoMs: timings(dapTimes),
-    hardware, afterHardware, pyocd, ota, checks: ['identity', 'Wi-Fi HE20', 'status/OTA status/CONFIG', 'lease exclusivity/renew/release',
+    hardware, afterHardware, tcpCrossCheck, pyocd, ota, checks: ['identity', 'Wi-Fi HE20', 'status/OTA status/CONFIG', 'lease exclusivity/renew/release',
       'CMSIS-DAP INFO', 'DAP TCP adapter', 'reserved pin rejection', 'serial reconnect'],
     notTested: ['USB negotiated speed', 'native USB CMSIS-DAP enumeration', 'target SWD/UART/SPI transactions',
       'OTA install or power-cut recovery', 'AP/STA band switching'],

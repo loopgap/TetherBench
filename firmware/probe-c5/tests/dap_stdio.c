@@ -7,23 +7,6 @@
 #include <io.h>
 #endif
 
-/* Host-only parser transport. GPIO stubs do not represent an attached target. */
-static uint32_t pins[3] = {1, 1, 1};
-uint32_t tb_gpio_read(unsigned role)
-{
-    return pins[role];
-}
-void tb_gpio_write(unsigned role, uint32_t value)
-{
-    pins[role] = value;
-}
-void tb_swd_direction(bool value)
-{
-    (void)value;
-}
-void tb_swd_on(void) {}
-void tb_swd_off(void) {}
-
 int main(void)
 {
 #ifdef _WIN32
@@ -32,6 +15,7 @@ int main(void)
 #endif
     uint8_t header[2], request[TB_DAP_PACKET], response[TB_DAP_PACKET];
     DAP_Setup();
+    tb_dap_model_reset();
     while (fread(header, 1, 2, stdin) == 2) {
         size_t size = tb_u16(header);
         if (size > sizeof request || fread(request, 1, size, stdin) != size)

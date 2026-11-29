@@ -59,7 +59,8 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     "-I", str(ROOT / "components/probe_dap/private"),
                     "-I", str(ROOT / "tests"), "-I", str(vendor / "Include"),
                     str(CORE / "probe_core.c"), str(vendor / "Source/DAP.c"), str(vendor / "Source/SW_DP.c"),
-                    str(ROOT / "tests/dap_test.c"), "-o", str(executable)], check=True)
+                    str(ROOT / "tests/dap_swd_model.c"), str(ROOT / "tests/dap_test.c"),
+                    "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
     subprocess.run([sys.executable, str(ROOT / "tools/test_pyocd_transport.py")], check=True, timeout=15)
     subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"),

@@ -22,13 +22,14 @@ try {
     '-I', resolve(root, 'components/probe_core/include'), '-I', resolve(root, 'components/probe_dap/include'),
     '-I', resolve(root, 'components/probe_dap/private'),
     '-I', resolve(root, 'tests'), '-I', resolve(root, 'third_party/CMSIS-DAP/Include'),
-    ...['components/probe_core/probe_core.c', 'third_party/CMSIS-DAP/Source/DAP.c', 'third_party/CMSIS-DAP/Source/SW_DP.c', 'tests/dap_stdio.c'].map((path) => resolve(root, path)), '-o', executable],
+    ...['components/probe_core/probe_core.c', 'third_party/CMSIS-DAP/Source/DAP.c', 'third_party/CMSIS-DAP/Source/SW_DP.c', 'tests/dap_swd_model.c', 'tests/dap_stdio.c'].map((path) => resolve(root, path)), '-o', executable],
   { encoding: 'utf8', timeout: 30000, windowsHide: true });
   assert.equal(compile.error, undefined, compile.error?.message);
   assert.equal(compile.status, 0, compile.stderr);
   parser = spawn(executable, [], { windowsHide: true });
   let bytes = Buffer.alloc(0), parserError = '';
   const commands: string[] = [];
+  const responses: string[] = [];
   parser.stderr?.on('data', (chunk: Buffer) => { parserError = (parserError + chunk.toString('utf8')).slice(-4096); });
   parser.on('error', (error: Error) => pending.current?.reject(error));
   parser.on('exit', (code: number | null) => pending.current?.reject(new Error(parserError || 'DAP parser exited: ' + code)));
@@ -43,13 +44,25 @@ try {
   });
   adapter = await startDapTcp((packet: Buffer) => new Promise<Buffer>((resolvePromise, reject) => {
     commands.push(packet.toString('hex'));
-    pending.current = { resolve: resolvePromise, reject, timer: setTimeout(() => reject(new Error(parserError || 'Host parser timed out')), 2000) };
+    pending.current = { resolve(result) { responses.push(result.toString('hex')); resolvePromise(result); }, reject,
+      timer: setTimeout(() => reject(new Error(parserError || 'Host parser timed out')), 2000) };
     const header = Buffer.alloc(2); header.writeUInt16LE(packet.length);
     parser?.stdin?.write(Buffer.concat([header, packet]));
   }));
+  const transactions = [
+    ['05000102', '0501017714a02b'],
+    ['0500010152000023', '050101'],
+    ['0500010500000020', '050101'],
+    ['060003000d443322118877665500ffeedd', '06030001'],
+    ['0500010500000020', '050101'],
+    ['060003000f', '06030001443322118877665500ffeedd'],
+    ['0500010b', '050004'],
+    ['05000102', '0501017714a02b'],
+  ];
   const configuration = ['adapter driver cmsis-dap', 'cmsis-dap backend tcp', 'cmsis-dap tcp host 127.0.0.1',
     'cmsis-dap tcp port ' + adapter.port, 'cmsis-dap tcp min_timeout 150', 'transport select swd', 'adapter speed 1000',
-    'init', 'cmsis-dap info', 'shutdown'];
+    'init', 'cmsis-dap info', ...transactions.map(([request]) => 'cmsis-dap cmd '
+      + [...Buffer.from(request, 'hex')].map((value) => '0x' + value.toString(16)).join(' ')), 'shutdown'];
   const output = await new Promise<string>((resolvePromise, reject) => {
     const backend = spawn(openocd, configuration.flatMap((line) => ['-c', line]), { windowsHide: true });
     let text = '';
@@ -60,6 +73,11 @@ try {
     backend.on('exit', (code: number | null) => { clearTimeout(timer); code === 0 ? resolvePromise(text) : reject(new Error('OpenOCD exit ' + code + ': ' + text + parserError)); });
   });
   for (const prefix of ['00f0', '00ff', '02', '11', '04']) assert.ok(commands.some((packet) => packet.startsWith(prefix)), 'Missing initialization command ' + prefix);
+  assert.equal(responses.length, commands.length, 'Each command must have one response.');
+  const rawStart = commands.indexOf(transactions[0][0]);
+  assert.ok(rawStart >= 0, 'OpenOCD did not send the target-model transactions.');
+  assert.deepEqual(commands.slice(rawStart, rawStart + transactions.length), transactions.map(([request]) => request));
+  assert.deepEqual(responses.slice(rawStart, rawStart + transactions.length), transactions.map(([, response]) => response));
   assert.match(output, /CMSIS-DAP.*SWD/i);
   const lines = output.split(/\r?\n/);
   const socketWarnings = lines.filter((line) => line.includes('WSAGetLastError==10035'));
@@ -71,7 +89,7 @@ try {
   assert.equal(unexpectedErrors.length, 0, 'Unexpected OpenOCD errors: ' + output);
   console.log(lines.filter((line) => /Open On-Chip Debugger|Interface Initialised|Interface ready|shutdown command invoked/.test(line)).join('\n'));
   if (socketWarnings.length) console.log('Observed ' + socketWarnings.length + ' Windows WSA 10035 empty-socket polling warnings from this OpenOCD build.');
-  console.log('PASS: installed OpenOCD initialized through the TCP relay and the pinned Arm parser (' + commands.length + ' commands). GPIO is stubbed; no C5 radio or target was tested.');
+  console.log('PASS: installed OpenOCD initialized and verified IDCODE, AP block write/read and FAULT recovery through the TCP relay and pinned Arm parser (' + commands.length + ' commands). The SWD target is a host model; no C5 radio or physical target was tested.');
 } finally {
   if (pending.current) clearTimeout(pending.current.timer);
   adapter?.close(); parser?.kill();

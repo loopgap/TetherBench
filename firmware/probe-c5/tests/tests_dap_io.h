@@ -2,6 +2,8 @@
 #include "probe_core.h"
 #include <stdbool.h>
 #include <stdint.h>
+#define SWD_MEMORY_BASE 0x20000000u
+#define SWD_MEMORY_WORDS 64u
 static inline void tb_delay_cycles(uint32_t count)
 {
     (void)count;

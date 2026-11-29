@@ -4,7 +4,7 @@ import struct
 import sys
 import threading
 from types import ModuleType
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import unittest
 from pathlib import Path
 
@@ -90,6 +90,84 @@ class TcpInterfaceTests(unittest.TestCase):
         interface = TcpInterface("probe-1", 1)
         with self.assertRaisesRegex(OSError, "No CMSIS-DAP response is pending"):
             interface.read()
+
+    def test_packet_limits_and_exact_fragmented_responses(self):
+        interface = TcpInterface("probe-1", 1)
+        connection = Mock()
+        interface.socket = connection
+        for size in (0, 1025):
+            with self.subTest(invalid_size=size):
+                with self.assertRaises(ValueError):
+                    interface.set_packet_size(size)
+                with self.assertRaises(OSError):
+                    interface.write(bytes(size))
+        connection.sendall.assert_not_called()
+        self.assertIs(interface.socket, connection)
+        for size in (1, 1024):
+            with self.subTest(size=size):
+                packet = bytes(index % 251 for index in range(size))
+                header = struct.pack("<IHBB", 0x00504144, size, 2, 0)
+                chunks = [header[:1], header[1:5], header[5:], packet[:1]]
+                if size > 1:
+                    chunks.append(packet[1:])
+                connection.recv.side_effect = chunks
+                interface.write(packet)
+                connection.sendall.assert_called_with(struct.pack("<IHBB", 0x00504144, size, 1, 0) + packet)
+                self.assertEqual(interface.read(), packet)
+                self.assertFalse(interface.pending)
+        self.assertEqual(connection.sendall.call_count, 2)
+        interface.close()
+
+    def test_invalid_or_truncated_response_never_reconnects_or_replays(self):
+        header = struct.pack("<IHBB", 0x00504144, 2, 2, 0)
+        responses = {
+            "signature": [struct.pack("<IHBB", 0, 1, 2, 0)],
+            "empty": [struct.pack("<IHBB", 0x00504144, 0, 2, 0)],
+            "oversized": [struct.pack("<IHBB", 0x00504144, 1025, 2, 0)],
+            "request_kind": [struct.pack("<IHBB", 0x00504144, 1, 1, 0)],
+            "reserved": [struct.pack("<IHBB", 0x00504144, 1, 2, 1)],
+            "short_header": [header[:7], b""],
+            "short_body": [header, b"\x00", b""],
+        }
+        for name, chunks in responses.items():
+            with self.subTest(name=name):
+                connection = Mock()
+                connection.recv.side_effect = chunks
+                interface = TcpInterface("probe-1", 1)
+                with patch("pyocd_probe.socket.create_connection", return_value=connection) as connect:
+                    interface.open()
+                    interface.write(b"\x00\xf0")
+                    with self.assertRaises(OSError):
+                        interface.read()
+                    self.assertIsNone(interface.socket)
+                    self.assertFalse(interface.pending)
+                    with self.assertRaises(OSError):
+                        interface.write(b"\x00\xf0")
+                    connect.assert_called_once_with(("127.0.0.1", 1), timeout=6)
+                    connection.sendall.assert_called_once()
+                    connection.close.assert_called_once()
+
+    def test_send_failure_and_receive_timeout_are_not_replayed(self):
+        for operation in ("send", "receive"):
+            with self.subTest(operation=operation):
+                connection = Mock()
+                if operation == "send":
+                    connection.sendall.side_effect = OSError("uncertain write")
+                else:
+                    connection.recv.side_effect = TimeoutError("response deadline")
+                interface = TcpInterface("probe-1", 1)
+                with patch("pyocd_probe.socket.create_connection", return_value=connection) as connect:
+                    interface.open()
+                    with self.assertRaises(OSError):
+                        interface.write(b"\x05\x00\x01\x00\x01\x02\x03\x04")
+                        interface.read()
+                    self.assertIsNone(interface.socket)
+                    self.assertFalse(interface.pending)
+                    with self.assertRaises(OSError):
+                        interface.write(b"\x00\xf0")
+                    connect.assert_called_once()
+                    connection.sendall.assert_called_once()
+                    connection.close.assert_called_once()
 
     def test_bad_response_closes_connection_and_clears_pending_state(self):
         class Handler(socketserver.StreamRequestHandler):
