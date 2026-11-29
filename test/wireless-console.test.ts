@@ -7,6 +7,12 @@ import { renderChainDashboard } from '../apps/console/chain-dashboard.ts';
 
 const source = (await readFile(new URL('../build/console/wireless.js', import.meta.url), 'utf8')).replace(/^import[^\n]+\n/gm, '');
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function page(savedSessions: string | null = null, options: { fetch?: (url: string, init?: RequestInit) => Promise<unknown>; XMLHttpRequest?: new () => unknown } = {}) {
   const elements = new Map<string, any>(), state: { reduced: boolean; animations: any[]; cancelledAnimations: number } = { reduced: false, animations: [], cancelledAnimations: 0 };
   const storage = new Map<string, string>(savedSessions ? [['tetherbench.c5.sessions', savedSessions]] : []);
@@ -42,6 +48,11 @@ async function page(savedSessions: string | null = null, options: { fetch?: (url
     html = value;
     // Replacing a subtree creates fresh controls and discards their transient state.
     root.fields = root.fields.filter((field: any) => field.name).map((field: any) => new Element(field.tagName, field.attributes));
+    for (const match of value.matchAll(/<select\b[^>]*name="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g)) {
+      const select = root.fields.find((field: any) => field.name === match[1]) ?? new Element('SELECT', { name: match[1] });
+      select.value = /<option value="([^"]*)" selected/.exec(match[2])?.[1] ?? /<option value="([^"]*)"/.exec(match[2])?.[1] ?? '';
+      if (!root.fields.includes(select)) root.fields.push(select);
+    }
     const title = new Element('H2', { id: 'c5-page-title', tabindex: '-1' });
     root.fields.push(title); elements.set('c5-page-title', title); document.activeElement = null;
   } });
@@ -225,6 +236,22 @@ test('status, refresh and session requests retain the selected P4 route in their
   }
 });
 
+test('status and refresh carry only the selected device owner capability when changing routes', async () => {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const view = await page(null, { fetch: async (url, init) => {
+    requests.push({ url, init }); return { ok: true, json: async () => ({ devices: [] }) };
+  } });
+  view.run('sessions["probe-1"] = { id: "owner-1", deviceId: "probe-1", deadline: 4102444800000 }; sessions["probe-2"] = { id: "owner-2", deviceId: "probe-2", deadline: 4102444800000 }; transports["probe-1"] = "p4-peer"');
+  requests.length = 0;
+  await view.run('Promise.all([api("/api/v1/c5/probe-1", "GET"), api("/api/v1/c5/probe-1/refresh", "POST"), api("/api/v1/c5/unowned", "GET"), api("/api/v1/p4", "GET")])');
+  assert.equal(requests.length, 4);
+  for (const request of requests.slice(0, 2)) {
+    assert.equal((request.init?.headers as Record<string, string>)['X-TetherBench-Session'], 'owner-1');
+    assert.equal((request.init?.headers as Record<string, string>)['X-TetherBench-Transport'], 'p4-peer');
+  }
+  for (const request of requests.slice(2)) assert.equal((request.init?.headers as Record<string, string>)['X-TetherBench-Session'], undefined);
+});
+
 test('wireless scan view decodes the versioned 16-byte sample with age', async () => {
   const view = await page(), response = Buffer.alloc(20); response.writeUInt32LE(1); Buffer.from([1, 2, 3, 4, 5, 6]).copy(response, 4);
   response[10] = 40; response.writeInt8(-58, 11); response[12] = 1; response[13] = 3; response[14] = 5; response.writeUInt32LE(750, 16);
@@ -292,6 +319,7 @@ test('OTA timeout tells the operator to read status and retry the same files for
     send() { Promise.resolve().then(() => this.ontimeout?.()); }
   }
   const view = await page(null, { XMLHttpRequest: TimeoutXhr });
+  view.run('route = parseRoute("#/devices/c5-probe/ota")');
   view.run('sessions["c5-probe"] = { id: "session-1", deviceId: "c5-probe", deadline: 123456 }');
   const error = await view.run('upload("c5-probe", "ota", new Blob(["manifest", "image"]))').then(() => null, (value: Error) => value);
   assert.match(error.message, /OTA 上传超时，设备接收结果未知/);
@@ -313,6 +341,7 @@ test('target OTA timeout is reported in its own recovery panel', async () => {
     send() { Promise.resolve().then(() => this.ontimeout?.()); }
   }
   const view = await page(null, { XMLHttpRequest: TimeoutXhr });
+  view.run('route = parseRoute("#/devices/c5-probe/ota")');
   view.run('sessions["c5-probe"] = { id: "session-1", deviceId: "c5-probe", deadline: 123456 }');
   const error = await view.run('upload("c5-probe", "target-ota", new Blob(["package"]), 3)').then(() => null, (value: Error) => value);
   assert.match(error.message, /OTA 上传超时，设备接收结果未知/);
@@ -330,4 +359,158 @@ test('acknowledged OTA state replaces stale device and detail state before statu
   view.run('devices = [{ id: "c5", ota: ' + JSON.stringify(old) + ' }]; details.set("c5", { info: {}, ota: ' + JSON.stringify(old) + ', pins: [] }); cacheOta("c5", ' + JSON.stringify(verified) + ')');
   assert.deepEqual(JSON.parse(JSON.stringify(view.run('devices[0].ota'))), verified);
   assert.deepEqual(JSON.parse(JSON.stringify(view.run('details.get("c5").ota'))), verified);
+});
+
+test('console runs different devices concurrently and keeps shared operations exclusive', async () => {
+  const view = await page();
+  const a = deferred<void>(), b = deferred<void>();
+  Object.assign(view.context, { gateA: a.promise, gateB: b.promise, started: [] });
+  const first = view.run('mutate(async () => { started.push("a"); await gateA; }, ["a"])');
+  const second = view.run('mutate(async () => { started.push("b"); await gateB; }, ["b"])');
+  try {
+    await view.run('mutate(async () => { started.push("duplicate"); }, ["a"])');
+    await view.run('mutate(async () => { started.push("shared"); }, [""])');
+    assert.deepEqual(Array.from(view.context.started), ['a', 'b']);
+    assert.equal(view.run('isBusy("a") && isBusy("b") && !isBusy("c")'), true);
+  } finally { a.resolve(); b.resolve(); await Promise.all([first, second]); }
+  assert.equal(view.run('operations.size'), 0);
+  view.run('operations.add("")');
+  await view.run('mutate(async () => { started.push("blocked-by-shared"); }, ["c"])');
+  assert.deepEqual(Array.from(view.context.started), ['a', 'b']);
+});
+
+test('an old device failure clears only its original session after navigation', async () => {
+  const view = await page(), gate = deferred<void>();
+  view.context.gate = gate.promise;
+  view.run('sessions = { a: { id: "owner-a", deviceId: "a", deadline: 4102444800000 }, b: { id: "owner-b", deviceId: "b", deadline: 4102444800000 } }; location.hash = "#/devices/a/debug"; route = parseRoute(location.hash)');
+  const first = view.run('mutate(async () => { await gate; throw Object.assign(new Error("expired a"), { code: "session_expired" }); }, ["a"])');
+  view.run('location.hash = "#/devices/b/debug"; route = parseRoute(location.hash)');
+  const text = new view.Element('TEXTAREA', { name: 'dap-data' }); text.value = '00 f1'; view.root.fields = [text];
+  gate.resolve(); await first;
+  assert.equal(view.run('sessions.a'), undefined);
+  assert.equal(view.run('sessions.b.id'), 'owner-b');
+  assert.equal(view.root.fields.find((field: any) => field.name === 'dap-data').value, '00 f1');
+});
+
+test('a paired operation failure cannot attribute an expired peer session to the other device', async () => {
+  const view = await page();
+  view.run('sessions = { a: { id: "owner-a", deviceId: "a", deadline: 4102444800000 }, b: { id: "owner-b", deviceId: "b", deadline: 4102444800000 } }');
+  await view.run('mutate(async () => { throw Object.assign(new Error("peer expired"), { code: "session_expired" }); }, ["a", "b"])');
+  assert.equal(view.run('sessions.a.id'), 'owner-a');
+  assert.equal(view.run('sessions.b.id'), 'owner-b');
+});
+
+test('session renewal reaches other devices while one device is busy or its renewal stalls', async () => {
+  const pending = deferred<unknown>(), requests: string[] = [];
+  let running = false;
+  const session = (id: string) => ({ id: 'owner-' + id, deviceId: id, deadline: 4102444800000 });
+  const profiles = ['a', 'b', 'c'].map((id) => ({ id, name: id, connected: false }));
+  const view = await page(null, { fetch: async (url) => {
+    if (running) requests.push(url);
+    if (running && url.includes('/b/session/')) return pending.promise;
+    return { ok: true, json: async () => url.includes('/c/session/') ? session('c') : { devices: profiles } };
+  } });
+  view.context.saved = Object.fromEntries(['a', 'b', 'c'].map((id) => [id, session(id)]));
+  view.run('sessions = saved; operations.add("a")'); running = true;
+  const renewal = view.run('tick()');
+  await new Promise((resolve) => setImmediate(resolve));
+  try {
+    assert.ok(requests.some((url) => url.includes('/b/session/')));
+    assert.ok(requests.some((url) => url.includes('/c/session/')));
+    assert.equal(requests.some((url) => url.includes('/a/session/')), false);
+    view.run('sessions.b = { id: "replacement-b", deviceId: "b", deadline: 4102444800000 }');
+  } finally {
+    pending.resolve({ ok: true, json: async () => session('b') }); await renewal;
+  }
+  assert.equal(view.run('sessions.b.id'), 'replacement-b');
+  assert.equal(view.run('sessions.c.id'), 'owner-c');
+});
+
+test('OTA progress and recovery stay with the uploading device after navigation', async () => {
+  let xhr: any;
+  class PendingXhr {
+    upload: { onprogress?: (event: unknown) => void } = {};
+    ontimeout?: () => void;
+    constructor() { xhr = this; }
+    open() {}
+    setRequestHeader() {}
+    send() {}
+  }
+  const view = await page(null, { XMLHttpRequest: PendingXhr });
+  view.run('sessions.a = { id: "a", deviceId: "a", deadline: 4102444800000 }; route = parseRoute("#/devices/a/ota")');
+  const result = view.run('upload("a", "ota", new Blob(["image"]))').catch((error: Error) => error);
+  view.run('route = parseRoute("#/devices/b/ota")');
+  view.document.getElementById('upload-state').textContent = 'b is idle';
+  xhr.upload.onprogress({ loaded: 5, total: 10, lengthComputable: true });
+  assert.equal(view.document.getElementById('upload-state').textContent, 'b is idle');
+  assert.equal(view.run('uploads.get("a:ota").progress'), 50);
+  xhr.ontimeout(); await result;
+  assert.equal(view.document.getElementById('upload-state').textContent, 'b is idle');
+  assert.match(view.run('uploads.get("a:ota").message'), /OTA 上传超时/);
+  view.run('devices = [{ id: "a", name: "A", connected: false }]; route = parseRoute("#/devices/a/ota"); render()');
+  assert.match(view.root.innerHTML, /OTA 上传超时/);
+  assert.match(view.root.innerHTML, /id="upload-progress"[^>]*value="50"/);
+});
+
+test('a rejected transport change restores the previous route and its visible selection', async () => {
+  let attempts = 0;
+  const view = await page(null, { fetch: async (url) => {
+    if (url.endsWith('/refresh')) { attempts++; throw new Error('offline'); }
+    return { ok: true, json: async () => ({ devices: [{ id: 'a', name: 'A', connected: false }] }) };
+  } });
+  view.run('route = parseRoute("#/devices/a/debug"); location.hash = "#/devices/a/debug"');
+  const select = new view.Element('SELECT', { name: 'c5-transport' });
+  select.dataset.transportId = 'a'; select.value = 'p4-peer'; view.root.fields = [select];
+  await view.root.listeners.get('change')({ target: select });
+  assert.equal(attempts, 1);
+  assert.equal(view.run('transportFor("a")'), 'wifi');
+  assert.equal(view.root.fields.find((field: any) => field.name === 'c5-transport').value, 'wifi');
+  view.run('operations.add("a")'); select.value = 'p4-local';
+  await view.root.listeners.get('change')({ target: select });
+  assert.equal(attempts, 1); assert.equal(select.value, 'wifi');
+});
+
+test('a transport failure after navigation cannot restore an optimistic route from a page draft', async () => {
+  const gate = deferred<void>();
+  const view = await page(null, { fetch: async (url) => {
+    if (url.endsWith('/refresh')) { await gate.promise; throw new Error('route unavailable'); }
+    return { ok: true, json: async () => ({ devices: [{ id: 'a', name: 'A', connected: false }] }) };
+  } });
+  view.run('route = parseRoute("#/devices/a/debug"); location.hash = "#/devices/a/debug"; drafts.set(JSON.stringify(parseRoute("#/devices/a/ota")), { "c5-transport": "p4-peer" })');
+  const select = new view.Element('SELECT', { name: 'c5-transport' });
+  select.dataset.transportId = 'a'; select.value = 'p4-peer'; view.root.fields = [select];
+  const operation = view.root.listeners.get('change')({ target: select });
+  try {
+    assert.equal(view.run('transportFor("a")'), 'p4-peer');
+    view.context.location.hash = '#/devices/a/ota';
+    await view.run('navigate()');
+    assert.equal(view.root.fields.find((field: any) => field.name === 'c5-transport').value, 'p4-peer');
+  } finally { gate.resolve(); await operation; }
+  assert.equal(view.run('route.view'), 'ota');
+  assert.equal(view.run('transportFor("a")'), 'wifi');
+  assert.equal(view.root.fields.find((field: any) => field.name === 'c5-transport').value, 'wifi');
+  assert.match(view.root.innerHTML, /value="wifi" selected/);
+  assert.equal(view.run('Object.hasOwn(drafts.get(JSON.stringify(route)), "c5-transport")'), false);
+});
+
+test('band coordination reserves both devices and supplies an already owned peer session', async () => {
+  const gate = deferred<unknown>();
+  const bodies: Record<string, string>[] = [];
+  const profiles = ['a', 'b'].map((id) => ({ id, name: id, connected: true, info: null }));
+  const view = await page(null, { fetch: async (url, init) => {
+    if (url.endsWith('/wifi/negotiate')) { bodies.push(JSON.parse(String(init?.body))); return gate.promise; }
+    return { ok: true, json: async () => ({ devices: profiles }) };
+  } });
+  view.context.FormData = class { get() { return 'b'; } };
+  view.run('sessions = { a: { id: "owner-a", deviceId: "a", deadline: 4102444800000 }, b: { id: "owner-b", deviceId: "b", deadline: 4102444800000 } }; route = parseRoute("#/devices/a/wifi")');
+  const form = new view.Element('FORM'); form.dataset.form = 'band';
+  const operation = view.root.listeners.get('submit')({ target: form, preventDefault() {} });
+  try {
+    assert.equal(view.run('isBusy("a") && isBusy("b") && !isBusy("c")'), true);
+    assert.equal(bodies[0]?.peerSessionId, 'owner-b');
+  } finally {
+    gate.resolve({ ok: true, json: async () => ({ channel: 36, score: { current: 20, candidate: 40 } }) });
+    await operation;
+  }
+  assert.equal(view.run('operations.size'), 0);
 });

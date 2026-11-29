@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
@@ -13,6 +14,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 const MAX_DEVICES = 64;
 const MAX_CAPABILITIES = 16;
 const MAX_DATA_BYTES = 4096;
+const MAX_REQUESTS = 64;
 const PROJECT_VERSION = (await readFile(new URL('../../VERSION', import.meta.url), 'utf8')).trim();
 const DEVICE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const CAPABILITY = /^[a-z][a-z0-9._-]{0,63}$/;
@@ -77,23 +79,31 @@ function emptyBody(request: IncomingMessage): void {
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {
+  if (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+    fail(415, 'unsupported_media_type', 'Content-Type must be application/json.');
+  }
+  if (Number(request.headers['content-length'] ?? 0) > MAX_BODY_BYTES) {
+    fail(413, 'body_too_large', 'Request body exceeds 16 KiB.');
+  }
   const deadline = setTimeout(() => request.destroy(new Error('JSON request body timed out.')), 10000);
   deadline.unref();
-  const chunks = [];
+  const chunks: Buffer[] = [];
   let size = 0;
   try {
-    for await (const chunk of request) {
+    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) fail(413, 'body_too_large', 'Request body exceeds 16 KiB.');
       chunks.push(chunk);
     }
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    fail(400, 'incomplete_body', 'JSON request ended before the body completed.');
   } finally { clearTimeout(deadline); }
-  if (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
-    fail(415, 'unsupported_media_type', 'Content-Type must be application/json.');
-  }
   if (size === 0) fail(400, 'empty_body', 'A JSON request body is required.');
+  const body = Buffer.concat(chunks, size);
+  if (!isUtf8(body)) fail(400, 'invalid_json', 'Request body must contain valid UTF-8 JSON.');
   try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    return JSON.parse(body.toString('utf8')) as unknown;
   } catch {
     fail(400, 'invalid_json', 'Request body is not valid JSON.');
   }
@@ -138,6 +148,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
   const devices = new Map<string, GatewayDevice>();
   const sessions = new Map<string, GatewaySession>();
   const adapters = new C5Adapters(c5Registry);
+  let activeRequests = 0;
 
   function removeDevice(id: string): boolean {
     const device = devices.get(id);
@@ -148,27 +159,32 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
   }
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const peer = request.socket.remoteAddress ?? '';
+    if (peer !== '::1' && !peer.startsWith('127.') && !peer.startsWith('::ffff:127.')) {
+      fail(403, 'loopback_required', 'Gateway accepts only loopback connections.');
+    }
     const address = server.address();
     const port = address && typeof address === 'object' ? address.port : 4173;
-    const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
-    if (!allowedHosts.has(request.headers.host ?? '')) {
-      json(response, 421, { error: { code: 'invalid_host', message: 'Use the loopback Gateway address.' } });
-      return;
+    const host = request.headers.host;
+    if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
+      fail(421, 'invalid_host', 'Use the loopback Gateway address.');
     }
-    if (request.headers.origin) {
-      const allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
-      if (!allowedOrigins.has(request.headers.origin)) {
-        json(response, 403, { error: { code: 'origin_not_allowed', message: 'Cross-origin requests are not allowed.' } });
-        return;
-      }
+    const site = request.headers['sec-fetch-site'];
+    if ((request.headers.origin !== undefined && request.headers.origin !== `http://${host}`)
+      || site === 'cross-site' || site === 'same-site') {
+      fail(403, 'origin_not_allowed', 'Cross-origin requests are not allowed.');
     }
+    if (request.headers.expect !== undefined) fail(417, 'expectation_not_supported', 'Expect requests are not supported.');
+    if (request.headers['content-encoding'] !== undefined && request.headers['content-encoding'] !== 'identity') {
+      fail(415, 'unsupported_content_encoding', 'Compressed request bodies are not supported.');
+    }
+    if (request.method === 'GET' || request.method === 'HEAD' || request.method === 'DELETE') emptyBody(request);
 
     let url;
     try {
       url = new URL('http://127.0.0.1:' + port + (request.url ?? '/'), 'http://127.0.0.1');
     } catch {
-      json(response, 400, { error: { code: 'invalid_url', message: 'Request URL is invalid.' } });
-      return;
+      fail(400, 'invalid_url', 'Request URL is invalid.');
     }
     const pathname = url.pathname;
     if (request.method === 'GET' && pathname === '/api/v1/p4') {
@@ -194,8 +210,9 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     if (request.method === 'GET' && staticFile) {
       const [relativePath, contentType] = staticFile;
       const file = new URL(relativePath, import.meta.url);
+      const content = await readFile(file);
       response.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
-      response.end(await readFile(file));
+      response.end(content);
       return;
     }
     if (request.method === 'GET' && pathname === '/api/v1/health') {
@@ -227,6 +244,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     let match = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/heartbeat$/);
     if (request.method === 'POST' && match) {
+      emptyBody(request);
       const id = decodeURIComponent(match[1]);
       const device = devices.get(id);
       if (!device) fail(404, 'device_not_found', 'Device is not registered.');
@@ -248,6 +266,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     match = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/sessions$/);
     if (request.method === 'POST' && match) {
+      emptyBody(request);
       const id = decodeURIComponent(match[1]);
       const device = devices.get(id);
       if (!device) fail(404, 'device_not_found', 'Device is not registered.');
@@ -293,16 +312,33 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       return;
     }
 
-    json(response, 404, { error: { code: 'not_found', message: 'Endpoint was not found.' } });
+    fail(404, 'not_found', 'Endpoint was not found.');
   }
 
   let server: Server;
-  server = createServer((request: IncomingMessage, response: ServerResponse) => {
+  function dispatch(request: IncomingMessage, response: ServerResponse): void {
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'no-referrer');
+    response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    if (activeRequests >= MAX_REQUESTS) {
+      response.setHeader('Connection', 'close');
+      json(response, 429, { error: { code: 'request_limit', message: 'Gateway supports at most 64 active HTTP requests.' } });
+      return;
+    }
+    activeRequests++;
+    const responseDone = new Promise<void>((resolve) => {
+      response.once('finish', resolve);
+      response.once('close', resolve);
+    });
     void handle(request, response).catch((error: unknown) => {
-      if (response.headersSent || response.destroyed) return;
+      if (response.destroyed) return;
+      if (response.headersSent) { response.destroy(); return; }
+      if (!request.readableEnded) {
+        request.pause();
+        response.setHeader('Connection', 'close');
+      }
       if (error instanceof HttpError || error instanceof ControlError || error instanceof P4BridgeError) {
         json(response, error.status, { error: { code: error.code, message: error.message } });
         return;
@@ -310,7 +346,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       if (error instanceof P4LinkError) {
         const status = ['p4_link_offline', 'p4_disconnected', 'p4_link_not_ready'].includes(error.code) ? 503
           : ['p4_timeout', 'p4_link_timeout'].includes(error.code) ? 504
-          : ['p4_link_busy', 'p4_queue_full'].includes(error.code) ? 409 : 502;
+          : ['p4_link_busy', 'p4_queue_full', 'p4_queue_timeout'].includes(error.code) ? 409 : 502;
         json(response, status, { error: { code: error.code, message: error.message } });
         return;
       }
@@ -320,8 +356,12 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       }
       console.error(error);
       json(response, 500, { error: { code: 'internal_error', message: 'Gateway request failed.' } });
-    });
-  });
+    }).finally(async () => { await responseDone; activeRequests--; });
+  }
+  server = createServer(dispatch);
+  server.on('checkContinue', dispatch);
+  server.on('checkExpectation', dispatch);
+  server.maxConnections = 128;
 
   const timer = setInterval(() => {
     const cutoff = Date.now() - heartbeatTimeoutMs;

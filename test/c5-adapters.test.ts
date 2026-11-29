@@ -15,6 +15,12 @@ import { decodeTblkFrame, encodeTblkFrame } from '../apps/gateway/p4-tblk.ts';
 import { OP } from '../firmware/probe-c5/tools/client.ts';
 
 const frame = (payload: Buffer): Buffer => { const header = Buffer.alloc(8); header.writeUInt32LE(0x00504144); header.writeUInt16LE(payload.length, 4); header[6] = 1; return Buffer.concat([header, payload]); };
+function deviceInfo() {
+  return { id: 'c5-001122334455', board: 'esp32c5-n4', version: 'test', idf: '6.1.1', protocol: 1, maxPayload: 4096,
+    dapPacket: 1024, leaseActive: false, allowedPins: 0, freeHeap: 1000, minHeap: 900, otaAvailable: true,
+    pendingBoot: false, bandStage: 0, capabilities: [],
+    wifi: { ip: '192.168.4.2', ap: false, channel: 36, rssi: -40, phy: 6, he20: true } };
+}
 async function receive(socket: Socket, count: number): Promise<Buffer> {
   const parts = []; let size = 0;
   while (size < count) { const part = socket.read(count - size); if (part) { parts.push(part); size += part.length; } else { if (socket.readableEnded) throw new Error('Disconnected'); await once(socket, 'readable'); } }
@@ -38,7 +44,7 @@ test('Adapter owns its C5 resources, waits for maintenance and closes when its s
   const profile: C5Profile = { id: 'test', name: 'C5', host: '127.0.0.1', fingerprint: 'a'.repeat(64), token: 'b'.repeat(64), certificate: Buffer.from('certificate') };
   const registry = new C5Registry([profile], { now: () => now, discovery: async () => [], clientFactory: (_options: C5ClientOptions) => ({
     host: '127.0.0.1', get lease() { return lease; }, set lease(value) { lease = value; }, close() {},
-    async info() { return { id: 'c5-001122334455' }; }, async acquire() { lease = 42n; }, async renew() {}, async release() { lease = 0n; },
+    async info() { return deviceInfo(); }, async acquire() { lease = 42n; }, async renew() {}, async release() { lease = 0n; },
     async rpc(op: number, data: Buffer = Buffer.alloc(0)) { assert.equal(op, OP.DAP); calls++; return Buffer.from([data[0] ?? 0, 1, 1]); },
   } as unknown as InstanceType<typeof C5Client>) });
   const adapters = new C5Adapters(registry); let socket: Socket | undefined;
@@ -61,7 +67,7 @@ test('stopping or closing an adapter during startup cannot publish a late listen
     const pendingInfo = new Promise<void>((resolve) => { finishInfo = resolve; });
     const profile: C5Profile = { id: 'test', name: 'C5', host: '127.0.0.1', fingerprint: 'a'.repeat(64), token: 'b'.repeat(64), certificate: Buffer.from('certificate') };
     const registry = new C5Registry([profile], { discovery: async () => [], clientFactory: () => ({
-      host: '127.0.0.1', lease: 0n, close() {}, async info() { if (delayInfo) { infoStarted(); await pendingInfo; } return { id: 'c5-001122334455' }; },
+      host: '127.0.0.1', lease: 0n, close() {}, async info() { if (delayInfo) { infoStarted(); await pendingInfo; } return deviceInfo(); },
       async acquire() {}, async renew() {}, async rpc() { return Buffer.alloc(28); },
     } as unknown as InstanceType<typeof C5Client>) });
     const adapters = new C5Adapters(registry);
@@ -91,7 +97,7 @@ test('stopping an adapter cancels its command waiting for maintenance before har
   const pendingInfo = new Promise<void>((resolve) => { finishInfo = resolve; });
   const profile: C5Profile = { id: 'test', name: 'C5', host: '127.0.0.1', fingerprint: 'a'.repeat(64), token: 'b'.repeat(64), certificate: Buffer.from('certificate') };
   const registry = new C5Registry([profile], { discovery: async () => [], clientFactory: () => ({
-    host: '127.0.0.1', lease: 0n, close() {}, async info() { if (delayInfo) { infoStarted(); await pendingInfo; } return { id: 'c5-001122334455' }; },
+    host: '127.0.0.1', lease: 0n, close() {}, async info() { if (delayInfo) { infoStarted(); await pendingInfo; } return deviceInfo(); },
     async acquire() {}, async renew() {}, async rpc(op: number) { if (op === OP.DAP) calls++; return Buffer.alloc(28); },
   } as unknown as InstanceType<typeof C5Client>) });
   const adapters = new C5Adapters(registry);

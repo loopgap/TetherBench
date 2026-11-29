@@ -45,10 +45,13 @@ function targetJob(value: unknown): bigint {
   }
   return BigInt(value);
 }
-async function p4Transport(value: unknown, bridge: P4Bridge, record: C5DeviceRecord, registry: C5Registry): Promise<C5RpcTransport | undefined> {
+async function p4Transport(value: unknown, bridge: P4Bridge, record: C5DeviceRecord, registry: C5Registry, sessionId?: string): Promise<C5RpcTransport | undefined> {
   if (value === undefined) return undefined;
-  if (value === 'wifi') { await registry.selectTransport(record.id, null); return undefined; }
-  if (value !== 'p4-local' && value !== 'p4-peer') fail(400, 'invalid_transport', 'Transport must be wifi, p4-local, or p4-peer.');
+  if (value !== 'wifi' && value !== 'p4-local' && value !== 'p4-peer') fail(400, 'invalid_transport', 'Transport must be wifi, p4-local, or p4-peer.');
+  if (sessionId !== undefined) registry.owner(record, sessionId);
+  const changesRoute = value === 'wifi' ? Boolean(record.routed) : record.routed?.name !== value;
+  if (changesRoute && record.session && record.session.deadline > registry.now()) registry.owner(record, sessionId ?? '');
+  if (value === 'wifi') { await registry.selectTransport(record.id, null, sessionId); return undefined; }
   const status = bridge.status();
   if (!status.portOpen || status.linkState !== 'ready') fail(503, 'p4_link_not_ready', 'Connect and ping the P4 bridge before routing C5 operations through it.');
   const route = value === 'p4-local' ? 'local' : 'peer', connectionId = bridge.connectionId;
@@ -61,14 +64,31 @@ async function p4Transport(value: unknown, bridge: P4Bridge, record: C5DeviceRec
       if (error instanceof ProbeError || error instanceof ControlError) throw error;
       const candidate = error as { code?: unknown; outcomeUnknown?: unknown };
       const outcomeUnknown = candidate?.outcomeUnknown === true;
+      const queued = candidate?.code === 'p4_queue_full' || candidate?.code === 'p4_queue_timeout';
       const message = error instanceof Error ? error.message : 'P4 bridge RPC failed.';
-      throw new ControlError(outcomeUnknown ? 504 : error instanceof P4BridgeError ? error.status : 502,
+      throw new ControlError(outcomeUnknown ? 504 : queued ? 409 : error instanceof P4BridgeError ? error.status : 502,
         outcomeUnknown ? 'p4_outcome_unknown' : typeof candidate?.code === 'string' ? candidate.code : 'p4_transport',
         outcomeUnknown ? message + ' Operation result is unknown; read the C5 state before retrying.' : message);
     }
   };
-  await registry.selectTransport(record.id, { name: value, connectionId, rpc });
+  await registry.selectTransport(record.id, { name: value, connectionId, rpc }, sessionId);
   return rpc;
+}
+function c5UploadState(data: Buffer, jobId: bigint, total: number, phases: readonly number[]): C5OtaState {
+  const state = decodeC5Ota(data, total);
+  if (state.jobId !== jobId.toString() || !phases.includes(state.phase) || (state.phase === 2 && state.checkpoint !== total)) {
+    throw new Error('C5 returned a state that does not match the current OTA upload.');
+  }
+  return state;
+}
+function targetUploadState(data: Buffer, jobId: bigint, total: number, phases: readonly number[]): C5TargetOtaState {
+  const state = decodeTargetOta(data);
+  const expectedBootResult = [0, 0, 0, 1, 2, 0, 3, 0][state.phase];
+  if (state.jobId !== jobId.toString() || state.total !== total || !phases.includes(state.phase) || state.bootResult !== expectedBootResult
+    || ([2, 3, 4, 6].includes(state.phase) && (state.received !== total || state.checkpoint !== total))) {
+    throw new Error('Target returned a state that does not match the current OTA upload.');
+  }
+  return state;
 }
 export async function uploadC5(registry: C5Registry, id: string, sessionId: string, input: AsyncIterable<Buffer> & Pick<Readable, 'destroy'>, declaredSize: number, transport?: C5RpcTransport): Promise<C5OtaState> {
   return registry.run(id, async (record) => {
@@ -76,7 +96,7 @@ export async function uploadC5(registry: C5Registry, id: string, sessionId: stri
     if (record.adapter) fail(409, 'adapter_active', 'Stop the active adapter before updating firmware.');
     const client = registry.client(record);
     const rpc = transport ?? ((op: number, payload: Buffer, lease: bigint) => client.rpc(op, payload, lease));
-    let pending = Buffer.alloc(0), manifest: Buffer | null = null, total = 0, inputBytes = 0, imageOffset = 0, received = 0, renewed = Date.now();
+    let pending = Buffer.alloc(0), manifest: Buffer | null = null, total = 0, inputBytes = 0, imageOffset = 0, received = 0, checkpoint = 0, renewed = Date.now(), jobId = 0n;
     const timer = setTimeout(() => input.destroy(new Error('OTA upload exceeded three minutes.')), 180000); timer.unref();
     try {
       for await (const chunk of uploadChunks(input)) {
@@ -86,11 +106,10 @@ export async function uploadC5(registry: C5Registry, id: string, sessionId: stri
         pending = Buffer.concat([pending, chunk]);
         if (!manifest && pending.length >= 176) {
           manifest = Buffer.from(pending.subarray(0, 176)); pending = pending.subarray(176);
-          total = manifest.readUInt32LE(12);
+          jobId = manifest.readBigUInt64LE(); total = manifest.readUInt32LE(12);
           if (total < 288 || total > 0x1e0000 || declaredSize !== 176 + total) fail(400, 'ota_size', 'Manifest and upload lengths do not match.');
-          record.ota = decodeC5Ota(await rpc(OP.OTA_BEGIN, manifest, client.lease), total);
-          if (record.ota.total !== total || record.ota.received > total) throw new Error('Invalid OTA resume offset.');
-          received = record.ota.received;
+          record.ota = c5UploadState(await rpc(OP.OTA_BEGIN, manifest, client.lease), jobId, total, [1, 2]);
+          received = record.ota.received; checkpoint = record.ota.checkpoint;
         }
         while (manifest && pending.length) {
           if (imageOffset < received) {
@@ -100,15 +119,18 @@ export async function uploadC5(registry: C5Registry, id: string, sessionId: stri
           if (pending.length < 4084 && inputBytes < declaredSize) break;
           const count = Math.min(4084, pending.length);
           const block = Buffer.alloc(12 + count); manifest.copy(block, 0, 0, 8); block.writeUInt32LE(imageOffset, 8); pending.copy(block, 12, 0, count);
-          record.ota = decodeC5Ota(await rpc(OP.OTA_WRITE, block, client.lease), total);
+          const state = c5UploadState(await rpc(OP.OTA_WRITE, block, client.lease), jobId, total, [1]);
+          if (state.received !== imageOffset + count || state.checkpoint < checkpoint) throw new Error('C5 returned an invalid OTA write checkpoint.');
+          record.ota = state; checkpoint = state.checkpoint;
           imageOffset += count; received = imageOffset; pending = pending.subarray(count);
           if (Date.now() - renewed >= 10000) { await registry.renewOwned(record, sessionId, transport); renewed = Date.now(); }
         }
       }
       if (!manifest || inputBytes !== declaredSize || imageOffset !== total) fail(400, 'ota_truncated', 'OTA upload was truncated.');
       const completedManifest = manifest;
-      await rpc(OP.OTA_FINISH, completedManifest.subarray(0, 8), client.lease);
-      record.ota = decodeC5Ota(await rpc(OP.OTA_STATUS, Buffer.alloc(0), client.lease), total); return record.ota;
+      const acknowledgement = await rpc(OP.OTA_FINISH, completedManifest.subarray(0, 8), client.lease);
+      if (acknowledgement.length !== 0) throw new Error('C5 returned an invalid OTA finish acknowledgement.');
+      record.ota = c5UploadState(await rpc(OP.OTA_STATUS, Buffer.alloc(0), client.lease), jobId, total, [2]); return record.ota;
     } finally { clearTimeout(timer); }
   });
 }
@@ -141,8 +163,7 @@ export async function uploadTarget(registry: C5Registry, id: string, sessionId: 
           }
           if (boardField.subarray(0, boardEnd).toString('utf8') !== info.boardId) fail(409, 'target_board_mismatch', 'Target manifest board ID does not match the connected target.');
           const begin = Buffer.alloc(185); begin[0] = protocol; manifest.copy(begin, 1);
-          const state = decodeTargetOta(await rpc(OP.TARGET_OTA_BEGIN, begin, client.lease));
-          if (state.jobId !== targetJobId.toString() || state.total !== total || ![1, 2, 4, 5, 6].includes(state.phase)) fail(502, 'target_ota_state', 'Target returned an invalid resume state.');
+          const state = targetUploadState(await rpc(OP.TARGET_OTA_BEGIN, begin, client.lease), targetJobId, total, [1, 2, 4, 5, 6]);
           initialState = state;
           resumable = state.phase === 1;
           received = state.received; checkpoint = state.checkpoint;
@@ -157,9 +178,9 @@ export async function uploadTarget(registry: C5Registry, id: string, sessionId: 
           const count = Math.min(info.maxChunk, pending.length, total - imageOffset, replaying ? received - imageOffset : total - imageOffset);
           if (!count) break;
           const block = Buffer.alloc(12 + count); block.writeBigUInt64LE(targetJobId, 0); block.writeUInt32LE(imageOffset, 8); pending.copy(block, 12, 0, count);
-          const state = decodeTargetOta(await rpc(OP.TARGET_OTA_WRITE, block, client.lease));
+          const state = targetUploadState(await rpc(OP.TARGET_OTA_WRITE, block, client.lease), targetJobId, total, [1]);
           const expectedReceived = replaying ? received : imageOffset + count;
-          if (state.jobId !== targetJobId.toString() || state.phase !== 1 || state.total !== total || state.received !== expectedReceived || state.checkpoint < checkpoint) fail(502, 'target_ota_state', 'Target returned an invalid write checkpoint.');
+          if (state.received !== expectedReceived || state.checkpoint < checkpoint) fail(502, 'target_ota_state', 'Target returned an invalid write checkpoint.');
           imageOffset += count; received = state.received; checkpoint = state.checkpoint; pending = pending.subarray(count);
           if (Date.now() - renewed >= 10000) { await registry.renewOwned(record, sessionId, transport); renewed = Date.now(); }
         }
@@ -168,8 +189,8 @@ export async function uploadTarget(registry: C5Registry, id: string, sessionId: 
       if (!initialState) fail(502, 'target_ota_state', 'Target did not provide an update state.');
       if (!resumable) return initialState;
       const job = Buffer.alloc(8); job.writeBigUInt64LE(targetJobId);
-      decodeTargetOta(await rpc(OP.TARGET_OTA_FINISH, job, client.lease));
-      return decodeTargetOta(await rpc(OP.TARGET_OTA_STATUS, Buffer.alloc(0), client.lease));
+      targetUploadState(await rpc(OP.TARGET_OTA_FINISH, job, client.lease), targetJobId, total, [2]);
+      return targetUploadState(await rpc(OP.TARGET_OTA_STATUS, Buffer.alloc(0), client.lease), targetJobId, total, [2]);
     } finally { clearTimeout(timer); }
   });
 }
@@ -193,23 +214,30 @@ export async function handleC5({ request, response, pathname, registry, adapters
   const encodedId = match[1];
   if (encodedId === undefined) fail(404, 'not_found', 'C5 endpoint was not found.');
   const id = decodeURIComponent(encodedId), action = match[2] ?? '', record = registry.record(id);
+  const headerSession = request.headers['x-tetherbench-session'];
   if (request.method === 'POST' && action === 'refresh') {
-    empty(request); await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry);
+    empty(request); await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry, typeof headerSession === 'string' ? headerSession : undefined);
     json(response, 200, await registry.status(id)); return true;
   }
   if (request.method === 'GET' && !action) {
-    await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry);
+    await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry, typeof headerSession === 'string' ? headerSession : undefined);
     json(response, 200, await registry.status(id)); return true;
   }
   if (request.method === 'GET' && action === 'adapters') { json(response, 200, { adapters: adapters.list(id) }); return true; }
   if (request.method === 'POST' && action === 'session') {
-    empty(request); await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry);
+    empty(request);
+    if (record.session) fail(409, 'session_busy', 'C5 already has an active session.');
+    await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry);
     json(response, 201, await registry.acquire(id)); return true;
   }
   const session = action.match(new RegExp('^session/([^/]+)(/renew)?$'));
   if (session) {
+    if (!(request.method === 'GET' && !session[2]) && !(request.method === 'DELETE' && !session[2]) && !(request.method === 'POST' && session[2])) {
+      fail(404, 'not_found', 'C5 endpoint was not found.');
+    }
     empty(request); const sessionId = decodeURIComponent(session[1]);
-    await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry);
+    registry.owner(record, sessionId);
+    await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry, sessionId);
     if (request.method === 'GET' && !session[2]) { json(response, 200, registry.session(id, sessionId)); return true; }
     if (request.method === 'DELETE' && !session[2]) { adapters.stop(id, sessionId); json(response, 200, await registry.release(id, sessionId)); return true; }
     if (request.method === 'POST' && session[2]) { json(response, 200, await registry.renew(id, sessionId)); return true; }
@@ -220,8 +248,9 @@ export async function handleC5({ request, response, pathname, registry, adapters
     if (typeof sessionId !== 'string' || !sessionId) fail(400, 'invalid_session', 'A session ID is required for OTA.');
     if (request.headers['content-type'] !== 'application/octet-stream') fail(415, 'unsupported_media_type', 'Upload signed manifest followed by image bytes.');
     if (!Number.isSafeInteger(length) || length < 464 || length > 176 + 0x1e0000) fail(413, 'ota_size', 'OTA requires an explicit bounded Content-Length.');
+    registry.owner(record, sessionId);
     request.setTimeout(15000, () => request.destroy(new Error('OTA input stalled.')));
-    const transport = await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry);
+    const transport = await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry, sessionId);
     json(response, 200, await uploadC5(registry, id, sessionId, request, length, transport)); return true;
   }
   if (request.method === 'POST' && action === 'target-ota') {
@@ -231,30 +260,37 @@ export async function handleC5({ request, response, pathname, registry, adapters
     if (request.headers['content-type'] !== 'application/octet-stream') fail(415, 'unsupported_media_type', 'Upload the 184-byte target manifest followed by image bytes.');
     if (!Number.isSafeInteger(length) || length < 185 || length > 184 + 0x1e0000) fail(413, 'target_ota_size', 'Target OTA requires an explicit bounded Content-Length.');
     const protocol = targetProtocol(request.headers['x-tetherbench-protocol']);
-    const transport = await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry);
+    registry.owner(record, sessionId);
+    const transport = await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry, sessionId);
     request.setTimeout(15000, () => request.destroy(new Error('Target OTA input stalled.')));
     json(response, 200, await uploadTarget(registry, id, sessionId, protocol, request, length, transport)); return true;
   }
-  if (request.method !== 'POST' && request.method !== 'PUT') fail(404, 'not_found', 'C5 endpoint was not found.');
+  if (!(request.method === 'PUT' && action === 'pins') && !(request.method === 'POST' && ['adapters', 'adapters/stop', 'bus', 'dap',
+    'wifi/scan', 'wifi/negotiate', 'ota/activate', 'ota/abort', 'boot-confirm', 'reboot',
+    'target-ota/info', 'target-ota/status', 'target-ota/activate', 'target-ota/abort'].includes(action))) {
+    fail(404, 'not_found', 'C5 endpoint was not found.');
+  }
   const value = await readJson(request);
   if (!isRecord(value) || typeof value.sessionId !== 'string') fail(400, 'invalid_session', 'A sessionId is required.');
   const body = value;
   const sessionId = body.sessionId as string;
+  registry.owner(record, sessionId);
   if (request.method === 'POST' && action === 'adapters/stop') { json(response, 200, adapters.stop(id, sessionId)); return true; }
-  const transport = await p4Transport(body.transport, p4Bridge, record, registry);
   if (request.method === 'POST' && ['target-ota/info', 'target-ota/status', 'target-ota/activate', 'target-ota/abort'].includes(action)) {
     const protocol = body.protocol === undefined ? undefined : targetProtocol(body.protocol);
+    let op: number, payload: Buffer;
     if (action === 'target-ota/info') {
       if (protocol === undefined) fail(400, 'invalid_target_protocol', 'Target information requires UART or SPI.');
-      json(response, 200, decodeTargetInfo(await registry.command(id, sessionId, OP.TARGET_INFO, Buffer.from([protocol]), { transport }))); return true;
+      op = OP.TARGET_INFO; payload = Buffer.from([protocol]);
+    } else if (action === 'target-ota/status') {
+      op = OP.TARGET_OTA_STATUS; payload = protocol === undefined ? Buffer.alloc(0) : Buffer.from([protocol]);
+    } else {
+      payload = Buffer.alloc(8); payload.writeBigUInt64LE(targetJob(body.jobId));
+      op = action.endsWith('activate') ? OP.TARGET_OTA_ACTIVATE : OP.TARGET_OTA_ABORT;
     }
-    if (action === 'target-ota/status') {
-      const payload = protocol === undefined ? Buffer.alloc(0) : Buffer.from([protocol]);
-      json(response, 200, decodeTargetOta(await registry.command(id, sessionId, OP.TARGET_OTA_STATUS, payload, { transport }))); return true;
-    }
-    const job = Buffer.alloc(8); job.writeBigUInt64LE(targetJob(body.jobId));
-    const op = action.endsWith('activate') ? OP.TARGET_OTA_ACTIVATE : OP.TARGET_OTA_ABORT;
-    json(response, 200, decodeTargetOta(await registry.command(id, sessionId, op, job, { transport }))); return true;
+    const transport = await p4Transport(body.transport, p4Bridge, record, registry, sessionId);
+    const data = await registry.command(id, sessionId, op, payload, { transport });
+    json(response, 200, op === OP.TARGET_INFO ? decodeTargetInfo(data) : decodeTargetOta(data)); return true;
   }
   if (request.method === 'POST' && action === 'wifi/negotiate') {
     const peerIdValue = body.peerId, requestedPeerSessionId = body.peerSessionId;
@@ -263,8 +299,11 @@ export async function handleC5({ request, response, pathname, registry, adapters
     }
     const peerId = peerIdValue as string;
     if (peerId === id) fail(400, 'invalid_peer', 'Choose a different C5 device.');
-    registry.record(peerId);
+    const peer = registry.record(peerId);
     let peerSessionId: string = requestedPeerSessionId ?? '', temporary = false;
+    if (peerSessionId) registry.owner(peer, peerSessionId);
+    else if (peer.session) fail(409, 'session_busy', 'C5 already has an active session.');
+    await p4Transport(body.transport, p4Bridge, record, registry, sessionId);
     if (!peerSessionId) { peerSessionId = (await registry.acquire(peerId)).id; temporary = true; }
     try { json(response, 200, await registry.negotiateBand(id, sessionId, peerId, peerSessionId)); }
     finally { if (temporary) await registry.release(peerId, peerSessionId).catch(() => {}); }
@@ -274,6 +313,7 @@ export async function handleC5({ request, response, pathname, registry, adapters
     const types: readonly string[] = ['openocd', 'usb-dap', 'usb-uart', 'usb-spi', 'usb-i2c'];
     const adapterType = body.type;
     if (typeof adapterType !== 'string' || !types.includes(adapterType)) fail(400, 'adapter_type', 'Unsupported C5 adapter.');
+    const transport = await p4Transport(body.transport, p4Bridge, record, registry, sessionId);
     json(response, 201, await adapters.start(id, sessionId, adapterType as C5AdapterType, transport)); return true;
   }
   let op: number, payload: Buffer;
@@ -308,6 +348,7 @@ export async function handleC5({ request, response, pathname, registry, adapters
   } else if (request.method === 'POST' && ['boot-confirm', 'reboot'].includes(action)) {
     payload = Buffer.alloc(0); op = action === 'reboot' ? OP.REBOOT : OP.BOOT_CONFIRM;
   } else fail(404, 'not_found', 'C5 endpoint was not found.');
+  const transport = await p4Transport(body.transport, p4Bridge, record, registry, sessionId);
   const started = performance.now();
   const data = await registry.command(id, sessionId, op, payload, { transport });
   if (op === OP.REBOOT || op === OP.OTA_ACTIVATE) {

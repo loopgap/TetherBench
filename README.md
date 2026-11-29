@@ -16,6 +16,10 @@ npm run dev
 
 打开 `http://127.0.0.1:4173`。另开终端运行 `npm run simulate` 注册模拟探针。控制台可查看能力、申请独占调试会话、交换模拟数据并释放会话。按 Ctrl+C 停止模拟探针。
 
+前端开发可另开终端运行 `npm run dev:web` 持续编译 TypeScript；开发流程、硬件测试时的进程边界及产物体积预算见[控制台开发](docs/development/console.md)。
+
+多设备调试使用独立 C5 队列和共享 P4 公平调度；会话续租、断线恢复、取消边界和验收方法见[多设备操作](docs/development/multi-device.md)。
+
 原型状态仅保存在内存中，并且只监听本机回环地址。它没有设备认证能力；此 JSON API 不是探针固件协议。
 
 ## 架构状态

@@ -1,6 +1,6 @@
 import { SerialPort } from 'serialport';
 import type { Duplex } from 'node:stream';
-import { P4TblkClient } from './p4-tblk.ts';
+import { P4LinkError, P4TblkClient } from './p4-tblk.ts';
 import { ProbeError } from '../../firmware/probe-c5/tools/client.ts';
 
 const MAX_PORTS = 64;
@@ -100,6 +100,10 @@ function closePort(port: P4SerialPort): Promise<void> {
   return new Promise((resolve, reject) => port.close((error) => error ? reject(error) : resolve()));
 }
 
+function schedulingRejection(error: unknown): boolean {
+  return error instanceof P4LinkError && (error.code === 'p4_queue_full' || error.code === 'p4_queue_timeout');
+}
+
 export interface P4TblkClientLike {
   ping(): Promise<P4LinkDiagnostics>;
   rpc(route: 'local' | 'peer', op: number, payload: Buffer, lease: bigint, signal?: AbortSignal): Promise<Buffer>;
@@ -187,7 +191,7 @@ export class P4Bridge {
       this.linkState = 'ready';
       return { ...diagnostics };
     } catch (error) {
-      if (this.active === active) { this.ap = null; this.linkState = 'offline'; }
+      if (!schedulingRejection(error) && this.active === active) { this.ap = null; this.linkState = 'offline'; }
       throw error;
     }
   }
@@ -197,7 +201,7 @@ export class P4Bridge {
     try { return await active.client.rpc(route, op, payload, lease, signal); }
     catch (error) {
       if (signal?.aborted && error === signal.reason) throw error;
-      if (!(error instanceof ProbeError) && this.active === active) { this.linkState = 'offline'; this.ap = null; }
+      if (!(error instanceof ProbeError) && !schedulingRejection(error) && this.active === active) { this.linkState = 'offline'; this.ap = null; }
       throw error;
     }
   }

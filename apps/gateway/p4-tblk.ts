@@ -5,6 +5,16 @@ import { decodeResponse, encodeFrame, ProbeError } from '../../firmware/probe-c5
 const FRAME_BYTES = 1024, DATA_MAX = 1000, MESSAGE_MAX = 4120, RESPONSE = 0x8000;
 const OP = { PING: 1, LOCAL_WRITE: 2, PEER_WRITE: 3, READ: 4, CANCEL: 5 } as const;
 const STATUS = ['OK', 'INVALID', 'BUSY', 'OFFLINE', 'TIMEOUT', 'UNAUTHORIZED', 'SEQUENCE', 'IO'] as const;
+const ROUTES = ['local', 'peer', 'ping'] as const;
+type ScheduledRoute = typeof ROUTES[number];
+const MAX_ROUTE_OPERATIONS = 16, MAX_OPERATIONS = 18;
+
+interface ScheduledOperation {
+  deadline: number;
+  start(): Promise<void>;
+  reject(error: unknown): void;
+  cleanup(): void;
+}
 
 export interface P4LinkPing {
   role: 'AP C5';
@@ -84,8 +94,9 @@ export class P4TblkClient {
   private buffered = Buffer.alloc(0);
   private streamError: Error | null = null;
   private closed = false;
-  private busy: Promise<void> = Promise.resolve();
-  private pending = 0;
+  private readonly queues: Record<ScheduledRoute, ScheduledOperation[]> = { local: [], peer: [], ping: [] };
+  private activeRoute: ScheduledRoute | null = null;
+  private nextRoute = 0;
   private sequence = randomBytes(4).readUInt32LE() || 1;
 
   constructor(stream: Duplex, { timeoutMs = 8000 }: P4TblkOptions = {}) {
@@ -105,23 +116,72 @@ export class P4TblkClient {
     });
     stream.on('error', (error: Error) => this.failStream(error));
     stream.on('end', () => this.failStream(new P4LinkError('p4_disconnected', 'P4 CDC stream ended.', true)));
-    stream.on('close', () => { this.closed = true; this.wakeReader(); });
+    stream.on('close', () => { this.closed = true; this.rejectQueued(); this.wakeReader(); });
   }
 
   private readerWake: (() => void) | null = null;
   private wakeReader(): void { this.readerWake?.(); this.readerWake = null; }
-  private failStream(error: Error): void { this.streamError = error; this.closed = true; this.wakeReader(); }
+  private failStream(error: Error): void { this.streamError = error; this.closed = true; this.rejectQueued(); this.wakeReader(); }
   private poison(error: Error): void {
     this.failStream(error);
     if (!this.stream.destroyed) this.stream.destroy(error);
   }
   private nextSequence(): number { this.sequence = (this.sequence + 1) >>> 0 || 1; return this.sequence; }
-  private serialize<T>(work: () => Promise<T>): Promise<T> {
-    if (this.pending >= 16) return Promise.reject(new P4LinkError('p4_queue_full', 'P4 already has too many queued operations.'));
-    this.pending++;
-    const result = this.busy.then(work, work);
-    this.busy = result.then(() => undefined, () => undefined).finally(() => { this.pending--; });
-    return result;
+  private rejectQueued(): void {
+    for (const route of ROUTES) for (const operation of this.queues[route].splice(0)) {
+      operation.cleanup();
+      operation.reject(new P4LinkError('p4_disconnected', 'P4 disconnected before the queued operation started.'));
+    }
+  }
+
+  private schedule<T>(route: ScheduledRoute, work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.closed || this.streamError || this.stream.destroyed) {
+      return Promise.reject(new P4LinkError('p4_disconnected', 'P4 CDC stream is disconnected.'));
+    }
+    const counts = ROUTES.map((name) => this.queues[name].length + Number(this.activeRoute === name));
+    const outstanding = counts.reduce((sum, count) => sum + count, 0);
+    const reserved = counts.filter((count, index) => count === 0 && ROUTES[index] !== route).length;
+    if (counts[ROUTES.indexOf(route)] >= MAX_ROUTE_OPERATIONS || outstanding >= MAX_OPERATIONS - reserved) {
+      return Promise.reject(new P4LinkError('p4_queue_full', 'P4 supports 18 outstanding operations, at most 16 per route, with one slot reserved for each unused route.'));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const queue = this.queues[route];
+      const remove = (error: unknown) => {
+        const index = queue.indexOf(operation);
+        if (index < 0) return;
+        queue.splice(index, 1); operation.cleanup(); reject(error);
+      };
+      const abort = () => remove(signal?.reason);
+      const timer = setTimeout(() => remove(new P4LinkError('p4_queue_timeout', 'P4 operation expired while waiting for the shared link.')), this.timeoutMs);
+      timer.unref?.();
+      const operation: ScheduledOperation = {
+        deadline: Date.now() + this.timeoutMs,
+        async start() { try { resolve(await work()); } catch (error) { reject(error); } },
+        reject,
+        cleanup() { clearTimeout(timer); signal?.removeEventListener('abort', abort); },
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      queue.push(operation); this.drain();
+    });
+  }
+
+  private drain(): void {
+    if (this.activeRoute !== null || this.closed || this.streamError || this.stream.destroyed) return;
+    for (let index = 0; index < ROUTES.length; index++) {
+      const position = (this.nextRoute + index) % ROUTES.length, route = ROUTES[position];
+      let operation: ScheduledOperation | undefined;
+      while ((operation = this.queues[route].shift())) {
+        operation.cleanup();
+        if (Date.now() >= operation.deadline) {
+          operation.reject(new P4LinkError('p4_queue_timeout', 'P4 operation expired while waiting for the shared link.'));
+          continue;
+        }
+        this.activeRoute = route; this.nextRoute = (position + 1) % ROUTES.length;
+        void operation.start().finally(() => { this.activeRoute = null; this.drain(); });
+        return;
+      }
+    }
   }
 
   private async write(wire: Buffer, outcomeUnknown: boolean): Promise<void> {
@@ -188,7 +248,7 @@ export class P4TblkClient {
   }
 
   ping(): Promise<P4LinkPing> {
-    return this.serialize(async () => {
+    return this.schedule('ping', async () => {
       const sequence = this.nextSequence();
       const response = await this.exchange({ op: OP.PING, flags: 0, sequence, total: 0, offset: 0, data: Buffer.alloc(0) });
       if (response.total !== 8 || response.offset !== 0 || response.data.length !== 8) {
@@ -205,11 +265,11 @@ export class P4TblkClient {
   }
 
   rpc(route: 'local' | 'peer', op: number, payload: Buffer, lease: bigint, signal?: AbortSignal): Promise<Buffer> {
-    return this.serialize(async () => {
-      if ((route !== 'local' && route !== 'peer') || !Number.isInteger(op) || op < 1 || op > 255
-        || !Buffer.isBuffer(payload) || payload.length > 4096 || typeof lease !== 'bigint' || lease < 0n || lease > 0xffffffffffffffffn) {
-        throw new TypeError('Invalid routed C5 RPC.');
-      }
+    if ((route !== 'local' && route !== 'peer') || !Number.isInteger(op) || op < 1 || op > 255
+      || !Buffer.isBuffer(payload) || payload.length > 4096 || typeof lease !== 'bigint' || lease < 0n || lease > 0xffffffffffffffffn) {
+      return Promise.reject(new TypeError('Invalid routed C5 RPC.'));
+    }
+    return this.schedule(route, async () => {
       // Once transmission starts, finish receiving the original result; never replay it.
       signal?.throwIfAborted();
       const requestId = randomBytes(4).readUInt32LE() || 1;
@@ -249,11 +309,12 @@ export class P4TblkClient {
         if (error instanceof ProbeError) throw error;
         throw new P4LinkError('p4_rpc_response_invalid', error instanceof Error ? error.message : 'AP C5 returned an invalid RPC response.', true);
       }
-    });
+    }, signal);
   }
 
   close(): void {
     if (!this.closed) { this.closed = true; this.wakeReader(); }
+    this.rejectQueued();
     if (!this.stream.destroyed) this.stream.destroy();
   }
 }

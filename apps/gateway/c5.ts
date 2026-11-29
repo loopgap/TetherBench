@@ -1,9 +1,10 @@
 import { createSocket } from 'node:dgram';
+import { isIP } from 'node:net';
 import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { C5Client, OP, ProbeError, decodeOta } from '../../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP, ProbeError, decodeOta, decodeTargetInfo, decodeTargetOta } from '../../firmware/probe-c5/tools/client.ts';
 
 export interface C5Profile {
   id: string;
@@ -145,9 +146,10 @@ export function decodeC5Ota(data: Buffer, expectedTotal?: number): C5OtaState {
   const invalid = state.phase > 5 || state.received > state.total || state.checkpoint > state.received
     || data.readUInt32LE(24) > 1
     || (expectedTotal !== undefined && state.total !== expectedTotal)
-    || (empty && (state.jobId !== '0' || state.received !== 0 || state.checkpoint !== 0 || state.total !== 0 || state.pendingBoot));
+    || (empty && (state.jobId !== '0' || state.received !== 0 || state.checkpoint !== 0 || state.total !== 0 || state.pendingBoot))
+    || (!empty && (state.jobId === '0' || state.total === 0));
   if (invalid) throw new Error('Invalid C5 OTA state.');
-  if (state.phase >= 2 && state.phase <= 4 && state.received !== state.total) {
+  if (state.phase >= 2 && state.phase <= 4 && (state.received !== state.total || state.checkpoint !== state.total)) {
     throw new Error('Invalid C5 OTA completion state.');
   }
   return state;
@@ -159,6 +161,45 @@ export class ControlError extends Error {
   constructor(status: number, code: string, message: string) { super(message); this.name = 'ControlError'; this.status = status; this.code = code; }
 }
 function reject(status: number, code: string, message: string): never { throw new ControlError(status, code, message); }
+const hardwareIdentity = /^c5-[a-f0-9]{12}$/;
+const integerBetween = (value: unknown, minimum: number, maximum: number): value is number => Number.isInteger(value) && (value as number) >= minimum && (value as number) <= maximum;
+const text = (value: unknown, maximum: number): value is string => typeof value === 'string' && value.length > 0 && value.length <= maximum && !/[\u0000-\u001f\u007f]/.test(value);
+function validHost(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 253 && (isIP(value) !== 0
+    || value.replace(/\.$/, '').split('.').every((label) => /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label)));
+}
+function decodeC5Info(value: unknown): C5DeviceInfo {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid C5 information response.');
+  const info = value as Record<string, unknown>, wifi = info.wifi as Record<string, unknown> | null;
+  if (typeof info.id !== 'string' || !hardwareIdentity.test(info.id) || info.board !== 'esp32c5-n4'
+    || !text(info.version, 32) || !text(info.idf, 64) || info.protocol !== 1 || info.maxPayload !== 4096 || info.dapPacket !== 1024
+    || typeof info.leaseActive !== 'boolean' || !integerBetween(info.allowedPins, 0, 0xffffffff)
+    || !integerBetween(info.freeHeap, 0, 0xffffffff) || !integerBetween(info.minHeap, 0, 0xffffffff)
+    || typeof info.otaAvailable !== 'boolean' || typeof info.pendingBoot !== 'boolean' || !integerBetween(info.bandStage, 0, 4)
+    || !Array.isArray(info.capabilities) || info.capabilities.length > 64 || !info.capabilities.every((capability) => text(capability, 128))
+    || !wifi || typeof wifi !== 'object' || Array.isArray(wifi) || typeof wifi.ip !== 'string' || isIP(wifi.ip) !== 4
+    || typeof wifi.ap !== 'boolean' || !integerBetween(wifi.channel, 0, 255) || !integerBetween(wifi.rssi, -128, 127)
+    || !integerBetween(wifi.phy, -1, 0x7fffffff) || (wifi.he20 !== undefined && wifi.he20 !== null && typeof wifi.he20 !== 'boolean')) {
+    throw new Error('Invalid C5 information response.');
+  }
+  return { id: info.id, board: info.board, version: info.version, idf: info.idf, protocol: info.protocol,
+    maxPayload: info.maxPayload, dapPacket: info.dapPacket, leaseActive: info.leaseActive, allowedPins: info.allowedPins,
+    freeHeap: info.freeHeap, minHeap: info.minHeap, otaAvailable: info.otaAvailable, pendingBoot: info.pendingBoot,
+    bandStage: info.bandStage, capabilities: [...info.capabilities] as string[], wifi: { ip: wifi.ip, ap: wifi.ap,
+      channel: wifi.channel, rssi: wifi.rssi, phy: wifi.phy, he20: wifi.he20 } };
+}
+function decodeC5Pins(data: Buffer): C5PinConfiguration[] {
+  if (data.length !== 48) throw new Error('Invalid C5 pin configuration.');
+  return Array.from({ length: 4 }, (_, index) => {
+    const offset = index * 12, protocol = data[offset], count = data[offset + 1], hz = data.readUInt32LE(offset + 4);
+    const pins = [0, 1, 2, 3].map((pin) => data.readInt8(offset + 8 + pin));
+    if (protocol !== index + 1 || count > 4 || data.readUInt16LE(offset + 2) !== 0
+      || (count === 0 ? hz !== 0 : hz === 0) || pins.some((pin, pinIndex) => pinIndex < count ? pin < 0 : pin !== -1)) {
+      throw new Error('Invalid C5 pin configuration.');
+    }
+    return { protocol, count, hz, pins };
+  });
+}
 const median = (values: number[]): number => { const sorted = [...values].sort((a, b) => a - b); return sorted[Math.floor(sorted.length / 2)]; };
 const scoreBandLink = ({ rssi, loss_permille, rtt_ms }: Pick<C5LinkEstimate, 'rssi' | 'loss_permille' | 'rtt_ms'>): number => (rssi < -90 ? 0 : rssi > -40 ? 100 : 2 * (rssi + 90)) - Math.floor(loss_permille / 10) - (rtt_ms === 0xffff ? 0 : Math.floor(rtt_ms / 5));
 function decodeBandScan(data: Buffer): C5ScanSample[] {
@@ -227,7 +268,7 @@ function isC5ProfileConfig(value: unknown): value is C5ProfileConfig {
   return typeof profile.id === 'string' && typeof profile.name === 'string'
     && typeof profile.credentials === 'string' && typeof profile.certificate === 'string'
     && (profile.identity === undefined || typeof profile.identity === 'string' && /^c5-[a-f0-9]{12}$/.test(profile.identity))
-    && (profile.host === undefined || typeof profile.host === 'string');
+    && (profile.host === undefined || validHost(profile.host));
 }
 
 interface C5Credentials { token: string; certificate_sha256: string }
@@ -248,16 +289,29 @@ export function verifyC5CertificateFingerprint(certificate: Uint8Array, expected
   return fingerprint;
 }
 
+async function readC5File(path: string | URL): Promise<Buffer> {
+  const file = await open(path, 'r');
+  try {
+    const data = Buffer.alloc(65537); let used = 0;
+    while (used < data.length) {
+      const { bytesRead } = await file.read(data, used, data.length - used, null);
+      if (!bytesRead) return data.subarray(0, used);
+      used += bytesRead;
+    }
+    throw new Error('C5 configuration files must not exceed 64 KiB.');
+  } finally { await file.close(); }
+}
+
 export async function loadC5Profiles(path?: string | URL): Promise<C5Profile[]> {
   const defaultPath = new URL('../../firmware/probe-c5/.local/gateway.json', import.meta.url);
   const explicit = path !== undefined;
   path ??= defaultPath;
   let profiles: unknown;
-  try { profiles = JSON.parse(await readFile(path, 'utf8')); }
+  try { profiles = JSON.parse((await readC5File(path)).toString('utf8')); }
   catch (error) {
     if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT' || explicit) throw error;
     const device = new URL('../../firmware/probe-c5/.local/device.json', import.meta.url);
-    try { await readFile(device); } catch (missing) { if (missing instanceof Error && 'code' in missing && missing.code === 'ENOENT') return []; throw missing; }
+    try { await readC5File(device); } catch (missing) { if (missing instanceof Error && 'code' in missing && missing.code === 'ENOENT') return []; throw missing; }
     profiles = [{ id: 'local-c5', name: '本机 C5', credentials: 'device.json', certificate: 'server.crt' }];
   }
   if (!Array.isArray(profiles) || profiles.length > 16) throw new Error('C5 profiles must contain at most 16 devices.');
@@ -265,22 +319,37 @@ export async function loadC5Profiles(path?: string | URL): Promise<C5Profile[]> 
   const ids = new Set<string>();
   return Promise.all(profiles.map(async (profile) => {
     if (!isC5ProfileConfig(profile) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(profile.id) || ids.has(profile.id)
-      || !profile.name.trim() || profile.name.length > 64 || (profile.host !== undefined && profile.host.length > 253)) {
+      || !text(profile.name.trim(), 64) || !text(profile.credentials, 4096) || !text(profile.certificate, 4096)) {
       throw new Error('Invalid or duplicate C5 profile.');
     }
     ids.add(profile.id);
-    const credentials: unknown = JSON.parse(await readFile(resolve(folder, profile.credentials), 'utf8'));
+    const credentials: unknown = JSON.parse((await readC5File(resolve(folder, profile.credentials))).toString('utf8'));
     if (!isC5Credentials(credentials)) {
       throw new Error('C5 credentials contain an invalid token or certificate identity.');
     }
-    const certificate = new X509Certificate(await readFile(resolve(folder, profile.certificate))).raw;
+    const certificate = new X509Certificate(await readC5File(resolve(folder, profile.certificate))).raw;
     const fingerprint = verifyC5CertificateFingerprint(certificate, credentials.certificate_sha256);
     return { id: profile.id, name: profile.name.trim(), identity: profile.identity, host: profile.host,
       fingerprint, token: credentials.token, certificate };
   }));
 }
 
+export function decodeC5Discovery(data: Buffer, nonce: Buffer, host: string, port: number): C5ScanHint | null {
+  if (data.length !== 124 || nonce.length !== 8 || !data.subarray(0, 8).equals(Buffer.from('TBC5HERE'))
+    || !data.subarray(8, 16).equals(nonce) || data.readUInt16LE(40) !== 443 || data[42] !== 1 || data[43] > 1
+    || isIP(host) !== 4 || port !== 4440) return null;
+  const field = (offset: number, length: number): string | null => {
+    const bytes = data.subarray(offset, offset + length), end = bytes.indexOf(0);
+    if (end < 0 || bytes.subarray(end).some((byte) => byte !== 0) || bytes.subarray(0, end).some((byte) => byte < 0x20 || byte > 0x7e)) return null;
+    return bytes.subarray(0, end).toString('ascii');
+  };
+  const identity = field(16, 24), version = field(76, 32), board = field(108, 16);
+  if (!identity || !hardwareIdentity.test(identity) || !version || board !== 'esp32c5-n4') return null;
+  return { host, port: 443, identity, fingerprint: data.subarray(44, 76).toString('hex') };
+}
+
 export function discoverC5({ broadcast = '192.168.137.255', timeout = 1500 }: { broadcast?: string; timeout?: number } = {}): Promise<C5ScanHint[]> {
+  if (isIP(broadcast) !== 4 || !integerBetween(timeout, 1, 10000)) return Promise.reject(new TypeError('Invalid C5 discovery address or timeout.'));
   return new Promise<C5ScanHint[]>((resolvePromise, rejectPromise) => {
     const socket = createSocket('udp4'), nonce = randomBytes(8), found = new Map<string, C5ScanHint>();
     let timer: ReturnType<typeof setTimeout> | undefined, complete = false;
@@ -290,12 +359,9 @@ export function discoverC5({ broadcast = '192.168.137.255', timeout = 1500 }: { 
     };
     socket.once('error', finish);
     socket.on('message', (data, peer) => {
-      if (data.length !== 124 || data.toString('ascii', 0, 8) !== 'TBC5HERE'
-        || !data.subarray(8, 16).equals(nonce) || data[42] !== 1 || found.size >= 64) return;
-      const id = data.subarray(16, 40).toString('ascii').split(String.fromCharCode(0))[0];
-      if (!/^c5-[a-f0-9]{12}$/.test(id)) return;
-      found.set(peer.address, { host: peer.address, port: data.readUInt16LE(40), identity: id,
-        fingerprint: data.subarray(44, 76).toString('hex') });
+      if (complete || found.size >= 64) return;
+      const hint = decodeC5Discovery(data, nonce, peer.address, peer.port);
+      if (hint) found.set(peer.address, hint);
     });
     socket.bind(0, '0.0.0.0', () => {
       socket.setBroadcast(true);
@@ -306,6 +372,22 @@ export function discoverC5({ broadcast = '192.168.137.255', timeout = 1500 }: { 
 }
 
 const SESSION_TTL_MS = 60000;
+const LEASE_RENEW_INTERVAL_MS = 20000;
+const OPERATION_WAIT_MS = 6000;
+const FOREGROUND_QUEUE_LIMIT = 8;
+
+interface C5QueuedOperation {
+  background: boolean;
+  start(): void;
+  fail(error: unknown): void;
+}
+
+interface C5RunOptions {
+  offline?: boolean;
+  wait?: boolean;
+  background?: boolean;
+  signal?: AbortSignal;
+}
 
 class RoutedC5Client extends C5Client {
   readonly route: C5RoutedTransport;
@@ -344,6 +426,11 @@ export class C5Registry {
   discoveryError: string | null = null;
   refreshing: Promise<C5DeviceSummary[]> | null = null;
   private readonly background = new Set<string>();
+  private readonly identities = new Map<string, string>();
+  private readonly queues = new Map<string, C5QueuedOperation[]>();
+  private readonly leaseRenewedAt = new Map<string, { sessionId: string; at: number }>();
+  private readonly recovery = new Map<string, { failures: number; nextAt: number }>();
+  private maintaining: Promise<void> | null = null;
 
   constructor(profiles: C5Profile[] = [], { clientFactory = (options: C5ClientOptions) => new C5Client(options), discovery = discoverC5, now = Date.now, sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) }: {
     clientFactory?: C5ClientFactory;
@@ -354,32 +441,58 @@ export class C5Registry {
     this.records = new Map<string, C5DeviceRecord>(profiles.map((profile) => [profile.id, { id: profile.id, profile, client: null, info: null,
       connected: false, busy: false, session: null, lastSeenAt: null, error: null, ota: null, adapter: null,
       waiter: false, idle: Promise.resolve() }]));
+    for (const profile of profiles) {
+      const identity = profile.identity ?? (hardwareIdentity.test(profile.id) ? profile.id : undefined);
+      if (identity) this.identities.set(profile.id, identity);
+    }
     this.clientFactory = clientFactory; this.discovery = discovery; this.now = now; this.sleep = sleep; this.closed = false;
     this.lastDiscovery = -Infinity;
     this.timer = setInterval(() => this.maintain(), 5000); this.timer.unref();
   }
   record(id: string): C5DeviceRecord { const record = this.records.get(id); if (!record) throw new ControlError(404, 'device_not_found', 'C5 device is not configured.'); return record; }
   client(record: C5DeviceRecord): InstanceType<typeof C5Client> {
+    if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
     if (!record.client) throw new ControlError(503, 'device_offline', 'C5 is offline.');
     return record.client;
   }
-  async selectTransport(id: string, route: C5RoutedTransport | null): Promise<void> {
+  private async readInfo(record: C5DeviceRecord, client = this.client(record)): Promise<C5DeviceInfo> {
+    if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
+    const info = decodeC5Info(await client.info());
+    if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
+    const expected = this.identities.get(record.id);
+    if (expected && info.id !== expected) {
+      client.close(); record.connected = false; record.error = 'C5 hardware identity does not match this profile.';
+      reject(409, 'device_identity_mismatch', 'C5 does not match the provisioned or previously authenticated hardware identity.');
+    }
+    if ([...this.records.values()].some((other) => other !== record && other.connected && other.info?.id === info.id)) {
+      reject(409, 'duplicate_device', 'Another profile already owns this physical C5.');
+    }
+    this.identities.set(record.id, info.id);
+    // Publish the checked identity before yielding to another profile's concurrent probe.
+    record.info = info; record.connected = true; this.recovery.delete(record.id);
+    return info;
+  }
+  async selectTransport(id: string, route: C5RoutedTransport | null, sessionId?: string): Promise<void> {
+    if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
     const record = this.record(id);
+    if (sessionId !== undefined) this.owner(record, sessionId);
     if (route && record.routed?.name === route.name && record.routed.connectionId === route.connectionId && record.client && !record.client.closed) return;
     if (!route && !record.routed) return;
     await this.run(id, async (item) => {
+      if (sessionId !== undefined) this.owner(item, sessionId);
+      else if (item.session && item.session.deadline > this.now() && (item.routed?.name ?? 'wifi') !== (route?.name ?? 'wifi')) {
+        reject(409, 'session_expired', 'Provide the active C5 session before changing its transport.');
+      }
       if (item.adapter) reject(409, 'adapter_active', 'Stop the active adapter before changing the C5 transport.');
-      const identity = item.profile.identity ?? item.info?.id ?? (/^c5-[a-f0-9]{12}$/.test(item.id) ? item.id : undefined);
+      const identity = this.identities.get(item.id);
       if (route && !identity) reject(409, 'p4_identity_unconfigured', 'Configure the provisioned C5 hardware identity in this profile before selecting a P4 route.');
       const host = item.profile.host ?? item.info?.wifi.ip;
       if (!route && !host) reject(503, 'device_offline', 'The C5 profile has no Wi-Fi host; discover it before selecting Wi-Fi.');
       const next = route ? new RoutedC5Client(item.profile, route, identity!) : this.clientFactory({ ...item.profile, host: host! });
       next.lease = item.client?.lease ?? 0n;
       try {
-        const info = await next.info();
-        if ([...this.records.values()].some((other) => other !== item && other.connected && other.info?.id === info.id)) {
-          reject(409, 'duplicate_device', 'Another profile already owns this physical C5.');
-        }
+        const info = await this.readInfo(item, next);
+        if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
         item.client?.close(); item.client = next; item.routed = route; item.info = info;
         item.connected = true; item.error = null; item.lastSeenAt = new Date(this.now()).toISOString();
       } catch (error) { next.close(); throw error; }
@@ -391,22 +504,68 @@ export class C5Registry {
       info: record.info, busy: record.busy, sessionActive: Boolean(record.session), lastSeenAt: record.lastSeenAt,
       error: record.error, ota: record.ota, adapter: record.adapter?.type ?? null }));
   }
-  async run<T>(id: string, work: (record: C5DeviceRecord) => Promise<T>, { offline = false, wait = false, background = false }: { offline?: boolean; wait?: boolean; background?: boolean } = {}): Promise<T> {
+  private foregroundWaiting(id: string): boolean { return this.queues.get(id)?.some((operation) => !operation.background) ?? false; }
+  private drain(record: C5DeviceRecord): void {
+    if (record.busy || this.closed) return;
+    const queue = this.queues.get(record.id);
+    if (!queue?.length) return;
+    const foreground = queue.findIndex((operation) => !operation.background);
+    const [operation] = queue.splice(foreground < 0 ? 0 : foreground, 1);
+    if (!queue.length) this.queues.delete(record.id);
+    record.waiter = this.foregroundWaiting(record.id);
+    operation.start();
+  }
+  async run<T>(id: string, work: (record: C5DeviceRecord) => Promise<T>, options: C5RunOptions = {}): Promise<T> {
     if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
     const record = this.record(id);
-    if ((wait || this.background.has(id)) && record.busy && !record.waiter) {
-      record.waiter = true; let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([record.idle, new Promise<void>((_, fail) => { timer = setTimeout(() => fail(new ControlError(409, 'device_busy', 'C5 operation did not finish within six seconds.')), 6000); timer.unref(); })]);
-      } finally { record.waiter = false; clearTimeout(timer); }
+    if (options.signal?.aborted) throw options.signal.reason ?? new ControlError(409, 'operation_canceled', 'C5 operation was canceled.');
+    const queue = this.queues.get(id) ?? [];
+    if (record.busy || queue.length) {
+      const foreground = queue.filter((operation) => !operation.background).length;
+      const background = Boolean(options.background);
+      const full = background ? queue.some((operation) => operation.background) : foreground >= FOREGROUND_QUEUE_LIMIT;
+      const mayWait = background || options.wait || (this.background.has(id) && foreground === 0);
+      if (full || !mayWait) {
+        reject(409, 'device_busy', 'C5 already has an operation in progress or its waiting queue is full.');
+      }
+      const deadline = Date.now() + OPERATION_WAIT_MS;
+      return new Promise<T>((resolvePromise, rejectPromise) => {
+        const cleanup = () => { clearTimeout(timer); options.signal?.removeEventListener('abort', cancel); };
+        const remove = () => {
+          const index = queue.indexOf(operation);
+          if (index >= 0) queue.splice(index, 1);
+          if (!queue.length) this.queues.delete(id);
+          record.waiter = this.foregroundWaiting(id);
+        };
+        const cancel = () => operation.fail(options.signal?.reason ?? new ControlError(409, 'operation_canceled', 'C5 operation was canceled.'));
+        const operation: C5QueuedOperation = {
+          background,
+          start: () => {
+            if (Date.now() >= deadline) {
+              operation.fail(new ControlError(409, 'device_busy', 'C5 operation did not start within six seconds.'));
+              this.drain(record); return;
+            }
+            cleanup(); void this.execute(record, work, options).then(resolvePromise, (error) => { rejectPromise(error); this.drain(record); });
+          },
+          fail: (error) => { cleanup(); remove(); rejectPromise(error); },
+        };
+        const timer = setTimeout(() => operation.fail(new ControlError(409, 'device_busy', 'C5 operation did not start within six seconds.')), OPERATION_WAIT_MS);
+        timer.unref();
+        queue.push(operation); this.queues.set(id, queue); record.waiter = foreground > 0 || !background;
+        options.signal?.addEventListener('abort', cancel, { once: true });
+      });
     }
+    return this.execute(record, work, options);
+  }
+  private async execute<T>(record: C5DeviceRecord, work: (record: C5DeviceRecord) => Promise<T>, { offline = false, background = false, signal }: C5RunOptions): Promise<T> {
     if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
+    if (signal?.aborted) throw signal.reason ?? new ControlError(409, 'operation_canceled', 'C5 operation was canceled.');
     if (record.busy) reject(409, 'device_busy', 'C5 already has an operation in progress.');
     if (!offline && (!record.connected || !record.client)) reject(503, 'device_offline', 'C5 is offline.');
     record.busy = true;
-    if (background) this.background.add(id);
-    let releaseIdle!: () => void; record.idle = new Promise<void>((resolve) => { releaseIdle = resolve; });
-    try { return await work(record); }
+    if (background) this.background.add(record.id);
+    record.idle = new Promise<void>((resolve) => { record.releaseIdle = resolve; });
+    try { const result = await work(record); if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.'); return result; }
     catch (error) {
       if (error instanceof ProbeError) {
         if (error.status === 4) { record.session = null; if (record.client) record.client.lease = 0n; }
@@ -419,22 +578,29 @@ export class C5Registry {
       }
       if (record.routed && error.status >= 500) { record.connected = false; record.error = error.message; record.client?.close(); }
       throw error;
-    } finally { record.busy = false; this.background.delete(id); releaseIdle(); }
+    } finally {
+      record.busy = false; this.background.delete(record.id); record.releaseIdle?.(); delete record.releaseIdle;
+      this.drain(record);
+    }
   }
   async runMany<T>(ids: [string, string], work: (records: [C5DeviceRecord, C5DeviceRecord]) => Promise<T>): Promise<T> {
     if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
-      const records: [C5DeviceRecord, C5DeviceRecord] = [this.record(ids[0]), this.record(ids[1])];
+    const records: [C5DeviceRecord, C5DeviceRecord] = [this.record(ids[0]), this.record(ids[1])];
     if (new Set(records).size !== records.length) reject(400, 'duplicate_device', 'Choose two different C5 devices.');
-    if (records.some((record) => record.busy)) reject(409, 'device_busy', 'A C5 operation is already in progress.');
+    if (records.some((record) => record.busy || this.queues.get(record.id)?.length)) reject(409, 'device_busy', 'A C5 operation is already in progress or waiting.');
     if (records.some((record) => !record.connected || !record.client)) reject(503, 'device_offline', 'Both C5 devices must be connected.');
     for (const record of records) {
       record.busy = true; let releaseIdle!: () => void; record.idle = new Promise<void>((resolve) => { releaseIdle = resolve; }); record.releaseIdle = releaseIdle;
     }
-    try { return await work(records as [C5DeviceRecord, C5DeviceRecord]); }
-    finally { for (const record of records) { record.busy = false; record.releaseIdle?.(); delete record.releaseIdle; } }
+    try { const result = await work(records); if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.'); return result; }
+    finally {
+      for (const record of records) { record.busy = false; record.releaseIdle?.(); delete record.releaseIdle; }
+      for (const record of records) this.drain(record);
+    }
   }
   async probe<T>(record: C5DeviceRecord, work: () => Promise<T>): Promise<T> {
-    try { return await work(); }
+    if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
+    try { const result = await work(); if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.'); return result; }
     catch (error) {
       if (error instanceof ProbeError) {
         if (error.status === 4) { record.session = null; if (record.client) record.client.lease = 0n; }
@@ -464,7 +630,7 @@ export class C5Registry {
       await Promise.all([a, b].map((record) => this.renewBandLease(record)));
       for (const record of [a, b]) {
         const pins = await this.probe(record, () => this.client(record).rpc(OP.CONFIG));
-        if (pins.length !== 48 || [0, 1, 2, 3].some((protocol) => pins[protocol * 12 + 1] !== 0)) reject(409, 'device_resources_busy', 'Release SWD and all bus pins on both devices before changing channels.');
+        if (decodeC5Pins(pins).some((configuration) => configuration.count !== 0)) reject(409, 'device_resources_busy', 'Release SWD and all bus pins on both devices before changing channels.');
       }
       const scans = await Promise.all([a, b].map((record) => this.scanForBand(record)));
       const candidate = chooseBandCandidate(scans[0], scans[1], oldInfo[0].wifi.channel, oldInfo[1].wifi.channel);
@@ -504,7 +670,7 @@ export class C5Registry {
             catch (error) {
               if (error instanceof ProbeError && [1, 4].includes(error.status)) {
                 try {
-                  const info = await this.client(record).info(); record.info = info;
+                  const info = await this.readInfo(record); record.info = info;
                   if (info.bandStage === 0 && info.wifi?.channel === oldInfo[index].wifi.channel) canceled.add(record);
                 } catch (readError) {
                   if (!(readError instanceof ProbeError)) this.replaceClient(record, record.client?.host ?? record.profile.host);
@@ -540,7 +706,7 @@ export class C5Registry {
           for (const record of [a, b]) {
             if (confirmed.includes(record)) continue;
             try {
-              const info = await this.client(record).info(); record.info = info;
+              const info = await this.readInfo(record); record.info = info;
               if (info.wifi?.channel === candidate.channel && info.wifi?.he20 === true && info.bandStage === 3) {
                 await this.probe(record, () => this.client(record).rpc(OP.BAND_CONFIRM, bandId(transactionId))); confirmed.push(record);
               }
@@ -555,7 +721,7 @@ export class C5Registry {
         const finalized = await Promise.allSettled([a, b].map((record) => this.probe(record, () => this.client(record).rpc(OP.BAND_FINALIZE, bandId(transactionId)))));
         const rejectedFinalize = finalized.find((result) => result.status === 'rejected');
         if (rejectedFinalize) throw rejectedFinalize.reason;
-        const infos = await Promise.all([a, b].map((record) => this.probe(record, () => this.client(record).info())));
+        const infos = await Promise.all([a, b].map((record) => this.probe(record, () => this.readInfo(record))));
         if (infos.some((info) => info.wifi?.channel !== candidate.channel || info.wifi?.he20 !== true || info.bandStage !== 0)) {
           throw new ControlError(502, 'band_finalize_unverified', 'The devices did not both report an idle, verified Wi-Fi 6 link after finalization.');
         }
@@ -589,7 +755,7 @@ export class C5Registry {
       if (Date.now() >= renewAt) { await this.renewBandLease(record); renewAt = Date.now() + 10000; }
       const started = performance.now();
       try {
-        const info = await this.probe(record, () => this.client(record).info());
+        const info = await this.probe(record, () => this.readInfo(record));
         const elapsed = Math.round(performance.now() - started);
         if (info.wifi?.ap || info.wifi?.he20 !== true || !Number.isInteger(info.wifi.rssi) || info.wifi.rssi < -110 || info.wifi.rssi > -1 || elapsed > 5000) {
           reject(409, 'wifi6_measurement_invalid', 'Current-link samples must come from a live Wi-Fi 6 HE20 station.');
@@ -609,6 +775,7 @@ export class C5Registry {
       rtt_ms: median(values.map((sample) => sample.rtt_ms)), samples: 5, measured: times.at(-1) };
   }
   replaceClient(record: C5DeviceRecord, host: string | undefined): void {
+    if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
     if (!record.routed && !host) reject(503, 'device_offline', 'C5 has no discovered host.');
     const lease = record.client?.lease ?? 0n; record.client?.close();
     const client = record.routed ? new RoutedC5Client(record.profile, record.routed,
@@ -622,52 +789,63 @@ export class C5Registry {
     if (!session) reject(409, 'session_expired', 'C5 session is missing or expired.');
     await this.renewOwned(record, session.id);
   }
-  async refresh(): Promise<C5DeviceSummary[]> {
+  async refresh(automatic = false): Promise<C5DeviceSummary[]> {
     if (this.closed) return this.list();
     if (this.refreshing) return this.refreshing;
+    const records = [...this.records].filter(([id, record]) => !record.busy && !this.queues.get(id)?.length
+      && (!automatic || (!record.connected && (this.recovery.get(id)?.nextAt ?? -Infinity) <= this.now())));
+    if (!records.length) return this.list();
     this.refreshing = (async () => {
       this.discoveryError = null;
       this.lastDiscovery = this.now();
-      const hints = [...this.records.values()].some((record) => !record.routed) ? await this.discovery().catch((error: unknown) => { this.discoveryError = errorMessage(error); return []; }) : [];
+      const hints = records.some(([, record]) => !record.routed) ? await this.discovery().catch((error: unknown) => { this.discoveryError = errorMessage(error); return []; }) : [];
       if (this.closed) return this.list();
-      await Promise.allSettled([...this.records].map(async ([id, record]) => {
+      await Promise.allSettled(records.map(async ([id, record]) => {
         if (record.busy) return;
-        if (record.routed) {
-          await this.run(id, async (item) => {
-            if (!item.client || item.client.closed) {
-              const next = new RoutedC5Client(item.profile, item.routed!, item.profile.identity ?? item.info!.id);
-              next.lease = item.client?.lease ?? 0n; item.client = next;
-            }
-            item.info = await this.client(item).info(); item.connected = true; item.error = null;
-            item.lastSeenAt = new Date(this.now()).toISOString();
-          }, { offline: true, background: true });
-          return;
-        }
-        const candidates = [record.client?.host ?? record.profile.host, ...hints
-          .filter((hint) => hint.fingerprint === record.profile.fingerprint && hint.port === 443).map((hint) => hint.host)]
-          .filter((host, index, all): host is string => typeof host === 'string' && all.indexOf(host) === index).slice(0, 3);
-        if (!candidates.length) { record.connected = false; record.error = '未发现匹配设备；请确认热点以 Wi-Fi 6 工作。'; return; }
-        await this.run(id, async (item) => {
-          let lastError;
-          for (const host of candidates) {
-            let client = item.client;
-            if (!client || client.closed || client.host !== host) {
-              const lease = client?.lease ?? 0n; client?.close();
-              client = this.clientFactory({ ...item.profile, host }); client.lease = lease; item.client = client;
-            }
-            try {
-              item.info = await client.info();
-              const info = item.info;
-              if (info && [...this.records.values()].some((other) => other !== item && other.connected && other.info?.id === info.id)) {
-                throw new ControlError(409, 'duplicate_device', 'Another profile already owns this physical C5.');
+        try {
+          if (record.routed) {
+            await this.run(id, async (item) => {
+              if (!item.client || item.client.closed) {
+                const next = new RoutedC5Client(item.profile, item.routed!, this.identities.get(item.id)!);
+                next.lease = item.client?.lease ?? 0n; item.client = next;
               }
-              item.connected = true; item.error = null;
-              item.lastSeenAt = new Date(this.now()).toISOString(); return;
-            } catch (error) { client.close(); item.connected = false; item.error = errorMessage(error); lastError = error; }
+              await this.readInfo(item); item.error = null;
+              item.lastSeenAt = new Date(this.now()).toISOString();
+            }, { offline: true, background: true });
+            return;
           }
-          if (lastError !== undefined) throw lastError;
-          reject(503, 'device_offline', 'No matching C5 endpoint was available.');
-        }, { offline: true, background: true });
+          const candidates = [record.client?.host ?? record.profile.host, ...hints
+            .filter((hint) => hint.fingerprint === record.profile.fingerprint && hint.port === 443
+              && (!this.identities.has(record.id) || hint.identity === this.identities.get(record.id))).map((hint) => hint.host)]
+            .filter((host, index, all): host is string => validHost(host) && all.indexOf(host) === index).slice(0, 3);
+          if (!candidates.length) { record.connected = false; record.error = '未发现匹配设备；请确认热点以 Wi-Fi 6 工作。'; return; }
+          await this.run(id, async (item) => {
+            let lastError;
+            for (const host of candidates) {
+              let client = item.client;
+              if (!client || client.closed || client.host !== host) {
+                const lease = client?.lease ?? 0n; client?.close();
+                client = this.clientFactory({ ...item.profile, host }); client.lease = lease; item.client = client;
+              }
+              try {
+                await this.readInfo(item, client);
+                item.error = null;
+                item.lastSeenAt = new Date(this.now()).toISOString(); return;
+              } catch (error) {
+                client.close(); item.connected = false; item.error = errorMessage(error); lastError = error;
+                if (this.closed) throw error;
+              }
+            }
+            if (lastError !== undefined) throw lastError;
+            reject(503, 'device_offline', 'No matching C5 endpoint was available.');
+          }, { offline: true, background: true });
+        } finally {
+          if (record.connected) this.recovery.delete(id);
+          else if (!this.closed) {
+            const failures = Math.min((this.recovery.get(id)?.failures ?? 0) + 1, 3);
+            this.recovery.set(id, { failures, nextAt: this.now() + 15000 * 2 ** (failures - 1) });
+          }
+        }
       }));
       return this.list();
     })().finally(() => { this.refreshing = null; });
@@ -680,12 +858,20 @@ export class C5Registry {
     }
     return session;
   }
-  async renewOwned(record: C5DeviceRecord, sessionId: string, transport?: C5RpcTransport): Promise<C5Session> {
+  private async keepLease(record: C5DeviceRecord, sessionId: string, transport?: C5RpcTransport, signal?: AbortSignal): Promise<C5Session> {
     const session = this.owner(record, sessionId);
-    if (transport) {
+    const client = this.client(record);
+    const rpc = transport ?? (client instanceof RoutedC5Client ? client.rpc.bind(client) : undefined);
+    if (rpc) {
       const payload = Buffer.alloc(4); payload.writeUInt32LE(SESSION_TTL_MS);
-      await this.probe(record, async () => { await transport(OP.RENEW, payload, this.client(record).lease); });
-    } else await this.probe(record, () => this.client(record).renew(SESSION_TTL_MS));
+      await this.probe(record, async () => { await rpc(OP.RENEW, payload, client.lease, signal); });
+    } else await this.probe(record, () => client.renew(SESSION_TTL_MS));
+    this.owner(record, sessionId);
+    this.leaseRenewedAt.set(record.id, { sessionId, at: this.now() });
+    return session;
+  }
+  async renewOwned(record: C5DeviceRecord, sessionId: string, transport?: C5RpcTransport): Promise<C5Session> {
+    const session = await this.keepLease(record, sessionId, transport);
     session.deadline = this.now() + SESSION_TTL_MS;
     return { ...session };
   }
@@ -694,12 +880,13 @@ export class C5Registry {
       if (record.session) reject(409, 'session_busy', 'C5 already has an active session.');
       await this.client(record).acquire(SESSION_TTL_MS);
       record.session = { id: randomUUID(), deviceId: id, deadline: this.now() + SESSION_TTL_MS };
+      this.leaseRenewedAt.set(id, { sessionId: record.session.id, at: this.now() });
       return { ...record.session };
     });
   }
   session(id: string, sessionId: string): C5Session { const record = this.record(id); return { ...this.owner(record, sessionId) }; }
   async renew(id: string, sessionId: string): Promise<C5Session> {
-    return this.run(id, (record) => this.renewOwned(record, sessionId));
+    return this.run(id, (record) => this.renewOwned(record, sessionId), { wait: true });
   }
   async release(id: string, sessionId: string): Promise<{ released: true }> {
     return this.run(id, async (record) => {
@@ -713,10 +900,38 @@ export class C5Registry {
       if (record.adapter && record.adapter !== adapter && !new Set<number>([OP.OTA_STATUS, OP.CONFIG, OP.WIFI_SCAN]).has(op)) {
         reject(409, 'adapter_active', 'Stop the active adapter before changing device resources.');
       }
+      const renewed = this.leaseRenewedAt.get(id);
+      if (!renewed || renewed.sessionId !== sessionId || this.now() - renewed.at >= LEASE_RENEW_INTERVAL_MS) {
+        await this.keepLease(record, sessionId, transport, adapter?.controller.signal);
+      }
+      this.owner(record, sessionId);
+      if (adapter?.controller.signal.aborted) throw adapter.controller.signal.reason ?? new ControlError(409, 'adapter_stopped', 'The C5 adapter was stopped.');
       const client = this.client(record);
       const signal = adapter?.controller.signal;
       const data = transport ? await transport(op, payload, client.lease, signal)
         : client instanceof RoutedC5Client ? await client.rpc(op, payload, client.lease, signal) : await client.rpc(op, payload);
+      if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
+      switch (op) {
+        case OP.CONFIG: decodeC5Pins(data); break;
+        case OP.PINS:
+        case OP.BOOT_CONFIRM:
+        case OP.REBOOT:
+        case OP.OTA_ABORT:
+        case OP.OTA_ACTIVATE:
+          if (data.length !== 0) throw new Error('Invalid C5 acknowledgement.');
+          break;
+        case OP.DAP:
+          if (data.length < 1 || data.length > 1024) throw new Error('Invalid C5 DAP response length.');
+          break;
+        case OP.BUS:
+          if (payload.length < 12 || data.length > payload.readUInt16LE(6)) throw new Error('Invalid C5 bus response length.');
+          break;
+        case OP.TARGET_INFO: decodeTargetInfo(data); break;
+        case OP.TARGET_OTA_STATUS:
+        case OP.TARGET_OTA_ACTIVATE:
+        case OP.TARGET_OTA_ABORT:
+          decodeTargetOta(data); break;
+      }
       record.lastSeenAt = new Date(this.now()).toISOString();
       if (op === OP.OTA_STATUS) record.ota = decodeC5Ota(data);
       else if (op === OP.OTA_ABORT) record.ota = { jobId: '0', phase: 0, received: 0, checkpoint: 0, total: 0, pendingBoot: false };
@@ -724,45 +939,52 @@ export class C5Registry {
         record.ota = { ...record.ota, phase: 3, pendingBoot: false };
       }
       return data;
-    }, { wait });
+    }, { wait, signal: adapter?.controller.signal });
   }
   async status(id: string): Promise<{ info: C5DeviceInfo; ota: C5OtaState; pins: C5PinConfiguration[] }> {
     return this.run(id, async (record) => {
       const client = this.client(record);
-      record.info = await client.info();
-      record.ota = decodeC5Ota(await client.rpc(OP.OTA_STATUS, Buffer.alloc(0), 0n));
-      const data = await client.rpc(OP.CONFIG, Buffer.alloc(0), 0n);
-      if (data.length !== 48) throw new Error('Invalid C5 pin configuration.');
-      const pins: C5PinConfiguration[] = [];
-      for (let offset = 0; offset < 48; offset += 12) pins.push({ protocol: data[offset], count: data[offset + 1],
-        hz: data.readUInt32LE(offset + 4), pins: [0, 1, 2, 3].map((index) => data.readInt8(offset + 8 + index)) });
+      const info = await this.readInfo(record, client);
+      record.ota = decodeC5Ota(await this.client(record).rpc(OP.OTA_STATUS, Buffer.alloc(0), 0n));
+      if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
+      const data = await this.client(record).rpc(OP.CONFIG, Buffer.alloc(0), 0n);
+      const pins = decodeC5Pins(data);
       record.lastSeenAt = new Date(this.now()).toISOString();
-      return { info: record.info, ota: record.ota, pins };
-    });
+      return { info, ota: record.ota, pins };
+    }, { wait: true });
   }
   async maintain(): Promise<void> {
     if (this.closed) return;
-    await Promise.allSettled([...this.records].map(async ([id, record]) => {
-      if (record.busy) return;
-      if (!record.connected) {
-        if (record.session && record.session.deadline <= this.now()) { record.session = null; if (record.client) record.client.lease = 0n; }
-        return;
-      }
-      await this.run(id, async (item) => {
-        const client = this.client(item);
-        if (item.session) {
-          if (item.session.deadline <= this.now()) {
-            try { await client.release(); } finally { item.session = null; }
-          } else await client.renew(SESSION_TTL_MS);
+    if (this.maintaining) return this.maintaining;
+    this.maintaining = (async () => {
+      await Promise.allSettled([...this.records].map(async ([id, record]) => {
+        if (!record.connected) {
+          if (record.session && record.session.deadline <= this.now()) { record.session = null; if (record.client) record.client.lease = 0n; }
+          return;
         }
-        item.info = await client.info();
-        if (!item.ota || item.info.pendingBoot || item.ota.phase === 3) {
-          item.ota = decodeC5Ota(await client.rpc(OP.OTA_STATUS, Buffer.alloc(0), 0n));
-        }
-        item.lastSeenAt = new Date(this.now()).toISOString();
-      }, { background: true });
-    }));
-    if (!this.closed && this.now() - this.lastDiscovery >= 15000 && [...this.records.values()].some((record) => !record.connected)) await this.refresh();
+        await this.run(id, async (item) => {
+          const client = this.client(item);
+          if (item.session) {
+            if (item.session.deadline <= this.now()) {
+              try { await client.release(); } finally { item.session = null; }
+            } else await this.keepLease(item, item.session.id);
+          }
+          if (this.foregroundWaiting(id)) return;
+          const info = await this.readInfo(item, client);
+          item.lastSeenAt = new Date(this.now()).toISOString();
+          if (!this.foregroundWaiting(id) && (!item.ota || info.pendingBoot || item.ota.phase === 3)) {
+            item.ota = decodeC5Ota(await this.client(item).rpc(OP.OTA_STATUS, Buffer.alloc(0), 0n));
+          }
+        }, { background: true });
+      }));
+      if (!this.closed && this.now() - this.lastDiscovery >= 15000 && [...this.records.values()].some((record) => !record.connected)) await this.refresh(true);
+    })().finally(() => { this.maintaining = null; });
+    return this.maintaining;
   }
-  close(): void { this.closed = true; clearInterval(this.timer); for (const record of this.records.values()) record.client?.close(); }
+  close(): void {
+    this.closed = true; clearInterval(this.timer);
+    for (const queue of this.queues.values()) for (const operation of [...queue]) operation.fail(new ControlError(503, 'gateway_stopping', 'Gateway is stopping.'));
+    this.queues.clear();
+    for (const record of this.records.values()) { record.waiter = false; record.connected = false; record.client?.close(); }
+  }
 }

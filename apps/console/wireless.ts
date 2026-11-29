@@ -33,12 +33,15 @@ const storageKey = 'tetherbench.c5.sessions';
 const transportStorageKey = 'tetherbench.c5.transports';
 const details = new Map<string, C5Status>(), targetInfos = new Map<string, { protocol: 2 | 3; value: C5TargetInfo }>(), targetUpdates = new Map<string, C5TargetOta>(), drafts = new Map<string, Record<string, DraftValue>>(), outputs = new Map<string, string>();
 const sessionWarnings = new Set<string>();
-let devices: C5Device[] = [], sessions: Record<string, C5Session> = {}, transports: Record<string, C5Transport> = {}, p4: P4BridgeState | null = null, p4Error: string | null = null, activity: ActivityEntry[] = [], discoveryError: string | null = null, busy = false, refreshing = false;
+const operations = new Set<string>();
+const uploads = new Map<string, { message: string; progress: number }>();
+let devices: C5Device[] = [], sessions: Record<string, C5Session> = {}, transports: Record<string, C5Transport> = {}, p4: P4BridgeState | null = null, p4Error: string | null = null, activity: ActivityEntry[] = [], discoveryError: string | null = null, refreshing = false;
 let route: Route = parseRoute(location.hash);
 let gatewayOnline: boolean | null = null;
 let routeAnimation: Animation | null = null;
 const currentDeviceId = (): string => route.page === 'device' ? route.id : '';
 const currentDeviceView = (): DeviceView => route.page === 'device' ? route.view : 'overview';
+const isBusy = (id = currentDeviceId()): boolean => operations.has('') || (id ? operations.has(id) : operations.size > 0);
 try {
   const value: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? '{}');
   if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -99,7 +102,11 @@ async function api<T>(url: string, method = 'GET', body?: unknown, timeout = 150
   const mutating = ['POST', 'PUT', 'DELETE'].includes(method.toUpperCase());
   const headers: Record<string, string> = body === undefined ? {} : { 'Content-Type': 'application/json' };
   const devicePath = url.match(/^\/api\/v1\/c5\/([^/]+)(?:\/|$)/);
-  if (devicePath) headers['X-TetherBench-Transport'] = transportFor(decodeURIComponent(devicePath[1]));
+  if (devicePath) {
+    const id = decodeURIComponent(devicePath[1]);
+    headers['X-TetherBench-Transport'] = transportFor(id);
+    if (sessions[id]) headers['X-TetherBench-Session'] = sessions[id].id;
+  }
   let response: Response;
   try {
     response = await fetch(url, { method, signal: AbortSignal.timeout(timeout), headers, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -127,12 +134,13 @@ async function api<T>(url: string, method = 'GET', body?: unknown, timeout = 150
   }
   return raw as T;
 }
-function sessionButtons(device: C5Device): string { return (sessions[device.id] ? button('release', '释放会话', busy, `data-id="${escape(device.id)}"`) : button('acquire', device.sessionActive ? '已被占用' : '获取控制权', busy || !device.connected || device.sessionActive, `data-id="${escape(device.id)}"`)) + button('discover', refreshing ? '正在重新连接…' : '重新发现', busy || refreshing, `data-id="${escape(device.id)}"`); }
+function sessionButtons(device: C5Device): string { return (sessions[device.id] ? button('release', '释放会话', isBusy(device.id), `data-id="${escape(device.id)}"`) : button('acquire', device.sessionActive ? '已被占用' : '获取控制权', isBusy(device.id) || !device.connected || device.sessionActive, `data-id="${escape(device.id)}"`)) + button('discover', refreshing ? '正在重新连接…' : '重新发现', isBusy('') || refreshing, `data-id="${escape(device.id)}"`); }
 function transportControl(device: C5Device): string {
   const value = transportFor(device.id);
-  return `<label class="route-select">C5 数据路径<select name="c5-transport" data-transport-id="${escape(device.id)}"><option value="wifi" ${value === 'wifi' ? 'selected' : ''}>Gateway → C5 Wi-Fi</option><option value="p4-peer" ${value === 'p4-peer' ? 'selected' : ''}>P4 业务 USB → AP C5 → 从机 C5</option><option value="p4-local" ${value === 'p4-local' ? 'selected' : ''}>P4 业务 USB → AP C5</option></select></label>`;
+  return `<label class="route-select">C5 数据路径<select name="c5-transport" data-transport-id="${escape(device.id)}" ${isBusy(device.id) ? 'disabled' : ''}><option value="wifi" ${value === 'wifi' ? 'selected' : ''}>Gateway → C5 Wi-Fi</option><option value="p4-peer" ${value === 'p4-peer' ? 'selected' : ''}>P4 业务 USB → AP C5 → 从机 C5</option><option value="p4-local" ${value === 'p4-local' ? 'selected' : ''}>P4 业务 USB → AP C5</option></select></label>`;
 }
 function p4Panel(): string {
+  const busy = isBusy('');
   const state = p4, ports = state?.ports ?? [], routeValue = drafts.get(JSON.stringify(route))?.['p4-port'];
   const selectedPath = typeof routeValue === 'string' ? routeValue : '';
   const speed = state?.port?.usbSpeed === 'not-reported' ? 'USB 速度未报告' : state?.port?.usbSpeed ?? '—';
@@ -144,7 +152,7 @@ function p4Panel(): string {
   return `<section class="control-panel p4-panel"><div class="p4-heading"><div><h3>P4 数据桥</h3><p>HS USB 承载 DAP 与协议数据；FS USB 仅用于 P4 烧录和板级调试。端口列表不推断 USB 速度。</p></div><span class="badge ${state?.linkState === 'ready' ? 'online' : ''}">${state?.portOpen ? state.linkState === 'ready' ? 'AP 链路已验证' : state.linkState === 'offline' ? 'AP 链路离线' : '已连接，待验证' : '未连接'}</span></div><div class="p4-facts">${facts([['已选端口', state?.port?.path], ['接口用途', state?.port?.purpose], ['USB 速度', speed], ['AP/C5 链路', apLink]])}</div><div class="p4-controls">${select}<div class="form-actions">${controls}${button('p4-refresh', '刷新端口与状态', busy)}</div></div>${p4Error ? `<p class="inline-message error">${escape(p4Error)}</p>` : ''}${state?.truncated ? '<p class="inline-message">串口列表已截断，请先关闭无关设备再刷新。</p>' : ''}</section>`;
 }
 function saveDraft(): void {
-  const values: Record<string, DraftValue> = {}; for (const field of root.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input[name],select[name],textarea[name]')) values[field.name] = field.tagName === 'INPUT' && (field as HTMLInputElement).type === 'file' ? (field as HTMLInputElement).files : field.value;
+  const values: Record<string, DraftValue> = {}; for (const field of root.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input[name],select[name],textarea[name]')) if (field.name !== 'c5-transport') values[field.name] = field.tagName === 'INPUT' && (field as HTMLInputElement).type === 'file' ? (field as HTMLInputElement).files : field.value;
   drafts.set(JSON.stringify(route), values);
 }
 function focusState(): FocusState | null {
@@ -163,6 +171,7 @@ function restoreFocus(state: FocusState | null): void {
   if (state.start !== null && state.end !== null && (field.tagName === 'INPUT' || field.tagName === 'TEXTAREA')) (field as HTMLInputElement | HTMLTextAreaElement).setSelectionRange(state.start, state.end);
 }
 function render(): void {
+  const busy = isBusy();
   const focus = focusState();
   const expanded = new Set([...root.querySelectorAll<HTMLElement>('details[open] summary[data-focus]')].map((item) => item.dataset.focus ?? ''));
   requiredElement<HTMLElement>('wireless-view').hidden = route.page === 'simulation';
@@ -195,7 +204,7 @@ function render(): void {
   } else if (route.page === 'device') renderDevice();
   else root.innerHTML = heading('页面不存在', '地址无效或该功能未定义。') + '<a href="#/devices">返回设备管理</a>';
   const saved = drafts.get(JSON.stringify(route)); if (saved) for (const field of root.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input[name],select[name],textarea[name]')) {
-    if (!Object.hasOwn(saved, field.name)) continue;
+    if (field.name === 'c5-transport' || !Object.hasOwn(saved, field.name)) continue;
     const value = saved[field.name];
     if (field.tagName === 'INPUT' && (field as HTMLInputElement).type === 'file') { if (value && typeof value === 'object') (field as HTMLInputElement).files = value as FileList; }
     else if (typeof value === 'string') field.value = value;
@@ -204,6 +213,7 @@ function render(): void {
   restoreFocus(focus);
 }
 function renderDevice(): void {
+  const busy = isBusy();
   const deviceRoute = route;
   if (deviceRoute.page !== 'device') return;
   const device = selected(); if (!device) { root.innerHTML = heading('设备未配置', '该设备不在 Gateway 的本机配置中。') + '<a href="#/devices">返回设备管理</a>'; return; }
@@ -226,10 +236,10 @@ function renderDevice(): void {
     content = '<div class="panel-grid">' + panel('调试与 USB 适配器', '<p>OpenOCD 与 pyOCD 复用 CMSIS-DAP TCP。虚拟 USB 通过本机 USB/IP 客户端挂载；需要驱动和实际枚举验证。每个设备独占一个适配器。</p><div class="control-form"><label>接入方式<select name="adapter-type"><option value="openocd">OpenOCD / pyOCD TCP</option><option value="usb-dap">CMSIS-DAP v2 虚拟 USB</option><option value="usb-uart">UART CDC ACM 虚拟串口</option><option value="usb-spi">SPI USB 厂商事务</option><option value="usb-i2c">I2C USB 厂商事务</option></select></label></div><div class="form-actions">' + button('adapter-start', '启动适配器', locked) + button('adapter-stop', '停止适配器', locked) + '</div><pre class="code-output">' + escape(outputs.get(device.id + ':adapter') ?? '尚未启动适配器。') + '</pre>')
       + panel('CMSIS-DAP 命令', '<p>每条最多 1024 B。默认 00 F0 查询能力；目标访问前需配置 SWD 引脚。</p><form class="control-form" data-form="dap"><fieldset ' + (locked ? 'disabled' : '') + '><label>CMSIS-DAP 请求<textarea name="dap-data" rows="4" maxlength="4096">00 f0</textarea></label><button class="button button-primary" type="submit">' + icon('arrow') + '发送命令</button></fieldset></form><pre class="code-output" role="status">' + escape(outputs.get(device.id + ':dap') ?? '尚未发送命令。') + '</pre>') + '</div>';
   } else if (deviceRoute.view === 'ota') {
-    content = '<div class="panel-grid">' + panel('签名镜像上传', '<p>选择 176 B manifest 与对应的 .bin。设备验证签名与完整镜像，并按设备检查点续传。上传成功后单独激活。</p><form class="control-form" data-form="ota"><fieldset ' + (locked ? 'disabled' : '') + '><label>签名 manifest<input type="file" name="manifest" required></label><label>C5 固件<input type="file" name="image" accept=".bin" required></label><button class="button button-primary" type="submit">上传并校验</button></fieldset></form><p id="upload-state" role="status">等待文件。</p><progress class="control-progress" id="upload-progress" max="100" value="0" aria-label="传输进度"></progress>')
+    content = '<div class="panel-grid">' + panel('签名镜像上传', '<p>选择 176 B manifest 与对应的 .bin。设备验证签名与完整镜像，并按设备检查点续传。上传成功后单独激活。</p><form class="control-form" data-form="ota"><fieldset ' + (locked ? 'disabled' : '') + '><label>签名 manifest<input type="file" name="manifest" required></label><label>C5 固件<input type="file" name="image" accept=".bin" required></label><button class="button button-primary" type="submit">上传并校验</button></fieldset></form><p id="upload-state" role="status">' + escape(uploads.get(device.id + ':ota')?.message ?? '等待文件。') + '</p><progress class="control-progress" id="upload-progress" max="100" value="' + (uploads.get(device.id + ':ota')?.progress ?? 0) + '" aria-label="传输进度"></progress>')
       + panel('设备更新状态', facts([['任务', ota?.jobId], ['阶段', OTA_PHASES.at(ota?.phase ?? -1) ?? '尚未读取'], ['已接收', ota ? `${ota.received} / ${ota.total} B` : null], ['持久化检查点', ota ? ota.checkpoint + ' B' : null], ['启动待确认', ota?.pendingBoot ? '是' : '否']]) + '<div class="form-actions">' + button('status', '读取状态', busy || !device.connected) + button('ota/activate', '激活并重启', locked || ota?.phase !== 2) + button('ota/abort', '中止更新', locked || !ota?.jobId || ota.jobId === '0' || ota.phase === 3) + button('boot-confirm', '确认本次启动', locked || !info?.pendingBoot) + '</div><p>新镜像需在 45 秒内通过认证并确认启动，否则设备回滚。不要将外部 MCU 镜像发送到 C5 自身更新槽。</p>') + '</div>';
     content += '<div class="panel-grid">'
-      + panel('UART / SPI 目标 MCU 更新', '<p>先配置 UART 或 SPI 引脚，再读取目标能力。上传单个签名包：184 B manifest 紧接目标镜像。C5 与目标更新代理分别验证签名；目标端负责试启动确认和回滚。目标板尚未完成硬件验收。</p><form class="control-form" data-form="target-ota"><fieldset ' + (locked ? 'disabled' : '') + '><label>目标链路<select name="target-protocol"><option value="2" ' + (targetProtocolChoice === 2 ? 'selected' : '') + '>UART</option><option value="3" ' + (targetProtocolChoice === 3 ? 'selected' : '') + '>SPI</option></select></label><label>完整签名包<input type="file" name="target-package" accept=".tbmcu,.bin,application/octet-stream" required></label><button class="button button-primary" type="submit">上传并校验目标镜像</button></fieldset></form><p id="target-upload-state" role="status">请读取目标能力，并确认链路和板卡。</p><progress class="control-progress" id="target-upload-progress" max="100" value="0" aria-label="目标 MCU 固件传输进度"></progress><div class="form-actions">' + button('target-ota/info', '读取目标能力', locked) + button('target-ota/status', '读取目标状态', locked) + '</div>')
+      + panel('UART / SPI 目标 MCU 更新', '<p>先配置 UART 或 SPI 引脚，再读取目标能力。上传单个签名包：184 B manifest 紧接目标镜像。C5 与目标更新代理分别验证签名；目标端负责试启动确认和回滚。目标板尚未完成硬件验收。</p><form class="control-form" data-form="target-ota"><fieldset ' + (locked ? 'disabled' : '') + '><label>目标链路<select name="target-protocol"><option value="2" ' + (targetProtocolChoice === 2 ? 'selected' : '') + '>UART</option><option value="3" ' + (targetProtocolChoice === 3 ? 'selected' : '') + '>SPI</option></select></label><label>完整签名包<input type="file" name="target-package" accept=".tbmcu,.bin,application/octet-stream" required></label><button class="button button-primary" type="submit">上传并校验目标镜像</button></fieldset></form><p id="target-upload-state" role="status">' + escape(uploads.get(device.id + ':target-ota')?.message ?? '请读取目标能力，并确认链路和板卡。') + '</p><progress class="control-progress" id="target-upload-progress" max="100" value="' + (uploads.get(device.id + ':target-ota')?.progress ?? 0) + '" aria-label="目标 MCU 固件传输进度"></progress><div class="form-actions">' + button('target-ota/info', '读取目标能力', locked) + button('target-ota/status', '读取目标状态', locked) + '</div>')
       + panel('目标更新状态与恢复', facts([['链路', targetInfo ? targetInfo.protocol === 2 ? 'UART' : 'SPI' : null], ['板卡', targetInfo?.value.boardId], ['Bootloader', targetInfo?.value.bootloaderVersion], ['能力位', targetInfo ? '0x' + targetInfo.value.capabilities.toString(16).padStart(2, '0') : null], ['单槽容量', targetInfo ? targetInfo.value.maxImageLength + ' B' : null], ['最大数据块', targetInfo ? targetInfo.value.maxChunk + ' B' : null], ['任务', target?.jobId], ['阶段', target ? TARGET_OTA_PHASES.at(target.phase) ?? '未知阶段' : '尚未读取'], ['已接收 / 总长', target ? target.received + ' / ' + target.total + ' B' : null], ['持久检查点', target ? target.checkpoint + ' B' : null], ['目标回滚序号', target?.rollbackIndex ?? targetInfo?.value.rollbackIndex], ['当前目标版本', target?.activeVersion ?? targetInfo?.value.activeVersion], ['启动结果', target ? TARGET_BOOT_RESULTS.at(target.bootResult) ?? '未知' : null]]) + '<div class="form-actions">' + button('target-ota/activate', '激活目标镜像', locked || target?.phase !== 2) + button('target-ota/abort', '中止目标更新', locked || !target || ![1, 2].includes(target.phase)) + '</div><p>激活只重启外部 MCU，不重启 C5。请求结果未知时先读目标状态，再决定是否重试。</p>')
       + '</div>';
   } else if (deviceRoute.view === 'wifi') {
@@ -255,26 +265,40 @@ async function refresh({ discover = false, paint = true } = {}) {
     const value = await api<C5DeviceList>('/api/v1/c5' + (discover ? '/discover' : ''), discover ? 'POST' : 'GET'); devices = value.devices; discoveryError = value.discoveryError; gatewayOnline = true;
     try { await refreshP4(); } catch (error: unknown) { p4 = null; p4Error = error instanceof Error ? error.message : String(error); }
     if (p4?.linkState === 'ready') {
-      let routed = false;
-      for (const device of devices) if (transportFor(device.id) !== 'wifi' && (discover || !device.connected)) {
-        routed = true;
+      const routed = devices.filter((device) => !operations.has(device.id) && transportFor(device.id) !== 'wifi' && (discover || !device.connected));
+      await Promise.allSettled(routed.map(async (device) => {
         try { await api(path(device.id, '/refresh'), 'POST'); }
         catch (error: unknown) { report(error instanceof Error ? error.message : String(error), true); }
-      }
-      if (routed) devices = (await api<C5DeviceList>('/api/v1/c5')).devices;
+      }));
+      if (routed.length) devices = (await api<C5DeviceList>('/api/v1/c5')).devices;
     }
-    for (const [id, session] of Object.entries(sessions)) if (!devices.some((d) => d.id === id) || !session || session.deadline <= Date.now()) delete sessions[id];
+    for (const [id, session] of Object.entries(sessions)) if (!devices.some((d) => d.id === id) || !session || (session.deadline <= Date.now() && !isBusy(id))) delete sessions[id];
     remember();
   } catch (error) {
     gatewayOnline = false;
     if (paint) { saveDraft(); render(); }
     throw error;
   } finally { refreshing = false; }
-  if (paint && !busy) render();
+  if (paint && !isBusy()) { saveDraft(); render(); }
 }
-async function mutate(work: () => Promise<void>): Promise<void> {
-  if (busy) return; const focus = focusState(), hash = location.hash; saveDraft(); busy = true; render();
-  try { await work(); await refresh({ paint: false }); } catch (caught: unknown) { const error = caught as GatewayError; if (error.code === 'session_expired' || error.code === 'probe_4') { const id = currentDeviceId(); if (id) delete sessions[id]; remember(); } report(caught instanceof Error ? caught.message : String(caught), true); } finally { busy = false; render(); if (location.hash === hash) restoreFocus(focus); }
+async function mutate(work: () => Promise<void>, ids = [currentDeviceId()]): Promise<void> {
+  if (ids.some((id) => isBusy(id))) return;
+  const focus = focusState(), hash = location.hash, session = sessions[ids[0]];
+  saveDraft(); for (const id of ids) operations.add(id); render();
+  try {
+    await work();
+    const id = ids[0];
+    if (session && sessions[id] === session && session.deadline - Date.now() < 20000) sessions[id] = await api<C5Session>(path(id, '/session/' + encodeURIComponent(session.id) + '/renew'), 'POST');
+    await refresh({ paint: false });
+  }
+  catch (caught: unknown) {
+    if (ids.length === 1 && isInvalidSession(caught) && sessions[ids[0]] === session) { delete sessions[ids[0]]; remember(); }
+    report(errorText(caught), true);
+  } finally {
+    for (const id of ids) operations.delete(id);
+    if (location.hash !== hash) saveDraft();
+    render(); if (location.hash === hash) restoreFocus(focus);
+  }
 }
 async function command<T = C5Exchange>(id: string, action: string, body: Record<string, unknown> = {}): Promise<T> { return api<T>(path(id, '/' + action), 'POST', { sessionId: sessions[id]?.id, transport: transportFor(id), ...body }); }
 function output(id: string, type: string, value: C5Exchange): void { outputs.set(id + ':' + type, `${value.data || '(空响应)'} · ${value.byteLength} B · ${value.transactionMs} ms`); }
@@ -283,6 +307,7 @@ root.addEventListener('click', (event) => {
   const target = origin.closest<HTMLButtonElement>('button[data-action]'); if (!target || target.disabled) return;
   const action = target.dataset.action; if (!action) return;
   const id = target.dataset.id ?? currentDeviceId();
+  const draftKey = JSON.stringify(route);
   return mutate(async () => {
     if (action === 'discover') { await refresh({ discover: true, paint: false }); report('设备发现完成。'); return; }
     if (action === 'p4-refresh') { await refreshP4(); report('P4 端口与链路状态已刷新。'); return; }
@@ -296,8 +321,8 @@ root.addEventListener('click', (event) => {
     if (action === 'clear') { activity = []; return; }
     if (action === 'acquire') { sessions[id] = await api<C5Session>(path(id, '/session'), 'POST'); remember(); report('已获取设备会话。'); return; }
     if (action === 'release') { await api(path(id, '/session/' + encodeURIComponent(sessions[id].id)), 'DELETE'); delete sessions[id]; remember(); report('会话已释放。'); return; }
-    if (action === 'status') { await readStatus(id); drafts.delete(JSON.stringify(route)); report('设备状态已更新。'); return; }
-    if (action === 'disable') { await api(path(id, '/pins'), 'PUT', { sessionId: sessions[id]?.id, transport: transportFor(id), protocol: Number(target.dataset.protocol), hz: 0, pins: [] }); await readStatus(id); drafts.delete(JSON.stringify(route)); report('协议引脚已释放。'); return; }
+    if (action === 'status') { await readStatus(id); drafts.delete(draftKey); report('设备状态已更新。'); return; }
+    if (action === 'disable') { await api(path(id, '/pins'), 'PUT', { sessionId: sessions[id]?.id, transport: transportFor(id), protocol: Number(target.dataset.protocol), hz: 0, pins: [] }); await readStatus(id); drafts.delete(draftKey); report('协议引脚已释放。'); return; }
     if (action.startsWith('adapter-')) {
       if (action === 'adapter-start') { const value = await command<C5Adapter>(id, 'adapters', { type: drafts.get(JSON.stringify(route))?.['adapter-type'] ?? 'openocd' }); outputs.set(id + ':adapter', value.configuration); report('本机适配器已启动。'); }
       else { await command(id, 'adapters/stop'); outputs.delete(id + ':adapter'); report('适配器已停止。'); } return;
@@ -324,7 +349,7 @@ root.addEventListener('click', (event) => {
     else if (action === 'reboot' || action === 'ota/activate') { delete sessions[id]; details.delete(id); remember(); report('设备正在重启，请重新发现后获取会话。'); }
     else if (action === 'ota/abort') { cacheOta(id, { jobId: '0', phase: 0, received: 0, checkpoint: 0, total: 0, pendingBoot: false }); await readStatus(id); report('更新任务已中止。'); }
     else { await readStatus(id); report('操作已完成。'); }
-  });
+  }, [action === 'discover' || action === 'clear' || action.startsWith('p4-') ? '' : id]);
 });
 root.addEventListener('change', (event) => {
   const origin = event.target; if (!(origin instanceof Element)) return;
@@ -332,11 +357,14 @@ root.addEventListener('change', (event) => {
   if (!select) return;
   const id = select.dataset.transportId, value = select.value;
   if (!id || !['wifi', 'p4-local', 'p4-peer'].includes(value)) return;
-  transports[id] = value as C5Transport; rememberTransports();
+  if (isBusy(id)) { select.value = transportFor(id); return; }
   return mutate(async () => {
-    await api(path(id, '/refresh'), 'POST');
+    const previous = transportFor(id);
+    transports[id] = value as C5Transport;
+    try { await api(path(id, '/refresh'), 'POST'); rememberTransports(); }
+    catch (error) { transports[id] = previous; throw error; }
     report(value === 'wifi' ? 'C5 命令将通过 Gateway Wi-Fi 直连。' : 'C5 命令将通过已连接并验证的 P4 TBLK 链路发送。');
-  });
+  }, [id]);
 });
 function decodeScan(hex: string): C5ScanResult[] {
   const bytes = Uint8Array.from(hex.match(/../g) ?? [], (pair) => parseInt(pair, 16)), view = new DataView(bytes.buffer);
@@ -351,11 +379,20 @@ function upload<T>(id: string, endpoint: 'ota' | 'target-ota', body: Blob, proto
     xhr.setRequestHeader('X-TetherBench-Transport', transportFor(id));
     if (protocol !== undefined) xhr.setRequestHeader('X-TetherBench-Protocol', protocol === 2 ? 'uart' : 'spi');
     const target = endpoint === 'target-ota';
-    const state = () => document.getElementById(target ? 'target-upload-state' : 'upload-state');
-    xhr.upload.onprogress = (event) => { const progress = document.getElementById(target ? 'target-upload-progress' : 'upload-progress'), state = document.getElementById(target ? 'target-upload-state' : 'upload-state'); if (progress?.tagName === 'PROGRESS' && event.lengthComputable) (progress as HTMLProgressElement).value = event.loaded / event.total * 100; if (state) state.textContent = event.loaded + ' B 已交给 Gateway，仍待设备校验。'; };
+    const key = id + ':' + endpoint;
+    const update = (message: string, progress = uploads.get(key)?.progress ?? 0) => {
+      uploads.set(key, { message, progress });
+      if (currentDeviceId() !== id || currentDeviceView() !== 'ota') return;
+      const state = document.getElementById(target ? 'target-upload-state' : 'upload-state');
+      const bar = document.getElementById(target ? 'target-upload-progress' : 'upload-progress');
+      if (state) state.textContent = message;
+      if (bar?.tagName === 'PROGRESS') (bar as HTMLProgressElement).value = progress;
+    };
+    update('正在上传，等待设备校验。', 0);
+    xhr.upload.onprogress = (event) => update(event.loaded + ' B 已交给 Gateway，仍待设备校验。', event.lengthComputable && event.total > 0 ? event.loaded / event.total * 100 : 0);
     const recovery = target ? '请先读取目标 OTA 状态，再以相同签名包重试；C5 会从目标持久化检查点恢复。' : '请先读取设备 OTA 状态，再重新选择相同 manifest 和镜像；C5 会按已保存检查点续传。不要自动重放其他协议事务。';
-    xhr.onerror = () => { const message = 'OTA 连接中断，设备接收结果未知。' + recovery; const output = state(); if (output) output.textContent = message; reject(new Error(message)); };
-    xhr.ontimeout = () => { const message = 'OTA 上传超时，设备接收结果未知。' + recovery; const output = state(); if (output) output.textContent = message; reject(new Error(message)); };
+    xhr.onerror = () => { const message = 'OTA 连接中断，设备接收结果未知。' + recovery; update(message); reject(new Error(message)); };
+    xhr.ontimeout = () => { const message = 'OTA 上传超时，设备接收结果未知。' + recovery; update(message); reject(new Error(message)); };
     xhr.onload = () => {
       try {
         const raw: unknown = JSON.parse(xhr.responseText);
@@ -365,8 +402,9 @@ function upload<T>(id: string, endpoint: 'ota' | 'target-ota', body: Blob, proto
           throw new Error((typeof apiError.message === 'string' ? apiError.message : 'OTA 请求失败（HTTP ' + xhr.status + '）。') + ' ' + recovery);
         }
         if (!raw || typeof raw !== 'object') throw new Error('Gateway 返回了无效的 OTA 状态。' + recovery);
+        update('设备校验已完成，请读取更新状态。', 100);
         resolve(raw as T);
-      } catch (error) { const output = state(); if (output) output.textContent = errorText(error); reject(error); }
+      } catch (error) { update(errorText(error)); reject(error); }
     };
     xhr.send(body);
   });
@@ -376,6 +414,7 @@ root.addEventListener('submit', (event) => {
   const form = origin.closest<HTMLFormElement>('form[data-form]'); if (!form) return;
   event.preventDefault(); const data = new FormData(form), id = currentDeviceId(), type = form.dataset.form;
   if (!id || !type) return;
+  const draftKey = JSON.stringify(route);
   return mutate(async () => {
     if (type === 'pins') {
       const rawProtocol = Number(form.dataset.protocol);
@@ -384,18 +423,18 @@ root.addEventListener('submit', (event) => {
       if (!device?.info) throw new Error('设备状态未就绪，请先读取状态。');
       const spec = PROTOCOLS[protocol];
       const value = pinSelection(protocol, spec.roles.map((_, index) => data.get(`pin-${protocol}-${index}`)), Number(data.get(`hz-${protocol}`)), device.info.allowedPins);
-      await api(path(id, '/pins'), 'PUT', { sessionId: sessions[id]?.id, transport: transportFor(id), ...value }); await readStatus(id); drafts.delete(JSON.stringify(route)); report('引脚配置已应用。');
+      await api(path(id, '/pins'), 'PUT', { sessionId: sessions[id]?.id, transport: transportFor(id), ...value }); await readStatus(id); drafts.delete(draftKey); report('引脚配置已应用。');
     } else if (type === 'bus') { const protocol = Number(data.get('protocol')); output(id, type, await command(id, 'bus', { protocol, data: hexText(data.get('data')), address: protocol === 4 ? Number(data.get('address')) : 0, receive: Number(data.get('receive')), timeoutMs: Number(data.get('timeoutMs')) })); report('协议事务已完成。'); }
     else if (type === 'dap') { output(id, type, await command(id, 'dap', { data: hexText(data.get('dap-data')) })); report('CMSIS-DAP 响应已收到。'); }
     else if (type === 'ota') { const manifest = data.get('manifest'), image = data.get('image'); if (!(manifest instanceof File) || !(image instanceof File)) throw new Error('请选择签名 manifest 和 C5 固件镜像。'); if (manifest.size !== 176 || image.size < 288 || image.size > 0x1e0000) throw new Error('manifest 必须为 176 B，镜像须符合 C5 分区大小。'); cacheOta(id, await upload<C5Ota>(id, 'ota', new Blob([manifest, image]))); await readStatus(id); report('镜像已由设备校验，可以单独激活。'); }
     else if (type === 'target-ota') { const image = data.get('target-package'), protocol = targetProtocol(data.get('target-protocol')); if (!(image instanceof File)) throw new Error('请选择完整的目标 MCU 签名包。'); if (image.size < 185 || image.size > 184 + 0x1e0000) throw new Error('目标包必须包含 184 B manifest 和有效镜像，且不能超过支持的传输大小。'); cacheTarget(id, await upload<C5TargetOta>(id, 'target-ota', image, protocol)); report('目标镜像校验完成；激活仍需单独执行。'); }
     else if (type === 'band') {
       const peerId = data.get('peerId');
-      const result = await api<C5BandResult>(path(id, '/wifi/negotiate'), 'POST', { sessionId: sessions[id]?.id, peerId }, 60000);
+      const result = await api<C5BandResult>(path(id, '/wifi/negotiate'), 'POST', { sessionId: sessions[id]?.id, peerId, peerSessionId: typeof peerId === 'string' ? sessions[peerId]?.id : undefined }, 60000);
       outputs.set(id + ':band', '信道 ' + result.channel + ' · 当前 ' + result.score.current + ' → 候选 ' + result.score.candidate + ' · 双端五样本已确认');
       report('两台 C5 已确认切换到共同信道。');
     }
-  });
+  }, type === 'band' && typeof data.get('peerId') === 'string' ? [id, String(data.get('peerId'))] : [id]);
 });
 async function navigate(): Promise<void> {
   saveDraft(); route = parseRoute(location.hash); render();
@@ -404,32 +443,38 @@ async function navigate(): Promise<void> {
   routeAnimation?.cancel();
   const activeView = requiredElement<HTMLElement>(route.page === 'simulation' ? 'prototype-view' : 'wireless-view');
   routeAnimation = matchMedia('(prefers-reduced-motion: reduce)').matches ? null : activeView.animate?.([{ opacity: 0, transform: 'translate3d(0, 8px, 0) scale(.995)' }, { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }], { duration: 240, easing: 'cubic-bezier(.22, 1, .36, 1)' }) ?? null;
-  if (route.page === 'device' && selected()?.connected && !busy) { const hash = location.hash; try { await readStatus(currentDeviceId()); if (location.hash === hash) render(); } catch (error: unknown) { report(error instanceof Error ? error.message : String(error), true); } }
+  if (route.page === 'device' && selected()?.connected && !isBusy()) { const hash = location.hash; try { await readStatus(currentDeviceId()); if (location.hash === hash) { saveDraft(); render(); } } catch (error: unknown) { report(error instanceof Error ? error.message : String(error), true); } }
 }
 addEventListener('hashchange', navigate);
 const skipLink = document.querySelector<HTMLAnchorElement>('.skip-link');
 skipLink?.addEventListener('click', (event) => { event.preventDefault(); requiredElement<HTMLElement>('main-content').focus(); });
 async function tick(): Promise<void> {
-  try { if (!busy) {
-    for (const [id, session] of Object.entries(sessions)) {
-      try { sessions[id] = await api<C5Session>(path(id, '/session/' + encodeURIComponent(session.id) + '/renew'), 'POST'); sessionWarnings.delete(id); }
+  try {
+    await Promise.allSettled(Object.entries(sessions).map(async ([id, session]) => {
+      if (isBusy(id)) return;
+      try {
+        const renewed = await api<C5Session>(path(id, '/session/' + encodeURIComponent(session.id) + '/renew'), 'POST');
+        if (sessions[id] === session) { sessions[id] = renewed; sessionWarnings.delete(id); }
+      }
       catch (caught: unknown) {
+        if (sessions[id] !== session) return;
         if (isInvalidSession(caught)) { delete sessions[id]; sessionWarnings.delete(id); }
         else if (!sessionWarnings.has(id)) { sessionWarnings.add(id); report('暂时无法续约 ' + id + ' 的会话；本机保留会话标识，并将在下一轮重试。' + errorText(caught), true); }
       }
-    }
+    }));
     remember(); await refresh({ paint: ['devices', 'sessions'].includes(route.page) });
-  } } catch (error: unknown) { report(error instanceof Error ? error.message : String(error), true); } finally { setTimeout(tick, 20000); }
+  } catch (error: unknown) { report(error instanceof Error ? error.message : String(error), true); } finally { setTimeout(tick, 20000); }
 }
 render();
 refresh().then(async () => {
-  for (const [id, session] of Object.entries(sessions)) {
-    try { sessions[id] = await api<C5Session>(path(id, '/session/' + encodeURIComponent(session.id))); }
+  await Promise.allSettled(Object.entries(sessions).map(async ([id, session]) => {
+    try { const saved = await api<C5Session>(path(id, '/session/' + encodeURIComponent(session.id))); if (sessions[id] === session) sessions[id] = saved; }
     catch (caught: unknown) {
+      if (sessions[id] !== session) return;
       if (isInvalidSession(caught)) delete sessions[id];
       else report('暂时无法验证 ' + id + ' 的已保存会话；已保留标识供后续续约。' + errorText(caught), true);
     }
-  }
+  }));
   remember(); await navigate();
 }).catch((error: unknown) => report(error instanceof Error ? error.message : String(error), true));
 setTimeout(tick, 20000);

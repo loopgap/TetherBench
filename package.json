@@ -7,6 +7,7 @@
   },
   "scripts": {
     "dev": "npm run build:web && node apps/gateway/server.ts",
+    "dev:web": "tsc -p tsconfig.web.json --watch --preserveWatchOutput",
     "simulate": "node apps/simulator/probe.ts",
     "typecheck": "tsc -p tsconfig.json",
     "build:web": "tsc -p tsconfig.web.json",

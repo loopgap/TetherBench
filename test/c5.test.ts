@@ -9,7 +9,7 @@ import type { Server } from 'node:http';
 import { test } from 'node:test';
 import { C5Client, OP, ProbeError, encodeFrame, decodeResponse } from '../firmware/probe-c5/tools/client.ts';
 import { C5Registry, verifyC5CertificateFingerprint } from '../apps/gateway/c5.ts';
-import type { C5ClientOptions, C5Profile } from '../apps/gateway/c5.ts';
+import type { C5ClientOptions, C5DeviceInfo, C5Profile } from '../apps/gateway/c5.ts';
 import { uploadC5, uploadTarget } from '../apps/gateway/c5-routes.ts';
 import { createGatewayServer } from '../apps/gateway/server.ts';
 import { P4Bridge } from '../apps/gateway/p4-bridge.ts';
@@ -19,6 +19,18 @@ function loopbackUrl(server: Server): string {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Expected an active TCP listener.');
   return `http://127.0.0.1:${address.port}`;
+}
+
+function deviceInfo(id: string, overrides: Partial<C5DeviceInfo> = {}): C5DeviceInfo {
+  return { id, board: 'esp32c5-n4', version: 'test', idf: '6.1.1', protocol: 1, maxPayload: 4096, dapPacket: 1024,
+    leaseActive: false, allowedPins: 0x1fffffff, freeHeap: 1000, minHeap: 900, otaAvailable: true, pendingBoot: false,
+    bandStage: 0, capabilities: [], ...overrides,
+    wifi: { ip: '192.168.4.2', ap: false, channel: 36, rssi: -40, phy: 6, he20: true, ...overrides.wifi } };
+}
+function emptyPins(): Buffer {
+  const pins = Buffer.alloc(48);
+  for (let index = 0; index < 4; index++) { pins[index * 12] = index + 1; pins.fill(0xff, index * 12 + 8, index * 12 + 12); }
+  return pins;
 }
 
 function fixtures() {
@@ -31,8 +43,8 @@ function fixtures() {
   const registry = new C5Registry(profiles, {
     now: () => clock, discovery: async () => [],
     clientFactory(options: C5ClientOptions) {
-      const client: Record<string, any> = { ...options, lease: 0n, pins: Buffer.alloc(48), received: 0, phase: 0, job: 0n, targetReceived: 0, targetCheckpoint: 0, targetTotal: 0, targetPhase: 0, targetJob: 0n, targetProtocol: 0, targetStatusProtocol: 0, targetImage: Buffer.alloc(0), targetWriteOffsets: [], targetOverreport: false, closed: false, malformedOta: false,
-        close() { this.closed = true; }, async info() { if (this.closed) throw new Error('client is closed'); if (this.fail) throw new Error('connection lost'); return { id: 'c5-00000000000' + options.id.slice(-1), board: 'esp32c5-n4', pendingBoot: Boolean(this.pendingBoot) }; },
+      const client: Record<string, any> = { ...options, lease: 0n, pins: emptyPins(), received: 0, phase: 0, job: 0n, targetReceived: 0, targetCheckpoint: 0, targetTotal: 0, targetPhase: 0, targetJob: 0n, targetProtocol: 0, targetStatusProtocol: 0, targetImage: Buffer.alloc(0), targetWriteOffsets: [], targetOverreport: false, closed: false, malformedOta: false,
+        close() { this.closed = true; }, async info() { if (this.closed) throw new Error('client is closed'); if (this.fail) throw new Error('connection lost'); return deviceInfo('c5-00000000000' + options.id.slice(-1), { pendingBoot: Boolean(this.pendingBoot) }); },
         async acquire(ttl = 30000) { this.acquireTtl = ttl; this.lease = 42n; }, async renew(ttl = 30000) { this.renewed = true; this.renewTtl = ttl; }, async release() { this.lease = 0n; },
         async rpc(op: number, data: Buffer = Buffer.alloc(0)) {
           if (op === OP.PINS) { data.copy(this.pins, (data[0] - 1) * 12); return Buffer.alloc(0); }
@@ -75,6 +87,7 @@ function fixtures() {
           if (new Set<number>([OP.OTA_BEGIN, OP.OTA_WRITE, OP.OTA_STATUS]).has(op)) {
             const state = Buffer.alloc(28); state.writeBigUInt64LE(this.job); state.writeUInt32LE(this.phase, 8);
             state.writeUInt32LE(this.malformedOta ? (this.total ?? 0) + 1 : this.received, 12);
+            if (this.phase >= 2 && this.phase <= 4) state.writeUInt32LE(this.total ?? 0, 16);
             state.writeUInt32LE(this.total ?? 0, 20); state.writeUInt32LE(this.pendingBoot ? 1 : 0, 24); return state;
           }
           return data;
@@ -116,7 +129,7 @@ test('P4 provides identity-checked status, leases, DAP and recovery without a ho
         otaAvailable: true, pendingBoot: false, bandStage: 0, capabilities: [] }));
       if (op === OP.ACQUIRE) { assert.equal(lease, 0n); const grant = Buffer.alloc(12); grant.writeBigUInt64LE(route === 'local' ? 41n : 42n); grant.writeUInt32LE(payload.readUInt32LE(), 8); return grant; }
       if (op === OP.OTA_STATUS) return Buffer.alloc(28);
-      if (op === OP.CONFIG) return Buffer.alloc(48);
+      if (op === OP.CONFIG) return emptyPins();
       if (op === OP.RENEW || op === OP.RELEASE) { assert.equal(lease, route === 'local' ? 41n : 42n); return Buffer.alloc(0); }
       if (failUnknown) throw Object.assign(new Error('CDC reply timed out.'), { code: 'p4_timeout', outcomeUnknown: true });
       if (failLease) throw new ProbeError(4);
@@ -249,10 +262,10 @@ function bandFixtures({ failConfirm = null, apRole = null }: { failConfirm?: num
     const number = Number(options.id.slice(-1)), currentChannel = 6, identity = 'c5-00000000000' + number;
     const client: Record<string, any> = { ...options, lease: 0n, closed: false, renewCount: 0, wifi: { ap: apRole === number, channel: currentChannel, rssi: number === 1 ? -80 : -78, phy: 6, he20: true }, bandStage: 0,
       close() { this.closed = true; },
-      async info() { return { id: identity, board: 'esp32c5-n4', bandStage: this.bandStage, wifi: { ...this.wifi } }; },
+      async info() { return deviceInfo(identity, { bandStage: this.bandStage, wifi: { ...this.wifi } }); },
       async acquire() { this.lease = BigInt(number); }, async renew() { this.renewCount++; }, async release() { this.lease = 0n; },
       async rpc(op: number, data: Buffer = Buffer.alloc(0)) {
-        if (op === OP.CONFIG) return Buffer.alloc(48);
+        if (op === OP.CONFIG) return emptyPins();
         if (op === OP.WIFI_SCAN) {
           const scan = Buffer.alloc(20); scan.writeUInt32LE(1); Buffer.from([number, 2, 3, 4, 5, 6]).copy(scan, 4);
           scan[10] = 40; scan.writeInt8(number === 1 ? -50 : -52, 11); scan[12] = 1; scan[13] = 3; scan[14] = 5; scan.writeUInt32LE(50, 16); return scan;
