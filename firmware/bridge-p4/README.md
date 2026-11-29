@@ -28,3 +28,25 @@ the empty journal. It never activates or reboots the candidate. If an upload
 fails, it queries the journal and only attempts cleanup of its own receiving
 or verified job; an unknown result is not replayed. This does not establish
 installation, startup rollback or power-cut recovery.
+
+For a Node exit that loses its JavaScript stack, run the same command once through
+the PowerShell 7 diagnostic parent, from the intended working directory:
+
+```powershell
+./firmware/bridge-p4/tools/diagnose-node.ps1 -NodeArguments @('--test', '--test-reporter=tap', 'test/p4-chain-integration.test.ts')
+```
+
+Use `-NodePath <verified-node.exe>` for an isolated runtime comparison. Each run
+creates a unique directory under ignored `build/diagnostics-YYYYMMDD/`, writes
+`started.json` before launch, streams separate stdout/stderr logs, and records
+the actual signed, unsigned and hexadecimal child exit code in `exit.json`.
+It preserves the current directory and environment, closes stdin, and does not
+retry or operate hardware on its own. `exited` means the process ended, not that
+validation passed; check the exit code and the command's assertions.
+
+Default Node reports exclude environment variables and network interfaces, but
+arguments, reports and output can still contain application data. Do not pass
+credentials in arguments or commit raw diagnostics. Explicit Node arguments can
+override report options. A diagnostic report is not a crash dump and may be
+absent after a native fail-fast. See the [Windows Node exit investigation](../../docs/upstream/2026-11-29-node-windows-exit.md)
+for the reproduced runtime scenario and its limits.
