@@ -18,6 +18,7 @@
 | P4 旧 32 字节帧 | 独立的版本 1 格式，仅按该格式的已定义操作使用 | 旧 PING 成功不代表 TBLK、peer 路由或原生 USB DAP 可用 |
 | 目标 OTA `TBUP` | 物理帧版本 1；HELLO 主版本 1、固定 180 字节、已知能力位及有效状态 | 未知主版本、能力位、保留位或状态拒绝；缺少必需更新能力时不发送 BEGIN，不退回裸 Flash 写入 |
 | CMSIS-DAP | 按 DAP 自身报告的协议版本、能力和包长使用现有适配器 | 不用项目 VERSION 或 CDC 枚举代替调试协议、目标电气与 USB 驱动验收 |
+| USB/IP | 现有协议版本 `0x0111`；非等时 CMD_SUBMIT 兼容历史零值及规范 `number_of_packets=-1`，RET_SUBMIT 返回 -1 | 真正等时请求仍拒绝；UNLINK/断连取消尚未派发的配置，不声称回滚已在途硬件操作。依据及主机回归见[上游核对](../upstream/2026-11-29-usbip-cancel-and-non-iso.md)，系统枚举仍待验证 |
 | Wi-Fi | 使用稳定字段 `wifi.he20` 判断 STA 是否满足 HE20 条件 | 缺失或 null 表示未知；不从 `wifi.phy` 的 SDK 数字推断 HE20，也不降低既有 HE20 前提 |
 
 ### 扩展与拒绝规则
