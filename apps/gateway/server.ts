@@ -21,6 +21,7 @@ const STATIC_FILES = new Map<string, [string, string]>([
   ['/app.js', ['../../build/console/app.js', 'text/javascript; charset=utf-8']],
   ['/wireless.js', ['../../build/console/wireless.js', 'text/javascript; charset=utf-8']],
   ['/control-model.js', ['../../build/console/control-model.js', 'text/javascript; charset=utf-8']],
+  ['/chain-dashboard.js', ['../../build/console/chain-dashboard.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['../console/styles.css', 'text/css; charset=utf-8']],
 ]);
 

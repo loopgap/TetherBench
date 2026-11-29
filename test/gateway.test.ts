@@ -63,6 +63,19 @@ describe('local Gateway prototype', () => {
     });
   });
 
+  it('serves the unified dashboard and its browser module dependency from loopback', async () => {
+    const wireless = await fetch(baseUrl + '/wireless.js');
+    assert.equal(wireless.status, 200);
+    assert.match(await wireless.text(), /import .*renderChainDashboard.*from ['"]\.\/chain-dashboard\.js['"]/);
+    const dashboard = await fetch(baseUrl + '/chain-dashboard.js');
+    assert.equal(dashboard.status, 200);
+    assert.match(dashboard.headers.get('content-type') ?? '', /^text\/javascript/);
+    assert.match(await dashboard.text(), /export function renderChainDashboard/);
+    const model = await fetch(baseUrl + '/control-model.js');
+    assert.equal(model.status, 200);
+    assert.match(await model.text(), /export const PROTOCOLS/);
+  });
+
   it('returns the public device object after a heartbeat', async () => {
     const registered = await api('/api/v1/devices', {
       method: 'POST', body: { ...vectors.device, id: 'heartbeat-probe' },

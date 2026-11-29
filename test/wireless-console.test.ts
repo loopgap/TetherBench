@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import * as model from '../apps/console/control-model.ts';
+import { renderChainDashboard } from '../apps/console/chain-dashboard.ts';
 
-const source = (await readFile(new URL('../build/console/wireless.js', import.meta.url), 'utf8')).replace(/^import[^\n]+\n/, '');
+const source = (await readFile(new URL('../build/console/wireless.js', import.meta.url), 'utf8')).replace(/^import[^\n]+\n/gm, '');
 
 async function page(savedSessions: string | null = null, options: { fetch?: (url: string, init?: RequestInit) => Promise<unknown>; XMLHttpRequest?: new () => unknown } = {}) {
   const elements = new Map<string, any>(), state: { reduced: boolean; animations: any[]; cancelledAnimations: number } = { reduced: false, animations: [], cancelledAnimations: 0 };
@@ -44,7 +45,7 @@ async function page(savedSessions: string | null = null, options: { fetch?: (url
     const title = new Element('H2', { id: 'c5-page-title', tabindex: '-1' });
     root.fields.push(title); elements.set('c5-page-title', title); document.activeElement = null;
   } });
-  const context: any = vm.createContext({ ...model, Element, document, location: { hash: '#/devices' },
+  const context: any = vm.createContext({ ...model, renderChainDashboard, Element, document, location: { hash: '#/devices' },
     sessionStorage: { getItem(key: string) { return storage.get(key) ?? null; }, setItem(key: string, value: string) { storage.set(key, value); }, removeItem(key: string) { storage.delete(key); } },
     fetch: options.fetch ?? (async (url: string) => {
       if (savedSessions && url === '/api/v1/c5') {
@@ -134,9 +135,22 @@ test('device inventory escapes device text and does not turn an offline profile 
   view.run('devices = profiles; render()');
   assert.match(view.root.innerHTML, /&lt;script&gt;test&lt;\/script&gt;/);
   assert.match(view.root.innerHTML, /&lt;b&gt;no link&lt;\/b&gt;/);
-  assert.doesNotMatch(view.root.innerHTML, /<script>|badge online/);
+  assert.doesNotMatch(view.root.innerHTML, /<script>/);
+  const cards = [...view.root.innerHTML.matchAll(/<article\b[\s\S]*?<\/article>/g)];
+  assert.equal(cards.length, 2);
+  for (const [card] of cards) assert.doesNotMatch(card, /badge online/);
   assert.match(view.root.innerHTML, /已配对 · 等待上线/);
   assert.equal(view.document.getElementById('nav-device-count').textContent, '1');
+});
+
+test('the unified dashboard reports a failed refresh without presenting cached P4 or device data as online', async () => {
+  const view = await page();
+  assert.match(view.root.innerHTML, /连接与验收看板/);
+  assert.match(view.root.innerHTML, /最近请求成功/);
+  view.context.fetch = async () => { throw new Error('Gateway stopped'); };
+  await view.run('refresh().catch(() => {})');
+  assert.match(view.root.innerHTML, /最近请求失败/);
+  assert.doesNotMatch(view.root.innerHTML, /badge online/);
 });
 
 test('P4 management shows explicit ports without claiming a USB speed, and device routes are selectable', async () => {

@@ -1,4 +1,5 @@
 import { VIEWS, PROTOCOLS, OTA_PHASES, parseRoute, hexText, pinSelection, type DeviceView, type ProtocolId, type Route } from './control-model.ts';
+import { renderChainDashboard } from './chain-dashboard.ts';
 
 interface C5Wifi { ap: boolean; ip: string | null; channel: number; rssi: number; phy: number; he20?: boolean | null }
 interface C5Info { id: string; version: string; idf: string; allowedPins: number; freeHeap: number; minHeap: number; pendingBoot: boolean; wifi: C5Wifi | null; bandStage: number }
@@ -34,6 +35,7 @@ const details = new Map<string, C5Status>(), targetInfos = new Map<string, { pro
 const sessionWarnings = new Set<string>();
 let devices: C5Device[] = [], sessions: Record<string, C5Session> = {}, transports: Record<string, C5Transport> = {}, p4: P4BridgeState | null = null, p4Error: string | null = null, activity: ActivityEntry[] = [], discoveryError: string | null = null, busy = false, refreshing = false;
 let route: Route = parseRoute(location.hash);
+let gatewayOnline: boolean | null = null;
 let routeAnimation: Animation | null = null;
 const currentDeviceId = (): string => route.page === 'device' ? route.id : '';
 const currentDeviceView = (): DeviceView => route.page === 'device' ? route.view : 'overview';
@@ -176,6 +178,7 @@ function render(): void {
     root.innerHTML = heading('设备管理', '连接你的工作台。从引脚配置，到无线调试。', button('discover', busy || refreshing ? '正在发现…' : '发现设备', busy || refreshing))
       + `<div class="metrics" aria-label="设备统计">${[['已配对设备', devices.length, 'devices', '台'], ['当前在线', devices.filter((d) => d.connected).length, 'wifi', '台'], ['本页会话', Object.keys(sessions).length, 'link', '个']].map(([name, count, glyph, unit]) => `<div class="metric">${icon(glyph)}<span>${name}</span><strong>${count}<small>${unit}</small></strong></div>`).join('')}</div>`
       + p4Panel()
+      + renderChainDashboard({ p4, devices, transports, details, p4Error, gatewayOnline })
       + (discoveryError ? `<p class="inline-message error">${escape(discoveryError)}</p>` : '')
       + '<div class="section-heading"><h3>你的设备</h3><span class="section-caption">每台设备，独立会话</span></div>'
       + '<div class="inventory-layout">'
@@ -249,7 +252,7 @@ function cacheTarget(id: string, state: C5TargetOta): void {
 async function refresh({ discover = false, paint = true } = {}) {
   if (refreshing) return; refreshing = true;
   try {
-    const value = await api<C5DeviceList>('/api/v1/c5' + (discover ? '/discover' : ''), discover ? 'POST' : 'GET'); devices = value.devices; discoveryError = value.discoveryError;
+    const value = await api<C5DeviceList>('/api/v1/c5' + (discover ? '/discover' : ''), discover ? 'POST' : 'GET'); devices = value.devices; discoveryError = value.discoveryError; gatewayOnline = true;
     try { await refreshP4(); } catch (error: unknown) { p4 = null; p4Error = error instanceof Error ? error.message : String(error); }
     if (p4?.linkState === 'ready') {
       let routed = false;
@@ -262,6 +265,10 @@ async function refresh({ discover = false, paint = true } = {}) {
     }
     for (const [id, session] of Object.entries(sessions)) if (!devices.some((d) => d.id === id) || !session || session.deadline <= Date.now()) delete sessions[id];
     remember();
+  } catch (error) {
+    gatewayOnline = false;
+    if (paint) { saveDraft(); render(); }
+    throw error;
   } finally { refreshing = false; }
   if (paint && !busy) render();
 }
