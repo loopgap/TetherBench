@@ -33,11 +33,19 @@ AP 向 STA 发起 TLS RPC 时，可在被忽略的 `.local/peer.json` 配置对�
 
 芯片身份探测不能区分两块都为 ESP32-C5 的 AP 与 STA；同时接入 AP C5 和从机 C5 时必须按板卡角色显式传入 `-Port COMx`，并先用对应角色的 `provision.py --ap` 或 STA 配置生成 `.local/device_config.h`。P4 会被 chip-id 检查拒绝，不会被 C5 刷写入口覆盖。
 
+主机回归需要 C 编译器和包含 `cryptography` 的 Python 环境；本机已有的 IDF Python 满足此条件。`test_core.py` 编译可移植 C 用例、运行 pyOCD 传输测试，并自动收集 `tests/` 的全部 Python 回归。此入口不访问真实串口或 C5，CI 也运行同一入口。
+
+本轮跨工程检查、固件构建及硬件复验的结果与边界见[分支验证记录](../../docs/development/branch-validation-2026-11-29.md)。
+
 ```powershell
 $env:CC='D:/mingw64/bin/gcc.exe'
 & 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/test_core.py
-& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' -m unittest discover -s firmware/probe-c5/tests -p 'test_*.py' -v
 npm run check
+```
+
+以下命令单独用于实际设备发现和验收：
+
+```powershell
 & 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/client.py discover
 & 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/hil.py --host <设备地址>
 ```

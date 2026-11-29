@@ -21,7 +21,7 @@
 
 - `tools/` 脚本使用 4 空格缩进、标准库优先、明确超时和失败退出码；不打印密钥、令牌或私有配置。测试使用临时目录和替身隔离外设，不写入用户数据或真实设备。
 - 新的状态机、解析器、持久化和安全行为应有边界测试，覆盖截断、超长、未知值、重复请求、超时和失败恢复中与该改动相关的情况。主机替身只验证它覆盖的逻辑，不能替代 C5 实机、掉电或无线链路验收。
-- 组件变更先运行 `tools/test_core.py`、`python -m unittest discover -s tests -p 'test_*.py' -v` 和 `tools/build.ps1`。使用项目支持的已激活 ESP-IDF 环境；缺少环境时记录未运行的构建，不在仓库内复制 SDK。协议或 Gateway/控制台接口变更还要从仓库根目录运行 `npm run check`；提交前运行 `git diff --check`。
+- 组件变更先运行 `tools/test_core.py`（包含 `tests/` 的完整 Python 回归）和 `tools/build.ps1`。主机回归使用带 `cryptography` 的 Python 环境；固件构建使用项目支持的已激活 ESP-IDF 环境。缺少环境时记录未运行的构建，不在仓库内复制 SDK。协议或 Gateway/控制台接口变更还要从仓库根目录运行 `npm run check`；提交前运行 `git diff --check`。
 - 在 C5 工程目录中，用以下 PowerShell 命令格式化或检查自有 C/C++ 文件；格式化后再运行检查，不把格式化应用到 `third_party/`：
 
   ```powershell
