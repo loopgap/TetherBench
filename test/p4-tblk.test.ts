@@ -18,6 +18,9 @@ class FakeP4 extends Duplex {
   responseData = Buffer.from('response');
   readOffsets: number[] = [];
   cancelled: number[] = [];
+  readonly requests: ReturnType<typeof decodeTblkFrame>[] = [];
+  rpcDispatches = 0;
+  responseOverride?: (request: ReturnType<typeof decodeTblkFrame>) => Buffer | undefined;
 
   constructor() { super({ objectMode: false }); }
 
@@ -27,7 +30,11 @@ class FakeP4 extends Duplex {
     this.writes++;
     this.active++; this.maxActive = Math.max(this.maxActive, this.active);
     let response: Buffer | null = null;
-    try { response = this.respond(decodeTblkFrame(Buffer.from(chunk))); }
+    try {
+      const request = decodeTblkFrame(Buffer.from(chunk));
+      this.requests.push(request);
+      response = this.responseOverride?.(request) ?? this.respond(request);
+    }
     catch (error) { this.active--; callback(error instanceof Error ? error : new Error(String(error))); return; }
     callback();
     if (this.dropNext) { this.dropNext = false; this.active--; return; }
@@ -57,6 +64,7 @@ class FakeP4 extends Duplex {
       const current = this.fragments.get(request.sequence) ?? Buffer.alloc(request.total);
       request.data.copy(current, request.offset); this.fragments.set(request.sequence, current);
       if (request.offset + request.data.length === request.total) {
+        this.rpcDispatches++;
         const rpc = current;
         assert.equal(rpc.toString('ascii', 0, 4), 'TBC5');
         const op = rpc[5], id = rpc.readUInt32LE(8), lease = rpc.readBigUInt64LE(16);
@@ -136,6 +144,79 @@ test('a CDC write callback timeout is reported as unknown and never replays the 
     assert.equal(stream.destroyed, true);
   } finally { client.close(); }
 });
+
+for (const route of ['local', 'peer'] as const) for (const payloadSize of [2, 4096]) for (const source of ['p4', 'ap'] as const) {
+  test(`${route} ${payloadSize}-byte RPC rejects canonical ${source} final WRITE OFFLINE before dispatch without an unknown result`, async () => {
+    const stream = new FakeP4(), client = new P4TblkClient(stream);
+    stream.responseOverride = (request) => {
+      if ((request.op !== 2 && request.op !== 3) || request.offset + request.data.length !== request.total) return;
+      const total = source === 'p4' ? 0 : request.total;
+      return encodeTblkFrame({ ...request, flags: 0x8003, total, offset: total, data: Buffer.alloc(0) });
+    };
+    try {
+      await assert.rejects(client.rpc(route, OP.DAP, Buffer.alloc(payloadSize, 0x5a), 7n),
+        { code: 'p4_link_offline', outcomeUnknown: false });
+      assert.equal(stream.rpcDispatches, 0);
+      assert.equal(stream.rpcReplies.size, 0);
+      assert.equal(stream.requests.length, Math.ceil((24 + payloadSize) / 1000));
+      assert.ok(stream.requests.every((request) => request.op === (route === 'local' ? 2 : 3)));
+      assert.equal(new Set(stream.requests.map((request) => request.sequence)).size, 1);
+    } finally { client.close(); }
+  });
+}
+
+for (const op of [4, 5]) {
+  test(`${op === 4 ? 'READ' : 'CANCEL'} OFFLINE keeps the dispatched RPC outcome unknown without replay`, async () => {
+    const stream = new FakeP4(), client = new P4TblkClient(stream);
+    stream.responseOverride = (request) => request.op === op
+      ? encodeTblkFrame({ ...request, flags: 0x8003, total: 0, offset: 0, data: Buffer.alloc(0) }) : undefined;
+    try {
+      await assert.rejects(client.rpc('peer', OP.DAP, Buffer.from([0, 0xf0]), 7n),
+        { code: 'p4_link_offline', outcomeUnknown: true });
+      assert.equal(stream.rpcDispatches, 1);
+      assert.equal(stream.rpcReplies.size, 1);
+      assert.deepEqual(stream.requests.map((request) => request.op), op === 4 ? [3, 4] : [3, 4, 5]);
+    } finally { client.close(); }
+  });
+}
+
+for (const status of [4, 7]) for (const source of ['p4', 'ap'] as const) {
+  test(`canonical ${source} final WRITE ${status === 4 ? 'TIMEOUT' : 'IO'} remains unknown without replay`, async () => {
+    const stream = new FakeP4(), client = new P4TblkClient(stream);
+    stream.responseOverride = (request) => {
+      const total = source === 'p4' ? 0 : request.total;
+      return encodeTblkFrame({ ...request, flags: 0x8000 | status, total, offset: total, data: Buffer.alloc(0) });
+    };
+    try {
+      await assert.rejects(client.rpc('peer', OP.DAP, Buffer.from([0, 0xf0]), 7n),
+        { code: status === 4 ? 'p4_link_timeout' : 'p4_link_io', outcomeUnknown: true });
+      assert.equal(stream.requests.length, 1);
+      assert.equal(stream.rpcDispatches, 0);
+    } finally { client.close(); }
+  });
+}
+
+for (const shape of ['data', 'offset', 'total', 'crc', 'opcode', 'sequence'] as const) {
+  test(`final WRITE OFFLINE with invalid ${shape} remains unknown without replay`, async () => {
+    const stream = new FakeP4(), client = new P4TblkClient(stream);
+    stream.responseOverride = (request) => {
+      const response = encodeTblkFrame({ ...request, flags: 0x8003,
+        op: shape === 'opcode' ? 2 : request.op,
+        sequence: shape === 'sequence' ? (request.sequence % 0xffffffff) + 1 : request.sequence,
+        total: shape === 'data' ? 1 : shape === 'total' ? request.total - 1 : request.total,
+        offset: shape === 'data' || shape === 'offset' ? 0 : shape === 'total' ? request.total - 1 : request.total,
+        data: shape === 'data' ? Buffer.from([1]) : Buffer.alloc(0) });
+      if (shape === 'crc') response[1020] ^= 1;
+      return response;
+    };
+    try {
+      await assert.rejects(client.rpc('peer', OP.DAP, Buffer.from([0, 0xf0]), 7n),
+        { code: shape === 'crc' ? 'p4_frame_invalid' : shape === 'opcode' || shape === 'sequence' ? 'p4_response_mismatch' : 'p4_link_offline', outcomeUnknown: true });
+      assert.equal(stream.requests.length, 1);
+      assert.equal(stream.rpcDispatches, 0);
+    } finally { client.close(); }
+  });
+}
 
 test('one CDC client serializes concurrent P4 operations', async () => {
   const stream = new FakeP4(), client = new P4TblkClient(stream);
@@ -223,5 +304,6 @@ test('bad C5 status becomes ProbeError and a lost final response is never replay
   try {
     await assert.rejects(dropped.rpc('local', OP.DAP, Buffer.from([0, 0xf0]), 7n), (error: unknown) => error instanceof P4LinkError && error.code === 'p4_timeout' && error.outcomeUnknown);
     assert.equal(droppedStream.fragments.size, 1);
+    assert.equal(droppedStream.rpcDispatches, 1); assert.equal(droppedStream.requests.length, 1);
   } finally { dropped.close(); }
 });

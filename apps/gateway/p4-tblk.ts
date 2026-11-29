@@ -234,7 +234,12 @@ export class P4TblkClient {
       const status = response.flags & 0xff;
       if (status !== 0) {
         const name = STATUS[status] ?? 'UNKNOWN';
-        throw new P4LinkError('p4_link_' + name.toLowerCase(), 'P4/C5 link returned ' + name + '.', possibleExecution);
+        // Canonical WRITE OFFLINE proves this RPC was not submitted; READ/CANCEL cannot prove that.
+        const rejectedBeforeSubmission = status === 3 && (op === OP.LOCAL_WRITE || op === OP.PEER_WRITE)
+          && request.offset + request.data.length === request.total && response.data.length === 0
+          && ((response.total === 0 && response.offset === 0)
+            || (response.total === request.total && response.offset === request.total));
+        throw new P4LinkError('p4_link_' + name.toLowerCase(), 'P4/C5 link returned ' + name + '.', possibleExecution && !rejectedBeforeSubmission);
       }
       if (response.flags !== RESPONSE) throw new P4LinkError('p4_response_flags', 'P4 returned unexpected TBLK response flags.', possibleExecution);
       return response;
