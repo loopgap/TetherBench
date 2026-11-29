@@ -6,6 +6,8 @@ Status: CMSIS-DAP parsing, TCP relay, installed OpenOCD/pyOCD integration and US
 
 The Gateway creates one ephemeral loopback listener per configured C5. Select the device in the console, acquire its session, configure SWD pins, and start `OpenOCD / pyOCD TCP`. Only one debug adapter can own that C5 at a time; the adapter closes when stopped, the session expires, or the device disconnects. It must not be rebound to a LAN interface.
 
+Before connecting a target, follow the [manual target acceptance guide](../../../docs/development/target-hardware-acceptance.md). It covers a read-only P4/AP/STA preflight, STA-only SWD wiring, separate 3.3 V power supplies, explicit GPIO configuration and lease cleanup. Target identification and runtime control require a confirmed board and target-specific tool configuration.
+
 The console prints a configuration equivalent to:
 
 ```tcl

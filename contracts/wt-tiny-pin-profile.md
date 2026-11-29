@@ -46,17 +46,17 @@ P4 左排针 GPIO16–21 在官方板级表中是普通 0V/3.3V GPIO。P4 的 GP
 
 ## C5→STM32 SWD profile
 
-profile 名称：`wt-c5-swd-target-v1`。它用于纯 C5 路线，和上面的 P4 互连 profile 在同一块 C5 上互斥；换 profile 前释放租约、停止有界事务并重新读取 `INFO`/`CONFIG`。
+profile 名称：`wt-c5-swd-target-v1`。它用于 C5 直接驱动目标 SWD，既可由电脑直连该 C5，也可由 P4 经 AP 中转到空闲 STA C5；和上面的 P4 互连 profile 在同一块 C5 上互斥。保留 P4 互连的 AP C5 不能同时接目标 SWD；换 profile 前释放租约、停止有界事务并重新读取 `INFO`/`CONFIG`。
 
 | 信号 | C5 GPIO / 排针 | 目标端 |
 |---|---:|---|
 | `SWCLK` | GPIO8 / 右8 | SWCLK/TCK |
 | `SWDIO` | GPIO9 / 右7 | SWDIO/TMS |
 | `nRESET` | GPIO10 / 右6 | NRST（可选开漏） |
-| `VTREF` | C5 3V3 / 左9 或左10 | 仅电平参考 |
+| 电平核对 | C5 3V3 / 左9 或左10，仅作测量参考 | 本 profile 未定义独立 VTREF 输入；不连接两板的 3V3 输出 |
 | `GND` | C5 GND / 左12 或右15 | GND |
 
-C5 的 3V3 不是目标 MCU 供电承诺；目标板必须有自己的受控电源。SWD 频率先从 1 MHz 开始，确认波形和复位极性后再提高。不要把 P4 的 SPI 线同时接到这组三线，避免两个物理驱动源争用。
+C5 的 3V3 不是目标 MCU 供电承诺；目标板必须有自己的受控电源。两板分别供电、只共地，用仪表分别测量各自 3V3/目标 I/O 电源相对 GND 的电压；不要用导线把两个稳压输出连起来，也不要把目标 VTREF 当作本 profile 已支持的电压检测或电平转换输入。未核对目标的 3.3 V I/O 兼容性前停止接入。SWD 频率先从 1 MHz 开始，确认波形和复位极性后再提高。不要把 P4 的 SPI 线同时接到这组三线，避免两个物理驱动源争用。人工接入与分阶段验收见[目标板接入指南](../docs/development/target-hardware-acceptance.md)。
 
 ## 备用 UART profile
 
