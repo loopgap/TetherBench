@@ -41,7 +41,7 @@ export class C5UsbModel {
     this.queued++; const result = this.queue.then(work); this.queue = result.catch(() => {});
     return result.finally(() => { this.queued--; });
   }
-  async control(setup: Buffer, data: Buffer): Promise<Buffer> {
+  async control(setup: Buffer, data: Buffer, signal?: AbortSignal): Promise<Buffer> {
     const requestType = setup[0], request = setup[1], value = setup.readUInt16LE(2), index = setup.readUInt16LE(4), length = setup.readUInt16LE(6);
     let response: Buffer = Buffer.alloc(0);
     if (requestType === 0x80 && request === 6) {
@@ -68,7 +68,7 @@ export class C5UsbModel {
       if (data[4] || data[5] || data[6] !== 8 || !data.readUInt32LE() || data.readUInt32LE() > 5000000) return stall();
       const pins = Buffer.alloc(12); pins[0] = 2; pins[1] = uart.count; pins.writeUInt32LE(data.readUInt32LE(), 4);
       uart.pins.forEach((pin, i) => pins.writeInt8(pin, 8 + i));
-      await this.serial(() => this.command(OP.PINS, pins)); uart.hz = data.readUInt32LE();
+      await this.serial(() => { signal?.throwIfAborted(); return this.command(OP.PINS, pins); }); uart.hz = data.readUInt32LE();
     } else if (this.kind === 'uart' && index === 0 && requestType === 0x21 && request === 0x22 && !length && value <= 3) {}
     else stall();
     return response.subarray(0, length);
@@ -130,7 +130,7 @@ export function startUsbIp(modelFactory: () => C5UsbModel, identity: string, kin
     socket.on('error', () => {});
     socket.on('close', () => { sockets.delete(socket); if (imported === socket) imported = null; for (const job of pending.values()) job.abort(); pending.clear(); model?.close(); });
     const reply = (request: Buffer, command: number, status: number, data: Buffer = Buffer.alloc(0), actual = data.length): void => {
-      if (socket.destroyed) return; const header = Buffer.alloc(48); request.copy(header, 0, 0, 20); header.writeUInt32BE(command); header.writeInt32BE(status, 20); if (command === 3) header.writeUInt32BE(actual, 24);
+      if (socket.destroyed) return; const header = Buffer.alloc(48); request.copy(header, 0, 0, 20); header.writeUInt32BE(command); header.writeInt32BE(status, 20); if (command === 3) { header.writeUInt32BE(actual, 24); header.writeInt32BE(-1, 32); }
       socket.write(request.readUInt32BE(12) && command === 3 && !status ? Buffer.concat([header, data]) : header);
     };
     function submit(header: Buffer, data: Buffer): void {
@@ -141,7 +141,7 @@ export function startUsbIp(modelFactory: () => C5UsbModel, identity: string, kin
       if (!activeModel) { pending.delete(sequence); socket.destroy(); return; }
       Promise.resolve().then(async (): Promise<Buffer | number> => {
         if (controller.signal.aborted) throw new Error('USB request cancelled.');
-        if (endpoint === 0) { if ((header[40] >> 7) !== direction || header.readUInt16LE(46) !== maximum) stall(); const result = await activeModel.control(header.subarray(40,48), data); return direction ? result : data.length; }
+        if (endpoint === 0) { if ((header[40] >> 7) !== direction || header.readUInt16LE(46) !== maximum) stall(); const result = await activeModel.control(header.subarray(40,48), data, controller.signal); return direction ? result : data.length; }
         return activeModel.transfer(endpoint, direction, data, maximum, controller.signal);
       }).then((result) => {
         if (!pending.has(sequence)) return;
@@ -171,7 +171,7 @@ export function startUsbIp(modelFactory: () => C5UsbModel, identity: string, kin
           if (buffer.length < 48) break; const command = buffer.readUInt32BE(), header = Buffer.from(buffer.subarray(0,48));
           if (![1,2].includes(command) || header.readUInt32BE(8) !== 0x10001 || header.readUInt32BE(12) > 1 || header.readUInt32BE(16) > 15) throw new Error('Invalid USB/IP header.');
           if (command === 2) { buffer = buffer.subarray(48); const target = header.readUInt32BE(20), job = pending.get(target); if (job) { pending.delete(target); job.abort(); } reply(header, 4, job ? -104 : 0); continue; }
-          const length = header.readInt32BE(24); if (length < 0 || length > 16384 || header.readInt32BE(32) !== 0) throw new Error('Unsupported USB/IP transfer.');
+          const length = header.readInt32BE(24); if (length < 0 || length > 16384 || ![0, -1].includes(header.readInt32BE(32))) throw new Error('Unsupported USB/IP transfer.');
           const wireSize = 48 + (header.readUInt32BE(12) ? 0 : length); if (buffer.length < wireSize) break;
           const data = Buffer.from(buffer.subarray(48, wireSize)); buffer = buffer.subarray(wireSize); submit(header, data);
         }
