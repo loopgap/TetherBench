@@ -15,6 +15,37 @@ import { createC5OtaManifest } from '../../probe-c5/tools/ota-manifest.ts';
 import { validateChainPreflight } from './hil-preflight.ts';
 import type { ChainDetail } from './hil-preflight.ts';
 
+type Route = 'p4-local' | 'p4-peer';
+type Snapshot = { profile: string; route: Route; detail: ChainDetail };
+type HilApi = <T>(path: string, method?: string, route?: Route, body?: unknown, expected?: number) => Promise<T>;
+
+export async function renewHilSessions(
+  devices: readonly { id: string; route: Route }[], sessions: Map<string, C5Session>,
+  renew: (id: string, sessionId: string, route: Route) => Promise<C5Session>,
+  force = false, now = Date.now,
+): Promise<void> {
+  for (const { id, route } of devices) {
+    const session = sessions.get(id);
+    if (!session || (!force && session.deadline - now() > 40000)) continue;
+    sessions.set(id, await renew(id, session.id, route));
+  }
+}
+
+export async function checkReservedPins(api: HilApi, snapshots: readonly Snapshot[], sessionId: string,
+  renew: () => Promise<void>): Promise<void> {
+  const ap = snapshots.find((snapshot) => snapshot.route === 'p4-local');
+  assert(ap, 'An AP preflight snapshot is required');
+  const rejected = await api<{ error?: { code?: string } }>('c5/' + ap.profile + '/pins', 'PUT', undefined,
+    { sessionId, transport: 'p4-local', protocol: 2, pins: [0, 1], hz: 115200 }, 409);
+  assert.equal(rejected.error?.code, 'probe_3', 'The active AP SPI link must reject its reserved GPIOs as C5 BUSY');
+  for (const { profile, route, detail } of snapshots) {
+    await renew();
+    const after = await api<ChainDetail>('c5/' + profile, 'GET', route);
+    assert.deepEqual(after.pins, detail.pins, 'Target CONFIG must remain unchanged for ' + profile);
+  }
+}
+
+async function main() {
 const { values } = parseArgs({ options: {
   port: { type: 'string' }, config: { type: 'string' }, ap: { type: 'string' }, sta: { type: 'string' },
   cycles: { type: 'string', default: '20' },
@@ -39,7 +70,6 @@ const server = createGatewayServer({ c5Registry: registry });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
-type Route = 'p4-local' | 'p4-peer';
 type Detail = ChainDetail;
 const devices = [{ id: values.ap, route: 'p4-local' as Route }, { id: values.sta, route: 'p4-peer' as Route }];
 const sessions = new Map<string, C5Session>();
@@ -57,6 +87,10 @@ async function api<T>(path: string, method = 'GET', route?: Route, body?: unknow
       { code: (data as { error?: { code?: string } }).error?.code });
   }
   return data as T;
+}
+async function renewSessions(force = false): Promise<void> {
+  await renewHilSessions(devices, sessions, (id, sessionId, route) =>
+    api<C5Session>('c5/' + id + '/session/' + sessionId + '/renew', 'POST', route), force);
 }
 async function detailWhenReady(id: string, route: Route): Promise<Detail> {
   const deadline = performance.now() + 45000;
@@ -129,9 +163,14 @@ async function tcpDap(port: number) {
         else socket.write(wire);
       });
     }
-    const sequential: Buffer[] = [], sequentialStarted = performance.now();
-    for (const request of requests) sequential.push(...await exchange([request], false));
-    const sequentialMs = performance.now() - sequentialStarted;
+    const sequential: Buffer[] = [];
+    let sequentialMs = 0;
+    for (const request of requests) {
+      await renewSessions();
+      const sequentialStarted = performance.now();
+      sequential.push(...await exchange([request], false));
+      sequentialMs += performance.now() - sequentialStarted;
+    }
     for (const reply of sequential) {
       assert.equal(reply[0], 0, 'DAP INFO response command');
       assert.equal(reply[1], reply.length - 2, 'DAP INFO response length');
@@ -139,6 +178,7 @@ async function tcpDap(port: number) {
     assert.equal(sequential[0][2] & 1, 1, 'DAP must advertise SWD');
     assert.equal(sequential[0][2] & 2, 0, 'JTAG is not implemented');
     assert.deepEqual(sequential.slice(1, 3).map((reply) => reply.toString('hex')), ['000101', '00020004']);
+    await renewSessions(true);
     const pipelinedStarted = performance.now();
     const pipelined = await exchange(requests, true);
     const pipelinedMs = performance.now() - pipelinedStarted;
@@ -151,7 +191,7 @@ try {
   await api('p4/connect', 'POST', undefined, { path: values.port });
   await api('p4/ping', 'POST');
   const hardware: C5DeviceInfo[] = [];
-  const snapshots: Array<{ profile: string; route: Route; detail: Detail }> = [];
+  const snapshots: Snapshot[] = [];
   for (const { id, route } of devices) {
     stage = 'identity/session/' + id;
     console.error(stage);
@@ -168,17 +208,22 @@ try {
     }, null, 2));
   } else {
     for (const { id, route } of devices) {
+      await renewSessions();
       stage = 'session/DAP/' + id;
       sessions.set(id, await api<C5Session>('c5/' + id + '/session', 'POST', route, undefined, 201));
       await api('c5/' + id + '/session', 'POST', route, undefined, 409);
+      await renewSessions();
       await dapInfo(id, route);
-      await api('c5/' + id + '/session/' + sessions.get(id)!.id + '/renew', 'POST', route);
+      await renewSessions(true);
     }
     stage = 'DAP TCP adapter';
+    await renewSessions(true);
     const sta = devices[1];
     const adapter = await api<{ port: number }>('c5/' + sta.id + '/adapters', 'POST', undefined,
       { sessionId: sessions.get(sta.id)!.id, transport: sta.route, type: 'openocd' }, 201);
+    await renewSessions(true);
     const tcpCrossCheck = await tcpDap(adapter.port);
+    await renewSessions(true);
     let pyocd: unknown = null;
     if (values['pyocd-python']) {
       stage = 'pyOCD INFO via P4/wireless';
@@ -187,11 +232,13 @@ try {
         '--identity', sta.id, '--port', String(adapter.port),
       ], { windowsHide: true, timeout: 30000, maxBuffer: 65536 });
       pyocd = JSON.parse(stdout);
+      await renewSessions(true);
     }
     await api('c5/' + sta.id + '/adapters/stop', 'POST', undefined, { sessionId: sessions.get(sta.id)!.id });
 
     let ota: unknown = null;
     if (values['ota-image'] && values['ota-key']) {
+      await renewSessions(true);
       stage = 'signed inactive-slot OTA upload/verify/abort';
       const before = await api<Detail>('c5/' + sta.id, 'GET', sta.route);
       assert.equal(before.ota.phase, 0, 'OTA HIL requires an empty journal');
@@ -215,8 +262,10 @@ try {
       assert.equal(state.received, image.length); assert.equal(state.checkpoint, image.length);
       assert.equal(state.total, image.length); assert.equal(state.pendingBoot, false);
       const uploadMs = performance.now() - uploadStarted;
+      await renewSessions(true);
       const verified = await api<Detail>('c5/' + sta.id, 'GET', sta.route);
       assert.deepEqual(verified.ota, state);
+      await renewSessions();
       await api('c5/' + sta.id + '/ota/abort', 'POST', undefined,
         { sessionId: sessions.get(sta.id)!.id, transport: sta.route, jobId });
       const after = await api<Detail>('c5/' + sta.id, 'GET', sta.route);
@@ -231,29 +280,32 @@ try {
     }
 
     stage = 'SPI reserved pins';
-    await api('c5/' + values.ap + '/pins', 'PUT', undefined,
-      { sessionId: sessions.get(values.ap)!.id, transport: 'p4-local', protocol: 2, pins: [0, 1], hz: 115200 }, 409);
+    await renewSessions(true);
+    await checkReservedPins(api, snapshots, sessions.get(values.ap)!.id, renewSessions);
     stage = 'sustained PING and wireless DAP';
     const times: number[] = [], started = performance.now();
     for (let i = 0; i < cycles; i++) {
+      await renewSessions();
       const before = performance.now();
       await api('p4/ping', 'POST');
       times.push(performance.now() - before);
-      if (i % 50 === 0) await dapInfo(sta.id, sta.route);
+      if (i % 50 === 0) { await renewSessions(); await dapInfo(sta.id, sta.route); }
     }
     stage = 'serial disconnect/reconnect';
+    await renewSessions(true);
     await api('p4/disconnect', 'POST');
     await api('p4/connect', 'POST', undefined, { path: values.port });
     await api('p4/ping', 'POST');
     const afterHardware: C5DeviceInfo[] = [];
     for (const { id, route } of devices) {
       await api('c5/' + id + '/refresh', 'POST', route);
-      await api('c5/' + id + '/session/' + sessions.get(id)!.id + '/renew', 'POST', route);
+      sessions.set(id, await api<C5Session>('c5/' + id + '/session/' + sessions.get(id)!.id + '/renew', 'POST', route));
       await dapInfo(id, route);
       await api('c5/' + id + '/session/' + sessions.get(id)!.id, 'DELETE', route);
       sessions.delete(id);
       const detail = await api<Detail>('c5/' + id, 'GET', route);
       assert.equal(detail.info.leaseActive, false);
+      assert.deepEqual(detail.pins, snapshots.find((snapshot) => snapshot.profile === id)!.detail.pins);
       afterHardware.push(detail.info);
     }
     console.log(JSON.stringify({ result: 'passed', cycles, elapsedMs: Math.round(performance.now() - started),
@@ -287,3 +339,6 @@ try {
   server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await main();
