@@ -1,0 +1,86 @@
+# Air 链路、控制台与协议验收
+
+日期：2026-11-29（Asia/Shanghai）。分支：`wireless-console`。状态：**下述软件与真实链路项目已验证；目标协议正向事务和完整产品验收待验证**。本轮未修改 `VERSION`，未推送、发布、烧录或改变电脑网络。
+
+这里的 air 链路是电脑 Gateway 经 P4 应用 CDC/TBLK、AP C5 SPI link，再由 AP/STA 间认证 TLS 到达 STA C5。`p4-local` 访问 AP，`p4-peer` 访问无线 STA。当前不是 P4 原生 USB CMSIS-DAP Bulk；HTTP 是 Gateway 接口，不是固件协议。
+
+## 本轮提交与隔离验证
+
+| 提交 | 可独立验收的变化 | 隔离验证 |
+|---|---|---|
+| `0883608` | 普通引脚表单 JSON 显式携带所选 `transport`，P4 重连后不先刷新也可由 Gateway 验证并重绑原路由 | 基线加该补丁 `npm run check`：120/120 |
+| `84a66d9` | HIL 显式续租当前拥有者；保留 GPIO 必须收到 `probe_3`；逐项读回 AP/STA CONFIG；不重新获取会话或重试硬件命令 | 累计提交 `npm run check`：127/127；新增 7 项回归 |
+| `e50b267` | 控制台设备页统一展示 Gateway、P4、AP/STA、路由和各协议验收状态；补齐同源模块路由 | 累计提交 `npm run check`：138/138；看板 9 项回归 |
+
+隔离目录只含已提交基线和本轮补丁，没有复制其他协作者未提交实现。完整协作工作区最终 `npm run check` 为 **260/260，0 失败、0 跳过、0 取消**，严格类型检查与 Web 构建通过。两组计数代表不同代码范围，不能互换。
+
+本轮修复了一个实际断环：表单只在 header 携带 P4 路由，JSON 未携带；P4 connectionId 改变后，Gateway 无法按显式请求重绑，返回 `p4_connection_changed`。回归覆盖 local/peer 两路、重连后直接提交、身份与原会话保持、先 INFO 后一次 PINS，且不降级电脑直连、不重放请求。
+
+看板复用现有刷新和状态，不新增轮询或自动硬件操作。AP 只有有效 `p4-local` 身份响应才显示绿色；仅缓存 PING 时显示“上次 PING 成功，当前未复测”。GET P4 状态不会重新 PING。Gateway 列表刷新失败会撤销看板在线状态。四项协议配置与硬件验收分开显示，空 CONFIG、已配置或能力声明均不能让协议自动变成“已验收”。
+
+## 统一推进表
+
+| 工作范围 | 本轮负责人及并发边界 | 已验证 | 下一验收条件 |
+|---|---|---|---|
+| Gateway / 控制台 | 主代理整合；控制台代理负责独立 renderer 与主机回归 | 路由修复、看板、静态模块、工作区 260 项；提交投影 138 项 | 浏览器获准控制后补桌面/移动渲染、焦点、溢出及实际点击 |
+| HIL / 固件主机检查 | 固件代理只改 HIL helper 和对应测试；硬件串口由主代理串行独占 | 新版 HIL 200 轮；C5/P4 主机回归 | 不抢占串口；更长压测按现有续租规则执行 |
+| 链路恢复 | 主代理独占 P4；联调代理只读审查源码与证据 | AP 单次重启恢复、P4 硬复位后复验、STA 后续功能读回 | STA 的有界重启恢复测试因客户端异常中断，需诊断后单独复验 |
+| 并发调度与 HTTP 边界的另一实现 | 原协作者拥有其未提交文件；本轮不纳入 commit | 已随完整工作区通过 260 项 | 仍需其独立提交投影、审查和验收；不能由工作区通过推定已交付 |
+| SWD / UART / SPI / I2C | 目标板负责人确认接线；主机/固件负责人联合执行 | 模型及未配置拒绝路径；真实 DAP INFO | 确认目标、电压、夹具和各协议正向事务，见人工指南 |
+| 目标 OTA / Hosted C5 / 原生 USB | 各独立工程负责人 | 现有边界已核对 | 目标 bootloader、Hosted C5 独立工程及 P4 原生 USB DAP 尚缺实现，不是只差接线 |
+
+各代理只写分配文件。主代理以精确补丁暂存并逐阶段提交，保留其他协作者的未提交内容；没有整工作树暂存、改写历史或推送。后续继续按“明确文件归属、隔离提交检查、独立审查、真实硬件串行验收、commit 固化”的顺序推进。
+
+## 实际硬件与传输准确度
+
+本轮核对 AP 为 `c5-d0cf13e78a98`、STA 为 `c5-cc68c72daab4`。P4 经 ROM 识别为 ESP32-P4 rev3.2，随后 RTS hard reset 返回应用，未写 Flash。应用 CDC 本次为 COM10，P4 USB Serial/JTAG 为 COM9，AP 诊断为 COM7，STA 诊断为 COM8；COM 号不是永久身份，复测前必须重新枚举并核对所有权。
+
+| 检查 | 实际结果 | 证据边界 |
+|---|---|---|
+| 新版 HIL | 200 轮 PING；中位数 4.6785 ms；无线 DAP INFO 6 个样本，中位数 254.3483 ms | 真实 P4/AP/STA；不访问目标 GPIO |
+| 同步与异步交叉 | 顺序、异步流水各 8 条 INFO，逐字节、条数及顺序一致；本次总耗时 2250.0624 / 2001.3234 ms | 小样本，不构成稳定吞吐或性能提升结论 |
+| AP/STA 并发 | HTTP 顺序与跨设备并发 DAP INFO 的响应一致，均为 `00020004` | 证明当前 INFO 路径，不覆盖目标事务并发 |
+| 调试适配 | pyOCD 0.46.1 实际安装包经链路读取 INFO；DAP 2.1.2、1024 字节包 | 不等于 SWD、GDB 或 Flash 验收 |
+| 引脚与会话 | AP 保留引脚明确返回 `probe_3`；双端 CONFIG 与初始快照一致；独占、续租、释放、CDC 重连通过 | 未配置目标协议引脚；生产 60 秒 TTL 未改变 |
+| 协议拒绝 | AP/STA 的 SWD、UART、SPI、I2C 各测一次；AP SPI 为 `probe_3`，其余为 `probe_8` | 源码核对拒绝发生在目标 GPIO I/O 前；不是正向协议收发 |
+
+## 重启与恢复
+
+**AP 重启已验证。** 经实际 Gateway HTTP API 发送一次 REBOOT，串口记录包含 ROM、`rst:0xc SW_CPU`、应用启动、STA ax20 加入及 DHCP。观察到 AP 暂不可用和 STA 离线；恢复循环在 **40,030 ms** 内完成。期间仅重复 PING、INFO、refresh 等读取，没有重放 REBOOT、PINS 或总线写入。最终固定身份、STA HE20、空 CONFIG、无 lease、DAP INFO、新会话与释放通过。
+
+**P4 硬复位后恢复已验证。** 经 USB Serial/JTAG 识别后执行一次 RTS hard reset。AP 不复位，随后 HIL 20 轮、顺序/流水各 8 条字节比较、pyOCD INFO、租约清理通过。两批耗时为 2245.7835 / 2016.4748 ms。本轮未重新测量 USB 协商速度或有效带宽。
+
+**STA 有界恢复验收中断。** 14:43:02（+08:00）唯一一次 STA REBOOT 收到 HTTP 200，随后两次只读 refresh 返回离线；客户端在最终断言与 `finally` 前以 `-1073740791` 异常退出，没有最终结果 JSON。串口捕获了真实重启、HE20 重新关联、IP 和 TLS 握手，但缺少连续的最终检查，不能宣称 90 秒恢复时限已通过。
+
+14:46:13–14:46:14，独立 PowerShell HTTP 客户端确认 P4 PING 和双端 refresh 均为 200；14:46:49–14:46:52，双端新租约、DAP INFO、释放、固定身份、空 CONFIG、空闲 band/OTA、无 lease 均通过。没有再次发送 REBOOT。这证明后续功能可用，不能补出中断期间的恢复耗时。最后 P4 `portOpen=false`，临时 Gateway 已关闭，监听端口不再响应。
+
+客户端使用 Node v24.15.0 / Windows x64，仅加载纯 JavaScript 校验及渲染模块；原生串口在另一 Gateway 进程。现有证据不足以把异常归因于 serialport。查询 14:42:30–14:44:30 的 Windows Application Error/WER 事件未找到匹配项；未获得 dump，根因待验证，不据此修改生产恢复逻辑。
+
+## 主机回归与保留异常
+
+- C5：7 组 C 构建和执行通过；DAP 包含 2066 个接受的 fuzz 输入；pyOCD transport 7/7；Python unittest 41/41。
+- P4：Python unittest 11/11，覆盖帧/CRC、流式解析、USB/SPI 转发、失败、重连与缓存释放。
+- C5 OTA 主机检查使用 SDK/crypto doubles，不能替代真实密码学、安装、掉电或电气证据。本轮无生产固件源码改动，未重新 ESP-IDF 构建或烧录。
+- 首次 `npm run check` 出现 `test/p4-chain-integration.test.ts` 文件级无诊断退出：238 项中 237 通过、1 失败，文件内两项未执行出来。单独复跑 2/2、相关六文件并发 75/75、四个独立并发子进程各 2/2 均通过；后续完整检查 258/258、最终 260/260。未找到可证实根因，后续通过不等于已修复偶发异常。
+- 一次中间检查误发现本机 checkpoint 目录中的 `.test.ts` 副本；副本已改为 `.snapshot`，未放宽测试发现规则或断言。此验证环境问题与上述无诊断退出分别记录。
+- 浏览器控制授权等待超时，没有完成浏览器点击或视觉检查。前端 VM 回归、HTML renderer、同源资源 HTTP 加载、真实 Gateway API 及实际快照渲染输入已经检查；生成 HTML 片段不是浏览器渲染证据。
+
+## 复现入口与本地证据
+
+已有配置、设备空闲且串口所有权明确时，先运行只读预检，再执行主动 HIL。以下端口及本机路径仅对应本轮环境，其他环境应替换为已核实值：
+
+```powershell
+node firmware/bridge-p4/tools/hil-chain.ts --port COM10 --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --preflight-only
+node firmware/bridge-p4/tools/hil-chain.ts --port COM10 --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --cycles 200 --pyocd-python firmware/probe-c5/.local/debug-venv/Scripts/python.exe
+npm run check
+```
+
+HIL 不适用于已配置目标引脚、有其他拥有者或更新中的设备。恢复核查先读当前身份、lease、CONFIG、OTA 和路由；链路返回结果未知时不重放原写入。重启测试需要串口启动日志、仅一次重启的 HTTP 审计、有界只读观察以及最终状态断言；客户端中断时该轮不算通过。
+
+原始日志留在忽略目录 `build/air-console-20261129/`：`final-check.log`、三个 `*-isolated-check.log`、`c5-core.log`、`p4-host.log`、`hardware-preflight.log`、`hardware-chain-final.log`、`console-chain-result.json`、`console-http.jsonl`、AP/STA 串口日志、`p4-reset.log`、`p4-reset-chain.log` 及 `sta-recovery-*-readback.json`。这些本机证据、临时脚本和凭据未提交；提交的是可复用实现、回归与本验收范围记录。
+
+## 尚未闭环的功能
+
+按[人工目标接入指南](target-hardware-acceptance.md)确认目标板型号、I/O 电压、独立供电、SWD 线序和 UART/SPI/I2C 夹具后，才能实测目标协议正向事务。SWD 应接 STA C5 GPIO8/9；AP 对应引脚被 P4 SPI link 占用，两板 3V3 不并联。UART 回环、SPI 已知响应端、I2C 地址与上拉分别确认，不能从 INFO 或拒绝结果推定其可用。
+
+以下仍是独立的交付或验收门槛：真实 SWD/GDB/Flash 与 UART/SPI/I2C 收发；STM32 目标 bootloader；Hosted C5 独立工程；P4 原生 USB CMSIS-DAP v2 Bulk；USB/IP Windows VHCI 与系统枚举；目标 OTA 安装、断点/掉电恢复；真实电气波形、误帧率和有效带宽；双 STA 切频；浏览器实际交互；STA 重启有界恢复复验。前序[多后端记录](debug-backend-validation-2026-11-29.md)中的 pyOCD 旧回调限制和 OpenOCD WSA 10035 告警也继续保留。
