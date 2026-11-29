@@ -11,7 +11,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "build:web": "tsc -p tsconfig.web.json",
     "build": "npm run typecheck && npm run build:web",
-    "test": "npm run build:web && node --test",
+    "test": "npm run build:web && node --test \"test/**/*.test.ts\"",
     "check": "npm run typecheck && npm run test"
   },
   "devDependencies": {
