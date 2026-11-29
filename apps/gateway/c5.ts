@@ -493,6 +493,7 @@ export class C5Registry {
             discoveryAt = Date.now();
             const hints = await this.discovery().catch(() => []);
             for (const record of [a, b]) {
+              if (record.routed) continue;
               const hint = hints.find((item) => item.identity === record.info?.id && item.fingerprint === record.profile.fingerprint && item.port === 443);
               if (hint && this.client(record).host !== hint.host) this.replaceClient(record, hint.host);
             }
@@ -530,6 +531,7 @@ export class C5Registry {
             discoveryAt = Date.now();
             const hints = await this.discovery().catch(() => []);
             for (const record of [a, b]) {
+              if (record.routed) continue;
               const identity = record.info?.id;
               const hint = hints.find((item) => item.identity === identity && item.fingerprint === record.profile.fingerprint && item.port === 443);
               if (hint && this.client(record).host !== hint.host) this.replaceClient(record, hint.host);
@@ -607,9 +609,12 @@ export class C5Registry {
       rtt_ms: median(values.map((sample) => sample.rtt_ms)), samples: 5, measured: times.at(-1) };
   }
   replaceClient(record: C5DeviceRecord, host: string | undefined): void {
-    if (!host) reject(503, 'device_offline', 'C5 has no discovered host.');
+    if (!record.routed && !host) reject(503, 'device_offline', 'C5 has no discovered host.');
     const lease = record.client?.lease ?? 0n; record.client?.close();
-    const client = this.clientFactory({ ...record.profile, host }); client.lease = lease; record.client = client;
+    const client = record.routed ? new RoutedC5Client(record.profile, record.routed,
+      record.client instanceof RoutedC5Client ? record.client.identity : record.profile.identity ?? record.info!.id)
+      : this.clientFactory({ ...record.profile, host: host! });
+    client.lease = lease; record.client = client;
     record.connected = true; record.error = null;
   }
   async renewBandLease(record: C5DeviceRecord): Promise<void> {
