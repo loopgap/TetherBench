@@ -1,6 +1,6 @@
 # C5 Debug and USB Backends
 
-Status: CMSIS-DAP command parsing and local TCP relay are host-tested. C5 radio, GPIO timing, attached target debugging, pyOCD package integration and USB/IP device enumeration have not passed hardware validation. The browser API is specified in [the local C5 Gateway contract](../../../contracts/c5-gateway-api.md).
+Status: CMSIS-DAP parsing, TCP relay, installed OpenOCD/pyOCD integration and USB/IP models are host-tested. Real Gateway/P4/AP/STA INFO passed sequential/pipelined comparison and pyOCD INFO checks. GPIO timing, attached target debugging and USB/IP system enumeration remain unverified. See the [2026-11-29 backend acceptance record](../../../docs/development/debug-backend-validation-2026-11-29.md) for scope and known limitations. The browser API is specified in [the local C5 Gateway contract](../../../contracts/c5-gateway-api.md).
 
 ## OpenOCD over CMSIS-DAP TCP
 
@@ -29,7 +29,7 @@ $env:OPENOCD='C:/Espressif/tools/openocd-esp32/v0.12.0-esp32-20260831/openocd-es
 node firmware/probe-c5/tools/test_debug_backend.ts
 ```
 
-The OpenOCD check compiled the pinned Arm parser with GPIO test stubs and observed 18 command/response exchanges. OpenOCD reached “Interface ready” and exited successfully. On this Windows build, its TCP driver also emitted repeated `WSAGetLastError==10035` errors while polling an empty socket. The check records successful initialization only; it does not establish a clean OpenOCD transport, live wireless behavior, GPIO timing, an attached SWD target, or real target debugging.
+The OpenOCD check compiles the pinned Arm parser with the shared host SWD target model and verifies 26 command/response exchanges: initialization, model IDCODE, AP block write/read and a new request after FAULT. OpenOCD reaches “Interface ready” and exits successfully. On the tested Windows build, its TCP driver still emits 64 `WSAGetLastError==10035` errors while polling an empty socket. These results establish software/model interoperability; they do not establish a clean OpenOCD transport, live wireless OpenOCD behavior, GPIO timing, sticky target-fault recovery or real target debugging.
 
 ## pyOCD adapter
 
@@ -47,7 +47,9 @@ python firmware/probe-c5/tools/pyocd_probe.py --endpoint <profile-id>=<ephemeral
 
 该检查使用真正的 pyOCD 0.46.1 打开 TCP 适配器，读取 CMSIS-DAP INFO 并验证 1024 字节包和单包在途限制。不发出 CONNECT、SWD 或复位命令，因此不证明目标 MCU 调试通过。P4 全链路工具支持 `--pyocd-python <python.exe>`，在自身会话生命周期内执行这一检查。
 
-The standard-library tests cover TCP framing and plugin registration, named endpoint filtering, and error translation using small pyOCD API test doubles. The local C5 debug environment also installs pyOCD 0.46.1; tools/test_pyocd_installed.py verifies real plugin loading plus a CMSIS-DAP open against a bounded local responder. This does not prove radio, GPIO timing, an attached target, or GDB-server operation. Use the same Python environment for the tool and the pyOCD package. The client uses one in-flight packet, exact-length reads, a six-second socket bound and no automatic reconnect or command replay.
+The seven standard-library tests cover TCP framing, plugin registration, endpoint filtering, size boundaries and failures without replay. The local C5 debug environment installs pyOCD 0.46.1; the seven installed-package tests verify the real plugin, synchronous/deferred register operations, flush, 254-word write/255-word read packet boundaries, error mapping and disconnect/timeout behavior against a strict local responder. This does not prove GPIO timing, an attached target, or GDB-server operation. Use the same Python environment for the tool and the pyOCD package. The client uses one in-flight packet, exact-length reads, a six-second socket bound and no automatic reconnect or command replay.
+
+Known pyOCD 0.46.1 limitation: in the tested FAULT case, an explicit `flush()` raises `TransferFaultError`, and invoking its old deferred callback then raises an upstream `AssertionError`. Discard callbacks from that failed batch; a new independent request succeeds without replay on the same connection in this FAULT regression. Disconnects and timeouts close the connection and require an explicit new connection. The installed package is unchanged; see the [dated source evidence](../../../docs/upstream/2026-11-29-pyocd-deferred-errors.md).
 
 Run the installed-package check with:
 
@@ -56,5 +58,7 @@ Run the installed-package check with:
 ## USB/IP models
 
 USB/IP control, import, enumeration descriptors, bulk DAP, UART CDC ACM, and bounded SPI/I2C vendor transactions have host protocol tests. The listener binds to loopback. Actual Windows device enumeration needs a compatible USB/IP client/VHCI driver and separate target validation. The current descriptor VID/PID is for laboratory development only. UART CDC uses the C5 UART configuration; SPI and I2C are vendor protocols, not standard USB serial interfaces.
+
+`test/debug-transports.test.ts` compares exact TCP bytes and order across immediate/deferred completion, segmentation and concurrent submissions. `test/usbip-accuracy.test.ts` adds nine model checks for both bulk-read orders, maximum payloads, UART chunking, queue recovery and short receive buffers. Neither test bypasses the single-command limit or proves a physical bus transfer.
 
 Do not describe a TCP CMSIS-DAP relay or a passing USB/IP packet test as a virtual USB device attached to Windows. Do not claim SWD or bus electrical behavior from the parser and model tests.
