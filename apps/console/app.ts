@@ -10,14 +10,14 @@ interface Exchange { byteLength: number; data: string }
 interface ApiErrorBody { error?: { message?: string } }
 interface ApiRequestError extends Error { status: number }
 interface RequestOptions { method?: string; body?: unknown }
-type ElementId = 'service-dot' | 'service-label' | 'project-version' | 'refresh-button' | 'connect-button'
+type ElementId = 'project-version' | 'refresh-button' | 'connect-button'
   | 'device-count' | 'device-list' | 'selected-name' | 'selected-id' | 'session-state' | 'acquire-button'
   | 'release-button' | 'disconnect-button' | 'exchange-form' | 'exchange-data' | 'exchange-button'
   | 'exchange-result' | 'announcer';
 
 const api = '/api/v1';
 const elementIds: ElementId[] = [
-  'service-dot', 'service-label', 'project-version', 'refresh-button', 'connect-button', 'device-count', 'device-list',
+  'project-version', 'refresh-button', 'connect-button', 'device-count', 'device-list',
   'selected-name', 'selected-id', 'session-state', 'acquire-button', 'release-button', 'disconnect-button',
   'exchange-form', 'exchange-data', 'exchange-button', 'exchange-result', 'announcer',
 ];
@@ -171,8 +171,6 @@ async function loadDevices(): Promise<void> {
   if (browserProbeId && !devices.some((device) => device.id === browserProbeId)) clearBrowserProbe();
   heartbeat();
   elements['project-version'].textContent = health.version;
-  elements['service-label'].textContent = 'Gateway 已就绪';
-  elements['service-dot'].classList.add('online');
   render();
 }
 function refresh(): Promise<void> {
@@ -180,8 +178,6 @@ function refresh(): Promise<void> {
   return refreshPromise;
 }
 function unavailable(error: unknown): void {
-  elements['service-label'].textContent = 'Gateway 未连接';
-  elements['service-dot'].classList.remove('online');
   announce(errorMessage(error));
 }
 async function mutate(action: () => Promise<void>): Promise<void> {

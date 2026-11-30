@@ -216,8 +216,9 @@ export async function handleC5({ request, response, pathname, registry, adapters
   const id = decodeURIComponent(encodedId), action = match[2] ?? '', record = registry.record(id);
   const headerSession = request.headers['x-tetherbench-session'];
   if (request.method === 'POST' && action === 'refresh') {
-    empty(request); await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry, typeof headerSession === 'string' ? headerSession : undefined);
-    json(response, 200, await registry.status(id)); return true;
+    const transport = request.headers['x-tetherbench-transport'];
+    empty(request); await p4Transport(transport, p4Bridge, record, registry, typeof headerSession === 'string' ? headerSession : undefined);
+    json(response, 200, await registry.status(id, transport === 'wifi')); return true;
   }
   if (request.method === 'GET' && !action) {
     await p4Transport(request.headers['x-tetherbench-transport'], p4Bridge, record, registry, typeof headerSession === 'string' ? headerSession : undefined);

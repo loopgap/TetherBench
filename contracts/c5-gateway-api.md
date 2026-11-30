@@ -25,9 +25,10 @@ P4 PING preserves typed transport errors: offline/disconnected/not-ready return 
 | `GET /api/v1/c5` | Return `{ devices, discoveryError, limits }`; configured devices are polled and unpaired discovery replies are not trusted. Limits currently report 16 devices, 4096-byte firmware payloads and 1024-byte bus transactions. |
 | `POST /api/v1/c5/discover` | Refresh configured devices and return `{ devices, discoveryError }`. Request body must be empty. |
 | `GET /api/v1/c5/{id}` | Return `{ info, ota, pins }` for a connected device. `pins` is ordered SWD, UART, SPI, I2C. |
-| `POST /api/v1/c5/{id}/refresh` | Empty body. With `X-TetherBench-Transport: p4-local` or `p4-peer`, identify and bind that endpoint, including an initially offline profile, then return `{ info, ota, pins }`. `wifi` selects the provisioned Wi-Fi route. |
+| `POST /api/v1/c5/{id}/refresh` | Empty body. With `X-TetherBench-Transport: p4-local` or `p4-peer`, identify and bind that endpoint, including an initially offline profile, then return `{ info, ota, pins }`. `wifi` selects the provisioned Wi-Fi route and can reconnect an offline profile using verified address candidates. The request probes only the selected profile and does not acquire a session. |
 | `GET /api/v1/c5/{id}/adapters` | Return locally active adapters, if any. |
 | `GET /api/v1/p4` | Return the bounded serial-port list and active P4 bridge state. USB speed is reported as unknown until descriptor-level evidence is available. |
+| `GET /api/v1/p4/status` | Return `{ portOpen, port, linkState, ap }` from the current bridge state without enumerating host serial ports or sending PING. |
 | `POST /api/v1/p4/connect` | `{ path }`; open only the explicitly selected application CDC path, keep DTR/RTS low, and do not reset the board. Reject the recognized USB Serial/JTAG programming interface. |
 | `POST /api/v1/p4/ping` | Empty JSON body; verify a live P4 TBLK link to an AP-role C5 before routed operations are enabled. |
 | `POST /api/v1/p4/disconnect` | Empty JSON body; close the selected application CDC path. |

@@ -187,6 +187,9 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       fail(400, 'invalid_url', 'Request URL is invalid.');
     }
     const pathname = url.pathname;
+    if (request.method === 'GET' && pathname === '/api/v1/p4/status') {
+      json(response, 200, p4Bridge.status()); return;
+    }
     if (request.method === 'GET' && pathname === '/api/v1/p4') {
       const listed = await p4Bridge.listPorts();
       json(response, 200, { ...p4Bridge.status(), ...listed }); return;

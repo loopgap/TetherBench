@@ -789,6 +789,34 @@ export class C5Registry {
     if (!session) reject(409, 'session_expired', 'C5 session is missing or expired.');
     await this.renewOwned(record, session.id);
   }
+  private async refreshWifi(record: C5DeviceRecord, hints: C5ScanHint[]): Promise<C5DeviceInfo> {
+    if (record.routed) reject(409, 'device_route_changed', 'C5 transport changed while waiting to refresh.');
+    const candidates = [record.client?.host ?? record.profile.host, ...hints
+      .filter((hint) => hint.fingerprint === record.profile.fingerprint && hint.port === 443
+        && (!this.identities.has(record.id) || hint.identity === this.identities.get(record.id))).map((hint) => hint.host)]
+      .filter((host, index, all): host is string => validHost(host) && all.indexOf(host) === index).slice(0, 3);
+    let lastError;
+    for (const host of candidates) {
+      let client = record.client;
+      if (!client || client.closed || client.host !== host) {
+        const lease = client?.lease ?? 0n; client?.close();
+        client = this.clientFactory({ ...record.profile, host }); client.lease = lease; record.client = client;
+      }
+      try {
+        const info = await this.readInfo(record, client);
+        record.error = null;
+        record.lastSeenAt = new Date(this.now()).toISOString();
+        return info;
+      } catch (error) {
+        client.close(); record.connected = false; record.error = errorMessage(error); lastError = error;
+        if (this.closed) throw error;
+      }
+    }
+    if (lastError !== undefined) throw lastError;
+    record.connected = false;
+    record.error = '未发现匹配设备；请确认热点以 Wi-Fi 6 工作。';
+    reject(503, 'device_offline', record.error);
+  }
   async refresh(automatic = false): Promise<C5DeviceSummary[]> {
     if (this.closed) return this.list();
     if (this.refreshing) return this.refreshing;
@@ -814,31 +842,7 @@ export class C5Registry {
             }, { offline: true, background: true });
             return;
           }
-          const candidates = [record.client?.host ?? record.profile.host, ...hints
-            .filter((hint) => hint.fingerprint === record.profile.fingerprint && hint.port === 443
-              && (!this.identities.has(record.id) || hint.identity === this.identities.get(record.id))).map((hint) => hint.host)]
-            .filter((host, index, all): host is string => validHost(host) && all.indexOf(host) === index).slice(0, 3);
-          if (!candidates.length) { record.connected = false; record.error = '未发现匹配设备；请确认热点以 Wi-Fi 6 工作。'; return; }
-          await this.run(id, async (item) => {
-            let lastError;
-            for (const host of candidates) {
-              let client = item.client;
-              if (!client || client.closed || client.host !== host) {
-                const lease = client?.lease ?? 0n; client?.close();
-                client = this.clientFactory({ ...item.profile, host }); client.lease = lease; item.client = client;
-              }
-              try {
-                await this.readInfo(item, client);
-                item.error = null;
-                item.lastSeenAt = new Date(this.now()).toISOString(); return;
-              } catch (error) {
-                client.close(); item.connected = false; item.error = errorMessage(error); lastError = error;
-                if (this.closed) throw error;
-              }
-            }
-            if (lastError !== undefined) throw lastError;
-            reject(503, 'device_offline', 'No matching C5 endpoint was available.');
-          }, { offline: true, background: true });
+          await this.run(id, (item) => this.refreshWifi(item, hints), { offline: true, background: true });
         } finally {
           if (record.connected) this.recovery.delete(id);
           else if (!this.closed) {
@@ -941,17 +945,19 @@ export class C5Registry {
       return data;
     }, { wait, signal: adapter?.controller.signal });
   }
-  async status(id: string): Promise<{ info: C5DeviceInfo; ota: C5OtaState; pins: C5PinConfiguration[] }> {
+  async status(id: string, reconnectWifi = false): Promise<{ info: C5DeviceInfo; ota: C5OtaState; pins: C5PinConfiguration[] }> {
     return this.run(id, async (record) => {
-      const client = this.client(record);
-      const info = await this.readInfo(record, client);
+      if (reconnectWifi && record.routed) reject(409, 'device_route_changed', 'C5 transport changed while waiting to refresh.');
+      const info = reconnectWifi && (!record.connected || !record.client || record.client.closed)
+        ? await this.refreshWifi(record, await this.discovery().catch(() => []))
+        : await this.readInfo(record);
       record.ota = decodeC5Ota(await this.client(record).rpc(OP.OTA_STATUS, Buffer.alloc(0), 0n));
       if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
       const data = await this.client(record).rpc(OP.CONFIG, Buffer.alloc(0), 0n);
       const pins = decodeC5Pins(data);
       record.lastSeenAt = new Date(this.now()).toISOString();
       return { info, ota: record.ota, pins };
-    }, { wait: true });
+    }, { wait: true, offline: reconnectWifi });
   }
   async maintain(): Promise<void> {
     if (this.closed) return;

@@ -106,6 +106,33 @@ test('C5 frames reject truncation, mismatched owners and oversized data', () => 
   assert.throws(() => decodeResponse(encodeFrame(OP.INFO, 1, 0n, Buffer.alloc(0), 0x8004), OP.INFO, 1, 0n), ProbeError);
 });
 
+test('per-probe Wi-Fi refresh reconnects the selected offline profile without probing its neighbor', async (t) => {
+  const { registry, clients } = fixtures();
+  clearInterval(registry.timer);
+  await registry.refresh();
+  const session = await registry.acquire('probe-1');
+  const first = registry.record('probe-1');
+  first.client?.close();
+  first.connected = false;
+  clients.find(({ id }) => id === 'probe-2')!.info = async () => assert.fail('The other probe must not be queried.');
+  const server = createGatewayServer({ c5Registry: registry });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  const endpoint = loopbackUrl(server) + '/api/v1/c5/probe-1';
+  const headers = { 'X-TetherBench-Transport': 'wifi', 'X-TetherBench-Session': session.id };
+  assert.equal((await fetch(endpoint, { headers })).status, 503);
+  const response = await fetch(endpoint + '/refresh', { method: 'POST', headers });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).info.id, 'c5-000000000001');
+  assert.equal(first.connected, true);
+  assert.equal(first.session?.id, session.id);
+  assert.equal(first.client?.lease, 42n);
+  assert.deepEqual(clients.map(({ id }) => id).sort(), ['probe-1', 'probe-1', 'probe-2']);
+  assert.equal(registry.record('probe-2').connected, true);
+});
+
 test('P4 provides identity-checked status, leases, DAP and recovery without a host Wi-Fi connection', async () => {
   let directConnections = 0, discoveries = 0, failUnknown = false, failLease = false, wrongIdentity = false, wrongRole = false;
   const profiles: C5Profile[] = [1, 2].map((number) => ({ id: 'probe-' + number, name: 'C5 ' + number,
@@ -117,7 +144,15 @@ test('P4 provides identity-checked status, leases, DAP and recovery without a ho
     close(callback?: (error: Error | null) => void) { this.isOpen = false; this.end(); this.emit('close'); callback?.(null); }
   }
   let port: Port;
-  const ports: P4PortFactory = { async list(): Promise<P4PortDescriptor[]> { return [{ path: 'P4-HS-CANDIDATE' }]; }, async open() { port = new Port(); return port; } };
+  let enumerations = 0, failEnumeration = false;
+  const ports: P4PortFactory = {
+    async list(): Promise<P4PortDescriptor[]> {
+      enumerations++;
+      if (failEnumeration) throw new Error('Serial enumeration is unavailable.');
+      return [{ path: 'P4-HS-CANDIDATE' }];
+    },
+    async open() { port = new Port(); return port; },
+  };
   const seen: Array<{ route: string; op: number; payload: Buffer; lease: bigint }> = [];
   const bridge = new P4Bridge({ ports, createClient: () => ({
     async ping() { return { role: 'AP C5', linkProfile: 1, wifiReady: true, channel: 36, rssiDbm: -40 }; },
@@ -148,6 +183,14 @@ test('P4 provides identity-checked status, leases, DAP and recovery without a ho
     assert.equal(connected.status, 200);
     const ping = await fetch(`http://127.0.0.1:${address.port}/api/v1/p4/ping`, { method: 'POST' });
     assert.equal(ping.status, 200);
+    const previousEnumerations = enumerations;
+    failEnumeration = true;
+    const status = await fetch(base + '/api/v1/p4/status');
+    assert.equal(status.status, 200);
+    assert.deepEqual(await status.json(), bridge.status());
+    assert.equal(bridge.status().linkState, 'ready');
+    assert.equal(enumerations, previousEnumerations);
+    failEnumeration = false;
     assert.equal((await fetch(base + '/api/v1/c5/probe-2', { headers: peerHeaders })).status, 200);
     assert.equal((await fetch(base + '/api/v1/c5/probe-1/refresh', { method: 'POST', headers: localHeaders })).status, 200);
     const acquired = await fetch(base + '/api/v1/c5/probe-2/session', { method: 'POST', headers: peerHeaders });

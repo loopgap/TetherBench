@@ -16,15 +16,16 @@ function deferred<T>() {
 async function page(savedSessions: string | null = null, options: { fetch?: (url: string, init?: RequestInit) => Promise<unknown>; XMLHttpRequest?: new () => unknown } = {}) {
   const elements = new Map<string, any>(), state: { reduced: boolean; animations: any[]; cancelledAnimations: number } = { reduced: false, animations: [], cancelledAnimations: 0 };
   const storage = new Map<string, string>(savedSessions ? [['tetherbench.c5.sessions', savedSessions]] : []);
-  const document: any = { activeElement: null, title: '',
+  const document: any = { activeElement: null, title: '', hidden: false, listeners: new Map(),
     getElementById(id: string) { if (!elements.has(id)) elements.set(id, new Element('DIV', { id })); return elements.get(id); },
     querySelectorAll() { return navigation; },
     querySelector() { return new Element('A'); },
+    addEventListener(event: string, listener: () => unknown) { document.listeners.set(event, listener); },
   };
   class Element {
     [key: string]: any;
     listeners = new Map<string, (event: any) => unknown>();
-    constructor(tagName: string, attributes: Record<string, string> = {}) { this.tagName = tagName; this.attributes = attributes; this.name = attributes.name; this.type = attributes.type; this.value = ''; this.files = []; this.dataset = {}; }
+    constructor(tagName: string, attributes: Record<string, string> = {}) { this.tagName = tagName; this.attributes = attributes; this.name = attributes.name; this.type = attributes.type; this.value = ''; this.files = []; this.dataset = {}; this.classList = { toggle() {} }; }
     getAttribute(name: string): string | null { return this.attributes[name] ?? null; }
     setAttribute(name: string, value: string): void { this.attributes[name] = value; }
     removeAttribute(name: string): void { delete this.attributes[name]; }
@@ -32,6 +33,7 @@ async function page(savedSessions: string | null = null, options: { fetch?: (url
     closest(): this { return this; }
     matches(selector: string): boolean { return selector === ':disabled' && this.disabled; }
     focus() { document.activeElement = this; }
+    scrollIntoView(options: ScrollIntoViewOptions) { this.scrollOptions = options; }
     setSelectionRange(start: number, end: number): void { this.selectionStart = start; this.selectionEnd = end; }
   }
   const navigation: any[] = ['devices', 'sessions', 'activity', 'settings', 'simulation'].map((name: string) => Object.assign(new Element('A'), { hash: '#/' + name }));
@@ -55,6 +57,11 @@ async function page(savedSessions: string | null = null, options: { fetch?: (url
     }
     const title = new Element('H2', { id: 'c5-page-title', tabindex: '-1' });
     root.fields.push(title); elements.set('c5-page-title', title); document.activeElement = null;
+    if (value.includes('id="device-view-content"')) {
+      const content = new Element('SECTION', { id: 'device-view-content', tabindex: '-1' });
+      content.animate = animate('device-view-content');
+      elements.set('device-view-content', content); root.fields.push(content);
+    } else elements.delete('device-view-content');
   } });
   const context: any = vm.createContext({ ...model, deviceConnectionState, renderChainDashboard, Element, document, location: { hash: '#/devices' },
     sessionStorage: { getItem(key: string) { return storage.get(key) ?? null; }, setItem(key: string, value: string) { storage.set(key, value); }, removeItem(key: string) { storage.delete(key); } },
@@ -64,6 +71,8 @@ async function page(savedSessions: string | null = null, options: { fetch?: (url
         return { ok: true, json: async () => ({ devices: [{ id, name: id, host: null, connected: false, info: null, sessionActive: true, lastSeenAt: null, error: null, ota: null, adapter: null }], discoveryError: null }) };
       }
       if (savedSessions && url.includes('/session/')) throw new TypeError('temporary network failure');
+      if (url === '/api/v1/p4') return { ok: true, json: async () => ({ ports: [], truncated: false }) };
+      if (url === '/api/v1/p4/status') return { ok: true, json: async () => ({ portOpen: false, port: null, linkState: 'unchecked', ap: null }) };
       return { ok: true, json: async () => ({ devices: [] }) };
     }),
     AbortSignal, Blob, setTimeout() {}, addEventListener() {}, scrollTo() {}, matchMedia: () => ({ matches: state.reduced }),
@@ -105,9 +114,9 @@ test('navigation updates its title and focus, and respects reduced motion', asyn
   view.state.reduced = false; view.context.location.hash = '#/activity';
   await view.run('navigate()');
   assert.equal(view.state.animations.length, before + 1);
-  assert.equal(view.state.animations[0].options.duration, 240);
+  assert.equal(view.state.animations[0].options.duration, 210);
   assert.equal(view.state.animations[0].target, 'wireless-view');
-  assert.match(view.state.animations[0].frames[0].transform, /scale\(\.995\)/);
+  assert.equal(view.state.animations[0].frames[0].transform, 'translateY(6px)');
   view.context.location.hash = '#/sessions';
   await view.run('navigate()');
   assert.equal(view.state.cancelledAnimations, 2);
@@ -115,6 +124,55 @@ test('navigation updates its title and focus, and respects reduced motion', asyn
   await view.run('navigate()');
   assert.equal(view.state.animations.at(-1).target, 'prototype-view');
   assert.equal(view.state.cancelledAnimations, 3);
+});
+
+test('switching tabs on the same device animates just the destination content and moves focus there', async () => {
+  const view = await page();
+  view.run('devices = [{ id: "probe", name: "C5", connected: false }]; location.hash = "#/devices/probe/overview"');
+  await view.run('navigate()');
+  view.context.location.hash = '#/devices/probe/wifi';
+  await view.run('navigate()');
+  assert.equal(view.state.animations.at(-1).target, 'device-view-content');
+  assert.equal(view.state.animations.at(-1).frames[0].transform, 'translateX(6px)');
+  assert.equal(view.document.activeElement, view.document.getElementById('device-view-content'));
+  assert.match(view.root.innerHTML, /class="panel-grid wireless-panels"/);
+  view.context.location.hash = '#/devices/probe/pins';
+  await view.run('navigate()');
+  assert.equal(view.state.animations.at(-1).frames[0].transform, 'translateX(-6px)');
+  assert.match(view.root.innerHTML, /aria-label="引脚配置"/);
+  const pins = view.root.innerHTML.match(/class="panel-grid pins-grid">([\s\S]+)<\/div><\/section>/)?.[1];
+  assert.deepEqual([...String(pins).matchAll(/data-form="pins" data-protocol="(\d)"/g)].map((match) => match[1]), ['1', '2', '3', '4']);
+});
+
+test('the P4 shortcut focuses the bridge without a request and follows reduced motion', async () => {
+  const view = await page();
+  view.context.fetch = async () => { throw new Error('The shortcut must not request device state'); };
+  const shortcut = new view.Element('BUTTON'); shortcut.dataset.action = 'p4-jump';
+  const panel = view.document.getElementById('p4-panel');
+  await view.root.listeners.get('click')({ target: shortcut });
+  assert.strictEqual(view.document.activeElement, panel);
+  assert.equal(panel.scrollOptions.behavior, 'smooth');
+  view.state.reduced = true;
+  await view.root.listeners.get('click')({ target: shortcut });
+  assert.equal(panel.scrollOptions.behavior, 'instant');
+  assert.equal(view.context.location.hash, '#/devices');
+});
+
+test('a passive status request does not swallow an explicit discovery', async () => {
+  const view = await page();
+  const pending = deferred<unknown>();
+  const requests: string[] = [];
+  const response = { ok: true, json: async () => ({ devices: [] }) };
+  view.context.fetch = async (url: string) => {
+    requests.push(url);
+    return url === '/api/v1/c5' ? pending.promise : response;
+  };
+  const passive = view.run('refresh()');
+  const discovery = view.run('refresh({ discover: true, paint: false })');
+  assert.deepEqual(requests, ['/api/v1/c5']);
+  pending.resolve(response);
+  await Promise.all([passive, discovery]);
+  assert.deepEqual(requests, ['/api/v1/c5', '/api/v1/p4/status', '/api/v1/c5/discover', '/api/v1/p4/status']);
 });
 
 test('console shell removes repeated environment copy and uses a distinct connection mark', async () => {
@@ -133,6 +191,8 @@ test('console shell removes repeated environment copy and uses a distinct connec
 test('console stylesheet keeps touch targets, visible focus and reduced motion support', async () => {
   const css = await readFile(new URL('../apps/console/styles.css', import.meta.url), 'utf8');
   assert.match(css, /:focus-visible\s*\{[^}]*outline/);
+  assert.match(css, /\[tabindex="-1"\]:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none/);
+  assert.doesNotMatch(css, /#device-view-content:focus\s*\{\s*outline:\s*none/);
   assert.match(css, /\.workspace-tabs a\s*\{[^}]*min-height:\s*44px/);
   assert.match(css, /\.sidebar a\s*\{[^}]*min-height:\s*54px/);
   assert.match(css, /@media \(prefers-reduced-motion:\s*reduce\)/);
@@ -158,10 +218,73 @@ test('the unified dashboard reports a failed refresh without presenting cached P
   const view = await page();
   assert.match(view.root.innerHTML, /连接与验收看板/);
   assert.match(view.root.innerHTML, /最近请求成功/);
+  assert.equal(view.document.getElementById('service-label').textContent, 'Gateway 已就绪');
   view.context.fetch = async () => { throw new Error('Gateway stopped'); };
   await view.run('refresh().catch(() => {})');
   assert.match(view.root.innerHTML, /最近请求失败/);
   assert.doesNotMatch(view.root.innerHTML, /badge online/);
+  assert.equal(view.document.getElementById('service-label').textContent, 'Gateway 未连接');
+});
+
+test('device tabs share the first detail read and keep the focused section when it completes', async () => {
+  const pending = deferred<unknown>();
+  const info = { id: 'c5-probe' };
+  const profiles = [{ id: 'probe', name: 'Probe', connected: true, host: '192.168.4.2', info }];
+  let statusReads = 0;
+  const view = await page(null, { fetch: async (url) => {
+    if (url === '/api/v1/c5/probe') { statusReads++; return pending.promise; }
+    return { ok: true, json: async () => ({ devices: profiles }) };
+  } });
+
+  view.context.location.hash = '#/devices/probe/overview';
+  const first = view.run('navigate()');
+  view.context.location.hash = '#/devices/probe/pins';
+  const second = view.run('navigate()');
+  const section = view.document.getElementById('device-view-content');
+  pending.resolve({ ok: true, json: async () => ({ info, ota: null, pins: [] }) });
+  await Promise.all([first, second]);
+  assert.equal(statusReads, 1);
+  assert.equal(view.document.activeElement, section);
+  assert.match(section.innerHTML, /协议引脚/);
+
+  for (const tab of ['debug', 'wifi', 'overview']) {
+    view.context.location.hash = '#/devices/probe/' + tab;
+    await view.run('navigate()');
+  }
+  assert.equal(statusReads, 1);
+  view.run('statusFreshUntil.set("probe", 0)');
+  view.context.location.hash = '#/devices/probe/pins';
+  await view.run('navigate()');
+  assert.equal(statusReads, 2);
+});
+
+test('reconnecting a probe reads its selected route and leaves other offline probes alone', async () => {
+  const info = { id: 'c5-sta', wifi: { ap: false } };
+  const profiles = ['sta', 'other'].map((id) => ({ id, name: id, connected: false, host: 'p4-peer', info }));
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const bridge = { portOpen: true, linkState: 'ready', ap: { role: 'AP C5' } };
+  const view = await page(null, { fetch: async (url, init) => {
+    requests.push({ url, init });
+    if (url === '/api/v1/c5/sta/refresh') {
+      profiles[0].connected = true;
+      return { ok: true, json: async () => ({ info, ota: null, pins: [] }) };
+    }
+    return { ok: true, json: async () => url === '/api/v1/c5' ? { devices: profiles } : bridge };
+  } });
+  view.run('transports = { sta: "p4-peer", other: "p4-peer" }; location.hash = "#/devices/sta/debug"; route = parseRoute(location.hash); render()');
+  const reconnect = new view.Element('BUTTON');
+  reconnect.dataset.action = 'reconnect';
+  reconnect.textContent = '重新连接';
+  requests.length = 0;
+  await view.root.listeners.get('click')({ target: reconnect });
+  assert.deepEqual(requests.map(({ url }) => url), ['/api/v1/p4/status', '/api/v1/c5/sta/refresh', '/api/v1/c5', '/api/v1/p4/status']);
+  assert.equal(requests[1].init?.method, 'POST');
+  assert.equal((requests[1].init?.headers as Record<string, string>)['X-TetherBench-Transport'], 'p4-peer');
+  assert.match(view.root.innerHTML, /探针身份与状态已读回/);
+  view.run('route = parseRoute("#/devices/other/debug"); render()');
+  assert.doesNotMatch(view.root.innerHTML, /探针身份与状态已读回/);
+  view.run('route = parseRoute("#/activity"); render()');
+  assert.match(view.root.innerHTML, /sta · 重新连接 · 探针身份与状态已读回/);
 });
 
 for (const failure of ['disconnect', 'p4-status', 'gateway', 'route'] as const) {
@@ -177,7 +300,8 @@ for (const failure of ['disconnect', 'p4-status', 'gateway', 'route'] as const) 
     const view = await page(null, { fetch: async (url) => {
       requests.push(url);
       if (url === '/api/v1/c5') return { ok: true, json: async () => ({ devices }) };
-      if (url === '/api/v1/p4') return { ok: true, json: async () => disconnected
+      if (url === '/api/v1/p4') return { ok: true, json: async () => ({ ports: [], truncated: false }) };
+      if (url === '/api/v1/p4/status') return { ok: true, json: async () => disconnected
         ? { ...bridge, portOpen: false, linkState: 'unchecked', ap: null } : bridge };
       if (url === '/api/v1/p4/disconnect') { disconnected = true; return { ok: true, json: async () => ({ disconnected: true }) }; }
       throw new Error('Unexpected request: ' + url);
@@ -226,20 +350,53 @@ for (const failure of ['disconnect', 'p4-status', 'gateway', 'route'] as const) 
 }
 
 test('P4 management shows explicit ports without claiming a USB speed, and device routes are selectable', async () => {
-  const view = await page();
-  view.run('p4 = ' + JSON.stringify({ portOpen: false, port: null, linkState: 'unchecked', ap: null, truncated: false, ports: [
+  const requests: string[] = [];
+  const ports = [
     { path: 'COM9', role: 'usb-serial-jtag', purpose: 'P4 programming and board diagnostics', selectable: false, usbSpeed: 'not-reported' },
     { path: 'COM10', role: 'p4-app-cdc-candidate', purpose: 'P4 bridge candidate', selectable: true, usbSpeed: 'not-reported' },
-  ] }));
-  view.run('route = parseRoute("#/devices"); render()');
+  ];
+  let connected = false, failEnumeration = false;
+  const view = await page(null, { fetch: async (url) => {
+    requests.push(url);
+    if (url === '/api/v1/p4' && failEnumeration) return { ok: false, status: 500, json: async () => ({ error: { message: 'Enumeration failed' } }) };
+    const data = url === '/api/v1/p4' ? { ports, truncated: false }
+      : url === '/api/v1/p4/status' ? { portOpen: connected, port: connected ? ports[1] : null, linkState: connected ? 'ready' : 'unchecked', ap: null }
+      : { devices: [] };
+    return { ok: true, json: async () => data };
+  } });
   assert.match(view.root.innerHTML, /P4 数据桥/);
   assert.match(view.root.innerHTML, /USB 速度<\/dt><dd>—<\/dd>/);
   assert.match(view.root.innerHTML, /value="COM9"[^>]*disabled/);
   assert.match(view.root.innerHTML, /value="COM10"/);
   assert.match(view.root.innerHTML, /value="">手动选择端口/);
+  const connectButton = () => view.root.innerHTML.match(/<button[^>]*data-action="p4-connect"[^>]*>/)?.[0] ?? '';
+  assert.match(connectButton(), / disabled/);
+  const select = view.root.fields.find((field: any) => field.name === 'p4-port');
+  select.value = 'COM10'; select.focus();
+  await view.root.listeners.get('change')({ target: select });
+  assert.match(view.root.innerHTML, /value="COM10" selected/);
+  assert.match(connectButton(), /p4-connect/);
+  assert.doesNotMatch(connectButton(), / disabled/);
+  assert.equal(view.document.activeElement.name, 'p4-port');
 
-  view.run('p4.portOpen = true; p4.port = p4.ports[1]; render()');
+  assert.equal(requests.filter((url) => url === '/api/v1/p4').length, 1);
+  requests.length = 0;
+  connected = true;
+  await view.run('tick()');
+  assert.deepEqual(requests, ['/api/v1/c5', '/api/v1/p4/status']);
   assert.match(view.root.innerHTML, /USB 速度未报告/);
+  assert.match(view.root.innerHTML, /AP 链路已验证/);
+
+  failEnumeration = true;
+  const refreshPorts = new view.Element('BUTTON'); refreshPorts.dataset.action = 'p4-refresh';
+  await view.root.listeners.get('click')({ target: refreshPorts });
+  assert.match(view.root.innerHTML, /读取串口失败。Enumeration failed/);
+  assert.match(view.root.innerHTML, /AP 链路已验证/);
+  assert.doesNotMatch(view.root.innerHTML, /value="COM10"/);
+  failEnumeration = false;
+  await view.root.listeners.get('click')({ target: refreshPorts });
+  assert.match(view.root.innerHTML, /value="COM10"/);
+  assert.doesNotMatch(view.root.innerHTML, /读取串口失败/);
 
   view.run('devices = [{ id: "probe-1", name: "STA C5", host: null, connected: true, info: null, sessionActive: false, lastSeenAt: null, error: null, ota: null, adapter: null }]; transports["probe-1"] = "p4-peer"; route = parseRoute("#/devices/probe-1/debug"); render()');
   assert.match(view.root.innerHTML, /P4 业务 USB → AP C5 → 从机 C5/);
@@ -250,7 +407,8 @@ test('console includes the selected P4 transport in C5 RPC requests', async () =
   const requests: Array<{ url: string; init?: RequestInit }> = [];
   const view = await page(null, { fetch: async (url: string, init?: RequestInit) => {
     requests.push({ url, init });
-    return { ok: true, json: async () => ({ data: '00f0', byteLength: 2, transactionMs: 1 }) };
+    return { ok: true, json: async () => url === '/api/v1/c5' ? { devices: [] }
+      : { data: '00f0', byteLength: 2, transactionMs: 1 } };
   } });
   requests.length = 0;
   view.run('transports["probe-1"] = "p4-peer"');
@@ -337,6 +495,32 @@ test('wireless status reads HE20 from the negotiated capability, not the PHY dia
 
   view.run('devices[0].info.wifi = { ap: true, ip: "192.168.4.1", channel: 6, rssi: -40, phy: -1, he20: null }; render()');
   assert.match(view.root.innerHTML, /Wi-Fi 6 HE20<\/dt><dd>未报告<\/dd>/);
+});
+
+test('wireless tuning lists compatible peers and explains blockers without sending a switch request', async () => {
+  const view = await page();
+  const online = { connected: true, host: '192.168.4.2', info: { bandStage: 0, wifi: { ap: false, he20: true, channel: 36 } } };
+  view.context.profiles = [
+    { ...online, id: 'here', name: 'Main STA' },
+    { ...online, id: 'peer', name: 'Peer STA' },
+    { ...online, id: 'ap', name: 'Bench AP', info: { ...online.info, wifi: { ...online.info.wifi, ap: true } } },
+    { ...online, id: 'uart', name: 'UART C5', adapter: 'usb-uart' },
+    { ...online, id: 'other', name: 'Occupied C5', sessionActive: true },
+    { ...online, id: 'pins', name: 'Configured C5' },
+  ];
+  const requests: string[] = [];
+  view.context.fetch = async (url: string) => { requests.push(url); throw new Error('Unexpected request'); };
+  view.run('devices = profiles; sessions.here = { id: "owner" }; details.set("pins", { pins: [{ protocol: 1, count: 2 }] }); statusFreshUntil.set("pins", Date.now() + 60000); route = parseRoute("#/devices/here/wifi"); render()');
+  assert.match(view.root.innerHTML, /可选择 1 台候选设备/);
+  assert.match(view.root.innerHTML, /<option value="peer">Peer STA · 信道 36 · 引脚待核查/);
+  for (const id of ['ap', 'uart', 'other', 'pins']) assert.doesNotMatch(view.root.innerHTML, new RegExp(`<option value="${id}">`));
+  for (const reason of ['需要已协商 Wi-Fi 6 HE20 的 STA', '需先停止调试适配器', '会话由其他客户端持有', '需先释放 SWD 引脚']) assert.ok(view.root.innerHTML.includes(reason));
+  view.run('statusFreshUntil.set("pins", 0); render()');
+  assert.match(view.root.innerHTML, /<option value="pins">Configured C5 · 信道 36 · 引脚待核查/);
+  view.run('devices[0].info = { ...devices[0].info, bandStage: 1 }; render()');
+  assert.match(view.root.innerHTML, /当前设备需读到当前信道，且协商处于空闲状态/);
+  assert.match(view.root.innerHTML, /data-form="band"><fieldset disabled/);
+  assert.deepEqual(requests, []);
 });
 
 test('saved C5 session survives a temporary validation failure for a later retry', async () => {
@@ -485,6 +669,35 @@ test('session renewal reaches other devices while one device is busy or its rene
   }
   assert.equal(view.run('sessions.b.id'), 'replacement-b');
   assert.equal(view.run('sessions.c.id'), 'owner-c');
+});
+
+test('a hidden console keeps leases alive and refreshes device controls when visible again', async () => {
+  const requests: string[] = [];
+  const session = { id: 'owner', deviceId: 'probe', deadline: 4102444800000 };
+  const probe = { id: 'probe', name: 'Probe', host: '192.168.4.2', connected: true, info: { id: 'c5-probe' }, sessionActive: true };
+  const view = await page(null, { fetch: async (url) => {
+    requests.push(url);
+    const data = url === '/api/v1/c5' ? { devices: [probe] }
+      : url.endsWith('/renew') ? session : { ports: [], truncated: false };
+    return { ok: true, json: async () => data };
+  } });
+  view.context.session = session;
+  view.run('sessions.probe = session; location.hash = "#/devices/probe/debug"; route = parseRoute(location.hash); render()');
+  assert.doesNotMatch(view.root.innerHTML, /<fieldset disabled/);
+
+  requests.length = 0;
+  view.document.hidden = true;
+  await view.run('tick()');
+  assert.deepEqual(requests, ['/api/v1/c5/probe/session/owner/renew']);
+
+  probe.connected = false;
+  view.document.hidden = false;
+  view.document.listeners.get('visibilitychange')();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, ['/api/v1/c5/probe/session/owner/renew', '/api/v1/c5', '/api/v1/p4/status']);
+  assert.match(view.root.innerHTML, /离线/);
+  assert.match(view.root.innerHTML, /<fieldset disabled/);
+  assert.equal(view.run('sessions.probe.id'), 'owner');
 });
 
 test('OTA progress and recovery stay with the uploading device after navigation', async () => {
