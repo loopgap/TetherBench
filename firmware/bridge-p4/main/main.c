@@ -202,14 +202,26 @@ static void process_legacy(const struct tb_bridge_frame *request)
 }
 
 static bool link_round_trip(const struct tb_link_frame *outbound, struct tb_link_frame *received,
-                            bool *transmitted, uint32_t timeout_ms)
+                            bool *transmitted, bool *timed_out, uint32_t timeout_ms)
 {
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
+    *timed_out = false;
     if (outbound) {
         if (!tb_link_encode(outbound, link_tx)) return false;
     } else {
         memset(link_tx, 0, sizeof link_tx);
     }
-    if (!tb_bridge_link_wait_ready(timeout_ms) || !connection_current()) return false;
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    if (elapsed >= budget) { *timed_out = true; return false; }
+    uint32_t remaining_ms = pdTICKS_TO_MS(budget - elapsed);
+    if (!remaining_ms) { *timed_out = true; return false; }
+    bool ready = tb_bridge_link_wait_ready(remaining_ms);
+    /* Every abandoned path must drop the reservation wait_ready may have armed, or the
+       next request would reuse a stale IRQ edge instead of waiting for a fresh one. */
+    if (!connection_current()) { tb_bridge_link_release_ready(); return false; }
+    if (xTaskGetTickCount() - start >= budget) { tb_bridge_link_release_ready(); *timed_out = true; return false; }
+    if (!ready) { tb_bridge_link_release_ready(); return false; }
     *transmitted = true;
     if (!tb_bridge_link_transfer(link_tx, link_rx)) return false;
     if (!tb_link_decode(link_rx, received)) memset(received, 0, sizeof(*received));
@@ -232,10 +244,11 @@ static void process_link(const struct tb_link_frame *request, TickType_t queued_
         TickType_t elapsed = xTaskGetTickCount() - queued_at;
         if (elapsed >= pdMS_TO_TICKS(LINK_TIMEOUT_MS)) break;
         uint32_t remaining_ms = pdTICKS_TO_MS(pdMS_TO_TICKS(LINK_TIMEOUT_MS) - elapsed);
-        bool transmitted = false;
-        if (!link_round_trip(transaction ? NULL : request, &link_received, &transmitted,
+        bool transmitted = false, timed_out = false;
+        if (!link_round_trip(transaction ? NULL : request, &link_received, &transmitted, &timed_out,
                              remaining_ms ? remaining_ms : 1)) {
-            send_link_error(request, transmitted ? TB_LINK_IO : request_transmitted ? TB_LINK_TIMEOUT : TB_LINK_OFFLINE);
+            send_link_error(request, transmitted ? TB_LINK_IO
+                                                  : timed_out || request_transmitted ? TB_LINK_TIMEOUT : TB_LINK_OFFLINE);
             return;
         }
         request_transmitted = true;

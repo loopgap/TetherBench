@@ -54,6 +54,20 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     str(ROOT / "tests/dap_swd_model.c"), str(ROOT / "tests/dap_test.c"),
                     "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
+    subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O2",
+                    "-DTB_HOST_TEST", "-DTB_HOST_EXPIRE_TEST",
+                    "-I", str(ROOT / "tests/probe_dap_wrapper_stubs"),
+                    "-I", str(ROOT / "tests/stubs"),
+                    "-I", str(CORE / "include"), "-I", str(ROOT / "components/probe_dap/include"),
+                    "-I", str(ROOT / "components/probe_dap/private"), "-I", str(ROOT / "tests"),
+                    "-I", str(ROOT / "third_party/CMSIS-DAP/Include"),
+                    str(CORE / "probe_core.c"),
+                    str(ROOT / "components/probe_dap/probe_dap.c"),
+                    str(ROOT / "third_party/CMSIS-DAP/Source/DAP.c"),
+                    str(ROOT / "third_party/CMSIS-DAP/Source/SW_DP.c"),
+                    str(ROOT / "tests/probe_dap_host_test.c"), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True, timeout=15)
     subprocess.run([sys.executable, str(ROOT / "tools/test_pyocd_transport.py")], check=True, timeout=15)
+    subprocess.run([sys.executable, str(ROOT / "tools/test_hil_swd.py")], check=True, timeout=15)
     subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
                     "-p", "test_*.py", "-v"], check=True, timeout=90)

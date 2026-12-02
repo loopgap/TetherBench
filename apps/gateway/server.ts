@@ -343,7 +343,8 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
         response.setHeader('Connection', 'close');
       }
       if (error instanceof HttpError || error instanceof ControlError || error instanceof P4BridgeError) {
-        json(response, error.status, { error: { code: error.code, message: error.message } });
+        json(response, error.status, { error: { code: error.code, message: error.message,
+          ...(error instanceof ControlError && error.sessionReason ? { sessionReason: error.sessionReason } : {}) } });
         return;
       }
       if (error instanceof P4LinkError) {

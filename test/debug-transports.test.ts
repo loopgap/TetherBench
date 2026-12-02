@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { connect } from 'node:net';
-import type { Socket } from 'node:net';
+import { connect, Socket } from 'node:net';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { test } from 'node:test';
 import { startDapTcp } from '../apps/gateway/c5-adapters.ts';
@@ -151,6 +150,31 @@ test('DAP TCP does not replay buffered commands after a disconnect during an in-
   } finally { release(); socket.destroy(); adapter.close(); }
 });
 
+test('DAP TCP observes FIN behind additional input while a pipelined command is pending', { timeout: 5000 }, async () => {
+  const seen: Buffer[] = [];
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const adapter = await startDapTcp(async (payload) => {
+    seen.push(payload);
+    entered();
+    await pending;
+    return response(payload);
+  });
+  const socket = await open(adapter.port);
+  try {
+    await write(socket, Buffer.concat([frame(packets[0]), frame(packets[1])]));
+    await started;
+    const closed = once(socket, 'close', { signal: AbortSignal.timeout(1500) });
+    socket.end(frame(packets[2]));
+    try { await closed; }
+    finally {
+      release(); await nextTurn();
+      assert.deepEqual(seen.map((payload) => payload[0]), [packets[0][0]]);
+    }
+  } finally { release(); socket.destroy(); adapter.close(); }
+});
+
 test('DAP TCP listener shutdown discards buffered commands after an in-flight request completes', { timeout: 5000 }, async (t) => {
   const seen: Buffer[] = [];
   let entered!: () => void, release!: () => void;
@@ -165,3 +189,45 @@ test('DAP TCP listener shutdown discards buffered commands after an in-flight re
     release(); await nextTurn(); assert.deepEqual(seen, [packets[0]]);
   } finally { release(); socket.destroy(); adapter.close(); }
 });
+
+for (const completion of ['drain', 'close', 'error', 'stop', 'timeout'] as const) {
+  test('DAP TCP waits for response backpressure until ' + completion, { timeout: 5000 }, async (t) => {
+    const seen: Buffer[] = [];
+    let blocked!: Socket, entered!: () => void;
+    const waiting = new Promise<void>((resolve) => { entered = resolve; });
+    const adapter = await startDapTcp(async (payload) => { seen.push(Buffer.from(payload)); return response(payload); });
+    t.after(() => adapter.close());
+    const originalWrite = Socket.prototype.write;
+    t.mock.method(Socket.prototype, 'write', function (this: Socket, ...args: Parameters<Socket['write']>) {
+      const accepted = Reflect.apply(originalWrite, this, args) as boolean;
+      if (this.localPort === adapter.port && !blocked) {
+        blocked = this; entered(); return false;
+      }
+      return accepted;
+    });
+    const socket = await open(adapter.port);
+    t.after(() => socket.destroy());
+    await write(socket, Buffer.concat([frame(packets[3]), frame(packets[2])]));
+    await waiting; await nextTurn();
+    assert.equal(seen.length, 1, 'The next command must wait until the response drains.');
+    assert.deepEqual(seen[0], packets[3]);
+    assert.equal(blocked.isPaused(), true);
+    assert.equal(blocked.timeout, 10000);
+    if (completion === 'drain') {
+      blocked.emit('drain');
+      const expected = Buffer.concat([frame(response(packets[3]), 2), frame(response(packets[2]), 2)]);
+      assert.deepEqual(await receive(socket, expected.length), expected);
+      assert.deepEqual(seen, [packets[3], packets[2]]);
+    } else {
+      const closed = new Promise<void>((resolve) => blocked.once('close', () => resolve()));
+      if (completion === 'close') socket.resetAndDestroy();
+      else if (completion === 'error') blocked.emit('error', new Error('Response stream failed.'));
+      else if (completion === 'stop') adapter.close();
+      else blocked.emit('timeout');
+      await closed; await nextTurn();
+      assert.deepEqual(seen, [packets[3]]);
+      assert.equal(adapter.connected, false);
+    }
+    assert.equal(blocked.listenerCount('drain'), 0);
+  });
+}

@@ -7,6 +7,7 @@
 static const esp_partition_t slots[] = {{0x20000, 65536}, {0x200000, 65536}};
 static unsigned current_slot, selected_slot, writes, begins, native_offset;
 static bool pending, persisted, fail_save, fail_write, fail_delete, valid_signature = true;
+static bool fail_read, fail_end, fail_set_boot, fail_confirm, fail_hash_setup, fail_hash_update, fail_hash_finish;
 static bool finalized;
 static uint8_t durable[1024], flash_data[65536];
 static size_t durable_size;
@@ -89,6 +90,8 @@ void esp_partition_iterator_release(esp_partition_iterator_t it)
 }
 esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *out, size_t n)
 {
+    if (fail_read)
+        return ESP_FAIL;
     assert(p != slots + current_slot && off + n <= sizeof flash_data);
     memcpy(out, flash_data + off, n);
     return ESP_OK;
@@ -138,6 +141,8 @@ esp_err_t esp_ota_write(esp_ota_handle_t h, const void *p, size_t n)
 esp_err_t esp_ota_end(esp_ota_handle_t h)
 {
     assert(h);
+    if (fail_end)
+        return ESP_FAIL;
     finalized = true;
     return ESP_OK;
 }
@@ -156,11 +161,15 @@ esp_err_t esp_ota_get_partition_description(const esp_partition_t *p, esp_app_de
 }
 esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p)
 {
+    if (fail_set_boot)
+        return ESP_FAIL;
     selected_slot = (unsigned)(p - slots);
     return ESP_OK;
 }
 esp_err_t esp_ota_mark_app_valid_cancel_rollback(void)
 {
+    if (fail_confirm)
+        return ESP_FAIL;
     pending = false;
     return ESP_OK;
 }
@@ -222,6 +231,8 @@ int psa_hash_setup(psa_hash_operation_t *op, unsigned a)
     (void)op;
     (void)a;
     assert(finalized);
+    if (fail_hash_setup)
+        return -1;
     return 0;
 }
 int psa_hash_update(psa_hash_operation_t *op, const uint8_t *p, size_t n)
@@ -229,6 +240,8 @@ int psa_hash_update(psa_hash_operation_t *op, const uint8_t *p, size_t n)
     (void)op;
     (void)p;
     (void)n;
+    if (fail_hash_update)
+        return -1;
     return 0;
 }
 int psa_hash_abort(psa_hash_operation_t *op)
@@ -239,6 +252,8 @@ int psa_hash_abort(psa_hash_operation_t *op)
 int psa_hash_finish(psa_hash_operation_t *op, uint8_t *out, size_t cap, size_t *actual)
 {
     (void)op;
+    if (fail_hash_finish)
+        return -1;
     assert(cap >= 32);
     memset(out, 0x5a, 32);
     *actual = 32;
@@ -291,6 +306,21 @@ static void write_to(uint64_t id, uint32_t end)
         tb_put32(block + 8, received);
         assert(tb_ota_write(block, n + 12) == TB_OK);
     }
+}
+static void test_finish_failure(uint64_t id, bool *failure, enum tb_status expected)
+{
+    uint8_t m[176];
+    manifest(m, id);
+    reboot();
+    assert(tb_ota_begin(m, sizeof m) == TB_OK);
+    write_to(id, 40000);
+    *failure = true;
+    assert(tb_ota_finish(id) == expected);
+    *failure = false;
+    assert(journal.phase == TB_OTA_FAILED && !handle);
+    reboot();
+    assert(journal.phase == TB_OTA_FAILED && !handle);
+    assert(tb_ota_abort(id) == TB_OK);
 }
 int main(void)
 {
@@ -390,6 +420,50 @@ int main(void)
     write_to(3, 40000);
     journal.manifest[16] ^= 1;
     assert(tb_ota_finish(3) == TB_INTEGRITY && journal.phase == TB_OTA_FAILED);
+    test_finish_failure(4, &fail_end, TB_INTEGRITY);
+    test_finish_failure(5, &fail_read, TB_IO);
+    test_finish_failure(6, &fail_hash_setup, TB_IO);
+    test_finish_failure(7, &fail_hash_update, TB_IO);
+    test_finish_failure(8, &fail_hash_finish, TB_IO);
+    manifest(m, 9);
+    reboot();
+    assert(tb_ota_begin(m, sizeof m) == TB_OK);
+    write_to(9, 40000);
+    assert(tb_ota_finish(9) == TB_OK && journal.phase == TB_OTA_VERIFIED);
+    fail_save = true;
+    assert(tb_ota_activate(9) == TB_IO && journal.phase == TB_OTA_VERIFIED && selected_slot == current_slot);
+    fail_save = false;
+    fail_set_boot = true;
+    assert(tb_ota_activate(9) == TB_IO && journal.phase == TB_OTA_VERIFIED && selected_slot == current_slot);
+    fail_set_boot = false;
+    assert(tb_ota_activate(9) == TB_OK && journal.phase == TB_OTA_ACTIVATED && selected_slot == 1 - current_slot);
+    current_slot = selected_slot;
+    pending = true;
+    reboot();
+    fail_confirm = true;
+    assert(tb_ota_confirm() == TB_IO && pending && journal.phase == TB_OTA_ACTIVATED);
+    fail_confirm = false;
+    assert(tb_ota_confirm() == TB_OK && !pending && journal.phase == TB_OTA_CONFIRMED);
+    manifest(m, 10);
+    reboot();
+    assert(tb_ota_begin(m, sizeof m) == TB_OK);
+    write_to(10, 32000);
+    uint8_t checkpoint_block[12 + 768];
+    memset(checkpoint_block + 12, 0x44, 768);
+    tb_put64(checkpoint_block, 10);
+    tb_put32(checkpoint_block + 8, 32000);
+    fail_save = true;
+    assert(tb_ota_write(checkpoint_block, sizeof checkpoint_block) == TB_IO && handle &&
+           journal.phase == TB_OTA_RECEIVING && received == 32768 && journal.offset == 16384);
+    fail_save = false;
+    assert(tb_ota_write(checkpoint_block, sizeof checkpoint_block) == TB_OK && journal.offset == 16384);
+    memset(checkpoint_block + 12, 0x55, 768);
+    tb_put32(checkpoint_block + 8, 32768);
+    assert(tb_ota_write(checkpoint_block, sizeof checkpoint_block) == TB_OK && journal.offset == 32768);
+    reboot();
+    assert(received == 32768 && !handle && journal.offset == 32768);
+    assert(tb_ota_begin(m, sizeof m) == TB_OK && received == 32768);
+    assert(tb_ota_abort(10) == TB_OK);
     puts("OTA: SDK/crypto doubles verified persistence ordering, restart, duplicate blocks and failures; not "
          "cryptographic or power-cut proof");
 }

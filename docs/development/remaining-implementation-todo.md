@@ -1,16 +1,78 @@
 # 剩余功能实现与人工接线 ToDo
 
-日期：2026-11-30。状态：**暂定执行计划，不是新增验收结果**。依据当前 `wireless-console` 分支 `9b18040`、[已完成的修复验收](remaining-validation-2026-11-29.md)及[人工接入指南](target-hardware-acceptance.md)。本轮只设计任务；不部署固件、配置目标引脚、安装驱动、改变电脑网络或执行目标写入。
+更新：2026-12-02。原计划基线为 `wireless-console` 分支 `9b18040`；12 月 1 日由 `83b1aa5` 继续并整合本地 `main` 的 `28c61f6`，验证证据见[本地整合记录](integration-2026-12-01.md)。历史记录见[已完成的修复验收](remaining-validation-2026-11-29.md)，接线条件见[人工接入指南](target-hardware-acceptance.md)。
+
+2026-12-01 实机补充：P4/AP/STA 已备份并恢复，双 C5 身份、角色、HE20 和空闲配置通过预检；F405 只读 SWD 与现有 HEX 的 23760 B 比对通过，随后 20 轮链路请求、租约、DAP TCP 和串口重连通过。现场实际接线为 STA GPIO8→SWDIO、GPIO9→SWCLK，软件配置顺序为 `[SWCLK,SWDIO]=[9,8]`，无需调换现有线。运行控制、目标写入、其他总线和目标 OTA 仍独立待验收；下节保留本轮无硬件复核的原始范围。
+
+12 月 1 日后端复核时，主机检查 465/465 通过。安装版 pyOCD 同步/deferred 和 OpenOCD MEM-AP 均通过真实 F405 的 23760 B HEX 比对。用户已确认目标为无外设的最小开发板。详见[后端证据](integration-2026-12-01.md#后端与持续稳定性复核)。
+
+F405 只读 SWD 的两次 600 秒测试均记录在 `build/swd-hil-20261201/`。首测完成 22 轮后于 541.982 秒断连，受控复位后预检恢复，coredump 未变化。复测运行 610.197 秒，完成 21 轮，累计比对 498960 B 全部一致。复测通过，首次断连原因仍待定位。
+
+2026-12-02 恢复验收：`build/restore-hil-20261202-202404/` 记录 AP/STA 镜像写入哈希校验、预检及 20 轮链路检查通过。`build/recovery-hil-20261202-211544/` 记录 STA 受控重启一次，18.15 秒内恢复（限时 90 秒）。两次验收均通过 F405 的 23760 B 只读比对，并确认四组引脚配置清空、租约释放。主机检查的当日快照见恢复目录 `check.log`：471/471 通过，0 跳过。
+
+同日晚间在真实 SWD 读取期间关闭主机的 COM10。客户端最后确认了从 `0x08000000` 读取的 64 个字。下一条从 `0x08000100` 读取 64 个字的请求已收到 TBLK 最终分片 ACK，随后 DAP TCP 断开，客户端将该条标记为结果未知。原会话后续 DAP 调用数为 0。首次重新预检收到 `BUSY`；断链满 65 秒后启动独立 Gateway，重新验证双 C5、取得新会话并比对 23760 B，内容一致，租约和引脚清理通过。65 秒是测试等待窗口，实际最早恢复时刻待测。原始记录分别在 `build/interrupted-swd-20261202-234231/`、`build/recovered-swd-20261202-234231/` 和 `build/recovered-swd2-20261202-234231/`。DAP TCP 客户端发送 FIN 后丢弃待派发命令的独立回环回归已纳入主机检查，本轮 472/472 通过。
+
+## 2026-12-01 无硬件复核
+
+本次核对 Gateway、控制台、C5/P4 固件及正式测试入口。修复了可由现有软件路径复现的问题，保留 FAILED journal 的锁定保护；主机检查和三种固件构建通过。下表分别记录已修复项、仍需决策的恢复策略和硬件验收边界。
+
+### 已复现的问题与恢复策略
+
+| 优先级与状态 | 条件及实际结果 | 涉及实现与测试 | 修复后的无硬件完成条件 |
+|---|---|---|---|
+| P1，修复与主机回归已验证 | 目标 OTA 开始时本地会话剩 1 秒，设备 lease 已由维护任务续期。旧实现上传 100 块、98300 B 后，本地会话过期，未发送 FINISH | [uploadTarget](../../apps/gateway/c5-routes.ts)、[owner/keepLease/renewOwned](../../apps/gateway/c5.ts)、[C5 回归](../../test/c5.test.ts) | 上传前续租，并在每次目标 RPC 前核对 owner；成功 WRITE 后延长当前本地 owner，超过远端续租间隔时续远端 lease。近到期完成 VERIFIED；上传流停滞至会话过期后，在下一目标写入前拒绝且不复活租约。设备续租失败仍停止后续写入，不重放未知结果 |
+| P2，修复与主机回归已验证 | 合法目标 OTA 上传状态包括 VERIFIED、CONFIRMED、ABORTED、ROLLED_BACK；畸形或不完整 HTTP 状态曾被缓存为成功，非 200 与截断 JSON 没有明确提示结果未知 | [OTA response handlers](../../apps/console/wireless.ts)、[页面回归](../../test/wireless-console.test.ts) | 只接受结构和 phase/result 匹配的状态；区分目标终态，仅 VERIFIED 提示待激活；畸形响应按结果未知处理，不自动重发，提示读取状态或用相同包续传 |
+| P2，修复与主机回归已验证 | 无更新锁时先读 UART HELLO，再释放 UART、配置 SPI、读取 SPI 状态；页面曾把 UART 板卡身份与 SPI 任务和版本拼在一起 | [目标状态缓存](../../apps/console/wireless.ts)、[页面回归](../../test/wireless-console.test.ts) | 以设备与协议共同区分 HELLO 和 OTA 状态缓存；target-protocol 变更保存为页面草稿。回归覆盖 UART 释放后查询 SPI 的状态不串用 |
+| P2，修复与主机及本机页面检查已验证 | 空存储时，合法设备 ID `constructor`、`toString` 与普通对象继承属性冲突，页面曾误报已有会话 | [sessions/transports](../../apps/console/wireless.ts)、[页面回归](../../test/wireless-console.test.ts) | 会话与路径表使用无原型字典，覆盖两种 ID 的路由、获取和释放；本机模拟浏览器已核对 `constructor` 设备页和会话生命周期 |
+| P3，修复与主机回归已验证 | C5 OTA 尚未读取且 `ota=null` 时，`.at(-1)` 曾把空状态显示为失败 | [OTA 阶段显示](../../apps/console/wireless.ts)、[页面回归](../../test/wireless-console.test.ts) | 空状态显示“尚未读取”，真实 FAILED 仍显示失败；本机模拟页面核对空状态 |
+| P2，保留锁行为已验证；恢复策略待明确 | 合法 FAILED 状态下 STATUS 保留 journal；ABORT 在 HELLO、STATUS 后返回 STATE，未转发目标 ABORT；相同 manifest 的 BEGIN 返回 BUSY，C5 重启后仍保留锁 | [目标 OTA 状态机](../../firmware/probe-c5/components/probe_target_ota/probe_target_ota.c)、[已有 FAILED 保留锁回归](../../firmware/probe-c5/tests/target_link_test.c)、[恢复契约](../../contracts/target-mcu-ota.md) | 先明确目标 FAILED 的安全恢复条件，再同步契约、固件及控制台入口，并覆盖完整恢复过程。已有保留锁测试应保留；不得直接清 journal 绕过 UID、目标状态或存储故障检查 |
+
+目标上传会话的复现使用真实 `acquire`、`maintain` 和 `uploadTarget`：假时钟 t=0 时本地与设备期限均为 60000 ms；t=55000 执行维护后，设备期限为 115000 ms，本地仍为 60000 ms；t=59000 开始上传 100000 B 镜像，最大块 983 B，每次 WRITE 推进 100 ms；t=69000 时收到本地会话过期错误。它验证 Gateway 会话管理，不验证目标验签或物理总线。
+
+前端回归执行当前 TypeScript 的表单与按钮处理流程；本机浏览器使用五个模拟探针，核对特殊 ID 设备进入、取回和释放会话，以及 OTA 空状态与释放后控件禁用。UART/SPI 状态隔离检查在每次目标查询时只配置所选总线。畸形 HTTP 响应是故障注入，不代表 Gateway 正常路径会产生这些响应。
+
+### 已确认的测试缺口
+
+| 优先级 | 已有证据与未执行的生产路径 | 最小补测与断言 |
+|---|---|---|
+| 高 | [probe_io.c](../../firmware/probe-c5/components/probe_io/probe_io.c) 未纳入现有主机行为测试；目标 OTA 测试替换了 `tb_io_configure`、`tb_io_bus` | 用 SDK driver 替身编译真实实现，覆盖逐步初始化失败、重配失败后的 CONFIG、UART TX 超时释放、SPI 错误及 I2C 临时 device 的增删配对 |
+| 中 | [C5 OTA 故障注入](../../firmware/probe-c5/tests/ota_test.c) 已覆盖 Flash 读、`esp_ota_end`、哈希、启动槽、启动确认和持久化检查点失败；SDK 与密码实现由替身提供 | 保留主机失败与重启回归；实际分区行为、突然掉电时的原子性和启动回滚仍需在目标板按受控断电步骤验收 |
+| 中 | [Wi-Fi 替身配置](../../firmware/probe-c5/tests/wifi_stubs/include/device_config.h) 固定 STA；扫描检查未执行真实 `tb_wifi_switch()` 及控制任务的完整补偿路径 | 增加 AP/STA 两种测试配置，覆盖 HE20 策略、切信道步骤失败及补偿；不以此代替射频和真实重连验收 |
+| 中 | [C5Client](../../firmware/probe-c5/tools/client.ts) 的证书检查主要通过 EventEmitter socket 替身；尚无正式 loopback HTTPS 集成测试 | 固定测试证书，执行真实握手、连接复用、错证书、超时、截断、错误 Content-Type、超大响应与关闭；断言未验证连接收不到 RPC/Authorization。此项是覆盖缺口，没有已知 TLS 漏洞证据 |
+| 中 | 页面测试执行真实应用事件代码，但 DOM、fieldset、表单校验和 FileList 使用替身；已有历史人工浏览器记录 | 补少量真实浏览器回归，覆盖上传文件、换协议、禁用控件、导航后结果归属及错误恢复；本次未重新渲染 |
+
+[当前 CI](../../.github/workflows/ci.yml) 已配置 Node、C5 主机、安装版 pyOCD 和 P4 主机检查；未纳入 IDF AP/STA/P4 构建、OpenOCD 集成及真实浏览器回归。远端 CI 本次未核实。完成上述修复时，应把对应主机回归接入现有入口；构建和集成检查按已确认的工具版本增加门禁，不为本次文档整合安装新工具。
+
+### 本次主机检查与构建证据
+
+以下检查针对已整合源码运行；实际提交快照和逐项结果见[本地整合记录](integration-2026-12-01.md)。
+
+| 命令或范围 | 实际结果 | 验证边界 |
+|---|---|---|
+| `npm run check`，Node.js 24.15.0 | 类型检查、Web 构建及 451/451 测试通过，无跳过 | 当前工作区主机行为；不覆盖真实 Gateway/TLS 设备或目标协议 |
+| `CC=D:\mingw64\bin\gcc.exe`，IDF Python 执行 `firmware/probe-c5/tools/test_core.py` | 退出 0；包含 C5 OTA/DAP 生产包装层主机执行、2066 个 DAP fuzz 输入、7/7 传输测试、49/49 Python 测试 | SDK driver、Flash 与密码硬件由替身提供 |
+| 同一 Python 执行 `-m unittest discover -s firmware/bridge-p4/tests -v` | 11/11 通过，退出 0 | P4 C harness；USB、GPIO 和调度仍有替身 |
+| 本地 debug-venv Python 执行 `firmware/probe-c5/tools/test_pyocd_installed.py -v` | 安装版 pyOCD 0.46.1，7/7 通过 | 本机 responder，不访问实体目标 |
+| 设置已安装 `OPENOCD` 后执行 `node firmware/probe-c5/tools/test_debug_backend.ts` | 26 次命令交互通过，保留 64 次 WSA 10035 空 socket 轮询告警 | 固定 Arm 解析器和主机 SWD 模型 |
+| 本地隔离快照内 ESP-IDF v6.1.1 `idf.py --no-ccache build` | C5 STA 1198240 B、C5 AP 1220368 B、P4 HS 273984 B 均构建成功，`project_version` 均与根 `VERSION` 一致 | 已哈希校验输入清单；P4 复用已有 TinyUSB 组件目录；未烧录 |
+
+首次 C5/P4 构建停滞在 ccache；禁用缓存后 STA、AP、P4 均完成。构建产物和原始日志留在忽略目录，镜像 SHA-256：
+
+- C5 STA：`7d200e0b389842a060316d6d2be3b2982686c0d9e8a5448beee3c8c7dd7228bf`。
+- C5 AP：`f354f87d14a97a32dc7b29800bc73c81091ed404f6f9a11b8550f54b6d8e8407`。
+- P4 HS：`6b2042ea74460b409c328403b35f68ed4f59506c32f1a6bf263a5535c3c263eb`（隔离快照构建，273984 B，与 `build/integration-20261201/firmware-results.json` 一致）。实际烧录的是工作区构建 `firmware/bridge-p4/build/tetherbench_bridge_p4.bin`，273872 B，SHA-256 `d5a3fb1d7cf2b9ac8ce305ff4e91a84d2e890e546844ae6cb3eb908024581359`；两份摘要不可混用。
+
+目标 bootloader、P4 原生 USB DAP、AP+STA 协调切频和 Hosted C5 仍按下文独立实现任务推进。设备 lease、主机协议模型和固件构建的通过结果，不替代目标端安装、实体总线、系统 USB 枚举或掉电恢复验收。
 
 ## 执行顺序与依赖
 
-先用现有电脑、P4、AP C5、STA C5 链路完成首块目标的 SWD 和 UART，再完成目标 OTA。P4 原生 USB 和 USB/IP 可以先做不访问目标的实现与枚举，之后复用同一套已确认的目标接线。Hosted C5 单列，不阻塞现有链路。
+先完成上节无需接线的修复与主机回归，并行收集目标板资料。具备人工接入条件后，用现有电脑、P4、AP C5、STA C5 链路完成首块目标的 SWD 和 UART，再完成目标 OTA。P4 原生 USB 和 USB/IP 可以先做不访问目标的实现与枚举，之后复用同一套已确认的目标接线。Hosted C5 单列，不阻塞现有链路。
 
 | 顺序 | 待办与当前缺口 | 软件先完成什么 | 需要用户做什么 | 完成条件 |
 |---|---|---|---|---|
-| 先行 | 固定目标和接线资料；文档仍有两处冲突 | 对齐恢复规则和板级资料，核对构建来源及占用 | 提供下表中的目标资料和操作范围 | 目标型号、电压、逐线表、可执行操作均明确 |
-| 随后 | 新 C5 固件部署；此前只构建未烧录 | 从已核对提交构建 AP/STA，准备备份、确认和回退步骤 | 保证两块 C5 有独立 USB 恢复入口；目标暂不接 | 逐板更新后身份、角色、P4 local/peer、空 CONFIG、INFO 与重连通过 |
-| 主线 | 实体 SWD/GDB/Flash 待验收 | 按真实 MCU 选择后端配置，先识别，再分开验收运行控制与写入 | 首轮接 STA 的 SWCLK、SWDIO、GND | 两后端在适用范围内读到同一目标；运行控制、指定区域写读和恢复各有证据 |
+| 并行准备 | 固定目标和接线资料；CH343 针序仍待核对 | 保留已对齐的目标 OTA 同协议恢复规则，核对板级资料、构建来源及占用 | 提供下表中的目标资料和操作范围 | 目标型号、电压、逐线表、可执行操作均明确 |
+| 已完成 | 本轮 AP/STA C5 固件部署 | 隔离角色镜像、完整备份和获准刷写已完成 | 保留独立 USB 恢复入口及当前接线 | 身份、角色、P4 local/peer、HE20、空 CONFIG、INFO 与重连已通过 |
+| 主线 | F405 两个后端的只读 SWD/HEX 和 600 秒复测已通过，CPU/GDB 和目标写入待验收 | 追查首次持续测试断连；沿用当前接线验收 Cortex-M 运行控制、指定区域写读和恢复 | 已确认最小开发板；NRST 未接，使用软件复位。写入必须先备份并核对完整恢复 | 不用 MEM-AP 占位控制计为 CPU 通过；每个后端、指定区域写读和恢复均保留独立证据 |
 | 主线 | UART/SPI/I2C 缺目标 profile 与实体事务 | 明确各总线 GPIO、信号顺序、时钟、帧格式、目标命令及参考响应 | 分组换线；I2C 另核对上拉 | 已知数据顺序/异步排队结果一致，目标端独立读回或响应匹配，释放后 GPIO 状态明确 |
 | 依赖目标资料，可并行开发 | 目标 OTA 缺独立 bootloader | 先实现受保护更新器、TBUP、双槽、验签、检查点、试启动与回滚 | 提供可恢复目标板、首烧/救援方式和受控电源 | UART 安装/恢复先通过，再验 SPI；新 C5 同协议恢复在实板通过 |
 | 独立软件任务 | AP+STA 切频缺协调实现；不同版本组合待测 | 补 AP+STA 事务设计与失败恢复，按构建来源制定兼容矩阵 | 准备独立无线实验环境；保持当前电脑网络不变 | 两端身份、信道、HE20、回退及重连通过；每个声称支持的版本组合有证据 |
@@ -44,18 +106,18 @@
 
 | STA C5 端 | 目标端 | 首轮处理 |
 |---|---|---|
-| GPIO8，右排第 8 脚 | SWCLK | 接 |
-| GPIO9，右排第 7 脚 | SWDIO | 接 |
+| GPIO8，右排第 8 脚 | F405 SWDIO（PA13） | 当前接线，已通过只读实测 |
+| GPIO9，右排第 7 脚 | F405 SWCLK（PA14） | 当前接线，已通过只读实测 |
 | GND，左排第 12 脚或右排第 15 脚 | GND | 接；断电核对连通性 |
 | GPIO10，右排第 6 脚 | NRST | 首轮不接；确认极性、开漏/上拉及复位范围后单独验收 |
 | C5 3V3 与目标 3V3/VTREF | — | 不互连；各自受控供电、分别测量 |
 
 此 profile 没有专用 VTREF 检测、电平转换或目标供电控制。目标为 1.8 V 等其他 I/O 电压时，先确定适配电路，不能直接接。
 
-- [ ] 配置前重新核对 STA 身份、空闲会话、`allowedPins`、四条 CONFIG 和更新状态；首轮 SWD 从 1 MHz 开始。
-- [ ] 先读 DP IDCODE，再按已确认 MCU 读取目标身份；DP IDCODE 不是 MCU 唯一身份。异常值/WAIT/FAULT/超时停止本轮，不循环复位。
+- [x] 本轮已核对 STA 身份、空闲会话、`allowedPins`、四条 CONFIG 和更新状态，使用 `[9,8]`、1 MHz；下一次仍需重新预检。
+- [x] 已读 DP/AP、Cortex-M4 CPUID、DBGMCU、有效 UID、1024 KiB Flash 容量和向量表，并比对现有 HEX。异常值/WAIT/FAULT/超时停止本轮，不循环复位。
 - [ ] 取得相应操作范围后，依次验收 halt/resume、单步、断点、GDB、指定 RAM 写读和指定 Flash 镜像写入/校验/恢复。
-- [ ] OpenOCD 与 pyOCD 串行复验同一目标；工具初始化可能暂停目标或写调试寄存器，执行前检查实际脚本。
+- [x] OpenOCD MEM-AP 与 pyOCD 已分别完成同一 F405 的只读 HEX 比对。后续运行控制仍须逐个后端验收。
 
 ### 第二批：UART、SPI、I2C
 
@@ -89,7 +151,7 @@
 
 ### 部署准备与文档对齐
 
-- [ ] 对齐 `firmware/probe-c5/docs/protocol.md` 的“目标 OTA 期间全部拒绝 PINS”旧段落与 `ef4358c` 的有效 journal 同协议恢复例外；同时保留存储故障拒绝规则。
+- [x] 2026-12-01：已对齐 `firmware/probe-c5/docs/protocol.md` 与共享契约的有效 journal 同协议恢复例外，并保留存储故障拒绝规则。状态：文档与源码已核对；实板目标恢复仍待验收。
 - [ ] 核对并修正 CH343 排针资料差异；目标 UART 继续使用明确的 GPIO profile，不能临时改接该组调试串口。
 - [ ] 标记 AP/STA 镜像角色、提交、SDK、摘要及本地凭据来源；先备份，再一次只部署一块并保留上一镜像。镜像和凭据不提交。
 - [ ] 每块板更新后先做无目标预检，再做 INFO、租约、同步/异步字节检查、释放与重连。无活动更新/租约且四条 CONFIG 为空才进入接目标阶段。

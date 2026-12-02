@@ -1,6 +1,6 @@
 # C5 Debug and USB Backends
 
-Status: CMSIS-DAP parsing, TCP relay, installed OpenOCD/pyOCD integration and USB/IP models are host-tested. Real Gateway/P4/AP/STA INFO passed sequential/pipelined comparison and pyOCD INFO checks. GPIO timing, attached target debugging and USB/IP system enumeration remain unverified. See the [2026-11-29 backend acceptance record](../../../docs/development/debug-backend-validation-2026-11-29.md) for scope and known limitations. The browser API is specified in [the local C5 Gateway contract](../../../contracts/c5-gateway-api.md).
+Status: CMSIS-DAP parsing, TCP relay, installed OpenOCD/pyOCD integration and USB/IP models are host-tested. On 2026-12-01, both installed backends read the real STM32F405 through Gateway/P4/AP/STA and matched all 23760 bytes of the existing HEX. These memory reads do not establish CPU control, Flash programming, GPIO timing or USB/IP system enumeration. The first timed SWD run disconnected before its 600-second acceptance limit; a same-day rerun completed 610.197 seconds with 21 passes and all 498960 compared bytes identical, while the cause of the first disconnect remains unlocated. See the [current integration record](../../../docs/development/integration-2026-12-01.md). The [2026-11-29 backend acceptance record](../../../docs/development/debug-backend-validation-2026-11-29.md) retains earlier model results. The browser API is specified in [the local C5 Gateway contract](../../../contracts/c5-gateway-api.md).
 
 ## OpenOCD over CMSIS-DAP TCP
 
@@ -15,12 +15,16 @@ adapter driver cmsis-dap
 cmsis-dap backend tcp
 cmsis-dap tcp host 127.0.0.1
 cmsis-dap tcp port <ephemeral-port>
-cmsis-dap tcp min_timeout 5500
+cmsis-dap tcp min_timeout 150
 transport select swd
 adapter speed 1000
 ```
 
 Add the desired OpenOCD target configuration after this interface configuration. The speed shown is the configured initial 1 MHz clock; it is not a measured GPIO frequency. `DAP_Info` advertises one 1024-byte packet. The firmware accepts one serialized command, validates request and response bounds, and applies a 250 ms SWD operation deadline. WAIT and match retry fields accept their CMSIS-DAP 16-bit range; expiry is enforced during each SWD transaction.
+
+For the pinned OpenOCD `v0.12.0-esp32-20260831`, ordinary CMSIS-DAP response reads retain their 6000 ms timeout with `min_timeout 150`. The previous 5500 setting instead enlarged the startup empty-response flush from its requested 10 ms to 5500 ms per read; this setting is a lower bound, not the ordinary command timeout. The Windows build still reports 64 WSA 10035 empty-socket warnings during that flush. The local startup diagnostic passed in 10.025 seconds with 150 against a loopback stand-in, so that timing is not a hardware measurement; real target MEM-AP reads passed in separate runs. This configuration change does not fix the upstream warning or the separate timed-chain disconnect. See the [dated source evidence and observed results](../../../docs/upstream/2026-12-01-openocd-tcp-timeouts.md).
+
+For read-only target memory checks, use a `mem_ap` target with GDB disabled and no target startup script. Its halt, step, reset and CPU-register handlers only emulate software state. Successful `mem_ap` memory reads therefore do not establish CPU control or GDB debugging. Target-specific startup scripts can write target registers and need a separate review before use.
 
 Run the portable parser and transport checks with the host compiler and the Python environment already used for ESP-IDF:
 

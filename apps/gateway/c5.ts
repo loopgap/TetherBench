@@ -156,6 +156,7 @@ export function decodeC5Ota(data: Buffer, expectedTotal?: number): C5OtaState {
 }
 
 export class ControlError extends Error {
+  sessionReason?: 'missing' | 'owner_mismatch' | 'expired';
   readonly status: number;
   readonly code: string;
   constructor(status: number, code: string, message: string) { super(message); this.name = 'ControlError'; this.status = status; this.code = code; }
@@ -858,7 +859,9 @@ export class C5Registry {
   owner(record: C5DeviceRecord, sessionId: string): C5Session {
     const session = record.session;
     if (!session || session.id !== sessionId || session.deadline <= this.now()) {
-      throw new ControlError(409, 'session_expired', 'C5 session is missing or expired.');
+      const error = new ControlError(409, 'session_expired', 'C5 session is missing, expired, or belongs to another owner.');
+      error.sessionReason = !session ? 'missing' : session.id !== sessionId ? 'owner_mismatch' : 'expired';
+      throw error;
     }
     return session;
   }

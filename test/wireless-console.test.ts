@@ -13,6 +13,16 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function targetOta(phase: number, jobId = '7') {
+  return { jobId, phase, bootResult: [0, 0, 0, 1, 2, 0, 3, 0][phase], received: 100, checkpoint: 100,
+    total: 100, rollbackIndex: '1', activeVersion: phase === 4 ? 'confirmed' : 'candidate' };
+}
+
+function targetInfo(boardId: string, status: ReturnType<typeof targetOta>) {
+  return { protocolMajor: 1, protocolMinor: 0, capabilities: 255, maxImageLength: 4096, maxChunk: 983, boardId,
+    activeVersion: status.activeVersion, bootloaderVersion: 'boot-1', uniqueId: '0102030405060708090a0b0c', rollbackIndex: '0', status };
+}
+
 async function page(savedSessions: string | null = null, options: { fetch?: (url: string, init?: RequestInit) => Promise<unknown>; XMLHttpRequest?: new () => unknown } = {}) {
   const elements = new Map<string, any>(), state: { reduced: boolean; animations: any[]; cancelledAnimations: number } = { reduced: false, animations: [], cancelledAnimations: 0 };
   const storage = new Map<string, string>(savedSessions ? [['tetherbench.c5.sessions', savedSessions]] : []);
@@ -349,6 +359,28 @@ for (const failure of ['disconnect', 'p4-status', 'gateway', 'route'] as const) 
   });
 }
 
+test('P4 PING OFFLINE refreshes the stale ready state and identifies the failing link', async () => {
+  let offline = false;
+  const requests: string[] = [];
+  const view = await page(null, { fetch: async (url) => {
+    requests.push(url);
+    if (url.endsWith('/p4/ping')) {
+      offline = true;
+      return { ok: false, status: 503, json: async () => ({ error: { code: 'p4_link_offline', message: 'OFFLINE' } }) };
+    }
+    const value = url.endsWith('/status') ? { portOpen: true, linkState: offline ? 'offline' : 'ready', ap: null }
+      : url.endsWith('/p4') ? { ports: [] } : { devices: [] };
+    return { ok: true, json: async () => value };
+  } });
+  requests.length = 0;
+  const button = new view.Element('BUTTON'); button.dataset.action = 'p4-ping';
+  await view.root.listeners.get('click')({ target: button });
+  assert.deepEqual(requests, ['/api/v1/p4/ping', '/api/v1/p4/status']);
+  assert.equal(view.run('p4.linkState'), 'offline');
+  assert.equal(view.run('p4.portOpen'), true);
+  assert.match(view.run('activity[0].message'), /P4 到 AP C5 的链路离线.*tetherbench_probe_c5.*角色为 AP.*p4_link_offline/);
+});
+
 test('P4 management shows explicit ports without claiming a USB speed, and device routes are selectable', async () => {
   const requests: string[] = [];
   const ports = [
@@ -382,7 +414,7 @@ test('P4 management shows explicit ports without claiming a USB speed, and devic
   assert.equal(requests.filter((url) => url === '/api/v1/p4').length, 1);
   requests.length = 0;
   connected = true;
-  await view.run('tick()');
+  await view.run('refreshPeriodically()');
   assert.deepEqual(requests, ['/api/v1/c5', '/api/v1/p4/status']);
   assert.match(view.root.innerHTML, /USB 速度未报告/);
   assert.match(view.root.innerHTML, /AP 链路已验证/);
@@ -438,6 +470,66 @@ test('the pins form keeps its selected P4 route in the request body after reconn
   assert.deepEqual(JSON.parse(String(writes[0].init?.body)), {
     sessionId: 'owner', transport: 'p4-peer', protocol: 1, pins: [8, 9], hz: 1000000,
   });
+});
+
+test('pin changes reject a known GPIO conflict and read actual configuration after a failed write', async () => {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const device = { id: 'probe', name: 'C5', connected: true, info: { allowedPins: (1 << 8) | (1 << 9) } };
+  const view = await page(null, { fetch: async (url, init) => {
+    requests.push({ url, init });
+    if (init?.method === 'PUT') return { ok: false, status: 502, json: async () => ({ error: { code: 'probe_7', message: 'Driver initialization failed' } }) };
+    return { ok: true, json: async () => url === '/api/v1/c5' ? { devices: [device] } : { info: device.info, ota: null, pins: [] } };
+  } });
+  const values: Record<string, string> = { 'pin-1-0': '8', 'pin-1-1': '9', 'pin-1-2': '', 'hz-1': '1000000' };
+  view.context.FormData = class { get(name: string) { return values[name] ?? ''; } };
+  view.run('sessions.probe = { id: "owner", deadline: 4102444800000 }; route = parseRoute("#/devices/probe/pins"); details.set("probe", { pins: [{ protocol: 2, count: 2, pins: [8, 9], hz: 115200 }] }); statusFreshUntil.set("probe", Date.now() + 20000)');
+  view.run('render()');
+  assert.match(view.root.innerHTML, /115200 baud/);
+  const form = new view.Element('FORM'); form.dataset.form = 'pins'; form.dataset.protocol = '1';
+  requests.length = 0;
+  await view.root.listeners.get('submit')({ target: form, preventDefault() {} });
+  assert.equal(requests.length, 0);
+  assert.match(view.root.innerHTML, /GPIO 8.*UART.*释放/);
+
+  view.run('details.set("probe", { pins: [{ protocol: 1, count: 2, pins: [8, 9], hz: 1000000 }] })');
+  requests.length = 0;
+  await view.root.listeners.get('submit')({ target: form, preventDefault() {} });
+  assert.deepEqual(requests.map(({ init }) => init?.method), ['PUT', 'GET']);
+  assert.equal(view.run('details.get("probe").pins.length'), 0);
+  assert.match(view.root.innerHTML, /Driver initialization failed/);
+  assert.match(view.root.innerHTML, /设备已读回：未配置/);
+});
+
+test('the pins view stops claiming a fresh read-back once its status expires', async () => {
+  const info = { id: 'probe', allowedPins: (1 << 8) | (1 << 9) };
+  const device = { id: 'probe', name: 'C5', host: '192.168.4.3', connected: true, info, sessionActive: false, lastSeenAt: null, error: null, ota: null, adapter: null };
+  const view = await page(null, { fetch: async (url: string) => ({ ok: true,
+    json: async () => url === '/api/v1/c5' ? { devices: [device], discoveryError: null } : { portOpen: false, port: null, linkState: 'unchecked', ap: null } }) });
+  view.run(`devices = ${JSON.stringify([device])}; route = parseRoute("#/devices/probe/pins")`);
+  view.run(`details.set("probe", ${JSON.stringify({ info, ota: null, pins: [{ protocol: 2, count: 2, pins: [8, 9], hz: 115200 }] })}); statusFreshUntil.set("probe", Date.now() + 20000); render()`);
+  assert.match(view.root.innerHTML, /设备已读回：GPIO 8 \/ GPIO 9/);
+
+  // Expiry alone must repaint; without freshness in the control-state signature the
+  // label would keep claiming a live read-back and the conflict guard would silently stop.
+  view.run('statusFreshUntil.set("probe", 0)');
+  await view.run('refreshVisible()');
+  assert.match(view.root.innerHTML, /最近读回（待刷新）：GPIO 8 \/ GPIO 9/);
+  assert.doesNotMatch(view.root.innerHTML, /设备已读回：/);
+});
+
+test('releasing pins reads actual configuration after an unknown write result without replay', async () => {
+  const view = await page();
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  view.run('devices = [{ id: "probe", name: "C5", connected: true }]; sessions.probe = { id: "owner", deadline: 4102444800000 }; route = parseRoute("#/devices/probe/pins")');
+  view.context.fetch = async (url: string, init?: RequestInit) => {
+    requests.push({ url, init });
+    if (init?.method === 'PUT') throw new TypeError('Connection lost');
+    return { ok: true, json: async () => ({ info: {}, ota: null, pins: [] }) };
+  };
+  const release = new view.Element('BUTTON'); release.dataset.action = 'disable'; release.dataset.protocol = '1';
+  await view.root.listeners.get('click')({ target: release });
+  assert.deepEqual(requests.map(({ init }) => init?.method), ['PUT', 'GET']);
+  assert.match(view.root.innerHTML, /操作结果可能未知/);
 });
 
 test('status, refresh and session requests retain the selected P4 route in their headers', async () => {
@@ -597,6 +689,95 @@ test('target OTA timeout is reported in its own recovery panel', async () => {
   assert.equal(requests[0].headers['X-TetherBench-Protocol'], 'spi');
 });
 
+test('C5 OTA upload rejects an incomplete HTTP 200 state before caching it', async () => {
+  for (const responseText of ['{}', JSON.stringify({ jobId: '7', phase: 1, received: 1, checkpoint: 0, total: 288, pendingBoot: false })]) {
+    class Xhr {
+      upload = {};
+      status = 200;
+      responseText = responseText;
+      open() {}
+      setRequestHeader() {}
+      send() { Promise.resolve().then(() => this.onload?.()); }
+      onload?: () => void;
+    }
+    const view = await page(null, { XMLHttpRequest: Xhr, fetch: async (url) => ({ ok: true, json: async () => url === '/api/v1/c5' ? { devices: [] } : { portOpen: false, port: null, linkState: 'unchecked', ap: null } }) });
+    view.context.File = File;
+    view.context.manifest = new File([new Uint8Array(176)], 'manifest.bin');
+    view.context.image = new File([new Uint8Array(288)], 'image.bin');
+    view.context.FormData = class { get(name: string) { return name === 'manifest' ? view.context.manifest : name === 'image' ? view.context.image : null; } };
+    view.run('sessions.probe = { id: "owner", deviceId: "probe", deadline: 4102444800000 }; devices = [{ id: "probe", name: "C5", connected: true, host: "192.168.4.2", info: { id: "c5-001122334455", allowedPins: 0 }, sessionActive: true, ota: null }]; route = parseRoute("#/devices/probe/ota"); render()');
+    const form = new view.Element('FORM'); form.dataset.form = 'ota';
+    await view.root.listeners.get('submit')({ target: form, preventDefault() {} });
+    assert.equal(view.run('devices[0].ota'), null);
+    assert.equal(view.run('details.size'), 0);
+    assert.match(view.document.getElementById('c5-notice').textContent, /结果未知/);
+  }
+});
+
+test('target OTA state stays with its protocol after UART is released and SPI is configured', async () => {
+  const pins = [{ protocol: 2, count: 2, hz: 115200, pins: [8, 9] }];
+  const uart = targetInfo('UART board', targetOta(4, '11'));
+  const spi = targetOta(4, '22');
+  const view = await page(null, { fetch: async (url, init) => {
+    if (url === '/api/v1/c5/probe/target-ota/info') return { ok: true, json: async () => uart };
+    if (url === '/api/v1/c5/probe/target-ota/status') return { ok: true, json: async () => spi };
+    if (url === '/api/v1/c5/probe/pins') {
+      const body = JSON.parse(String(init?.body));
+      for (let index = pins.length - 1; index >= 0; index--) if (pins[index].protocol === body.protocol) pins.splice(index, 1);
+      if (body.pins.length) pins.push({ protocol: body.protocol, count: body.pins.length, hz: body.hz, pins: body.pins });
+      return { ok: true, json: async () => ({}) };
+    }
+    if (url === '/api/v1/c5/probe') return { ok: true, json: async () => ({ info: { id: 'c5-001122334455', allowedPins: 0x1f00 }, ota: null, pins }) };
+    if (url === '/api/v1/c5') return { ok: true, json: async () => ({ devices: [{ id: 'probe', name: 'C5', connected: true, host: '192.168.4.2', info: { id: 'c5-001122334455', allowedPins: 0x1f00 }, sessionActive: true, ota: null }] }) };
+    return { ok: true, json: async () => url === '/api/v1/p4' ? { ports: [], truncated: false } : { portOpen: false, port: null, linkState: 'unchecked', ap: null } };
+  } });
+  view.run('gatewayOnline = true; devices = [{ id: "probe", name: "C5", connected: true, host: "192.168.4.2", info: { id: "c5-001122334455", allowedPins: 0x1f00 }, sessionActive: true, ota: null }]; sessions.probe = { id: "owner", deviceId: "probe", deadline: 4102444800000 }; route = parseRoute("#/devices/probe/ota"); drafts.set(JSON.stringify(route), { "target-protocol": "2" }); render()');
+  async function click(action: string, protocol?: string) {
+    const button = new view.Element('BUTTON'); button.dataset.action = action;
+    if (protocol) button.dataset.protocol = protocol;
+    await view.root.listeners.get('click')({ target: button });
+  }
+  async function navigate(hash: string) {
+    view.context.location.hash = hash;
+    await view.run('navigate()');
+    const activeNames = new Set([...String(view.root.innerHTML).matchAll(/\bname="([^"]+)"/g)].map((match) => match[1]));
+    view.root.fields = view.root.fields.filter((field: any) => !field.name || activeNames.has(field.name));
+  }
+  await click('target-ota/info');
+  assert.equal(view.run('targetInfos.get("probe:2").boardId'), 'UART board');
+  await navigate('#/devices/probe/pins');
+  await click('disable', '2');
+  const values: Record<string, string> = { 'pin-3-0': '8', 'pin-3-1': '9', 'pin-3-2': '10', 'pin-3-3': '11', 'hz-3': '1000000' };
+  view.context.FormData = class { get(name: string) { return values[name] ?? null; } };
+  const form = new view.Element('FORM'); form.dataset.form = 'pins'; form.dataset.protocol = '3';
+  await view.root.listeners.get('submit')({ target: form, preventDefault() {} });
+  assert.deepEqual(pins.map(({ protocol }) => protocol), [3]);
+  await navigate('#/devices/probe/ota');
+  view.root.fields.find((field: any) => field.name === 'target-protocol').value = '3';
+  await click('target-ota/status');
+  assert.equal(view.run('targetUpdates.get("probe:3").jobId'), '22');
+  assert.equal(view.run('targetInfos.get("probe:2").boardId'), 'UART board');
+  assert.equal(view.run('targetInfos.has("probe:3")'), false);
+  assert.doesNotMatch(view.root.innerHTML, /UART board/);
+  assert.match(view.root.innerHTML, /<dt>任务<\/dt><dd>22<\/dd>/);
+  assert.match(view.root.innerHTML, /<dt>当前目标版本<\/dt><dd>confirmed<\/dd>/);
+  assert.match(view.root.innerHTML, /<dt>阶段<\/dt><dd>已确认<\/dd>/);
+});
+
+test('legal prototype-shaped device IDs do not create phantom sessions or transports', async () => {
+  const view = await page();
+  view.run('devices = ["constructor", "toString"].map(id => ({ id, name: id, connected: true, host: "192.168.4.2", info: { id, allowedPins: 0 }, sessionActive: false, ota: null })); route = parseRoute("#/devices/constructor/overview"); render()');
+  assert.equal(view.run('Object.getPrototypeOf(sessions)'), null);
+  assert.equal(view.run('Object.getPrototypeOf(transports)'), null);
+  for (const id of ['constructor', 'toString']) {
+    assert.equal(view.run(`sessions[${JSON.stringify(id)}]`), undefined);
+    assert.equal(view.run(`transportFor(${JSON.stringify(id)})`), 'wifi');
+  }
+  assert.match(view.root.innerHTML, /data-action="acquire"/);
+  assert.doesNotMatch(view.root.innerHTML, /data-action="release"/);
+  assert.doesNotMatch(view.root.innerHTML, /本页持有会话/);
+});
+
 test('acknowledged OTA state replaces stale device and detail state before status refresh', async () => {
   const view = await page();
   const old = { jobId: '1', phase: 1, received: 16384, checkpoint: 16384, total: 32768, pendingBoot: false };
@@ -604,6 +785,143 @@ test('acknowledged OTA state replaces stale device and detail state before statu
   view.run('devices = [{ id: "c5", ota: ' + JSON.stringify(old) + ' }]; details.set("c5", { info: {}, ota: ' + JSON.stringify(old) + ', pins: [] }); cacheOta("c5", ' + JSON.stringify(verified) + ')');
   assert.deepEqual(JSON.parse(JSON.stringify(view.run('devices[0].ota'))), verified);
   assert.deepEqual(JSON.parse(JSON.stringify(view.run('details.get("c5").ota'))), verified);
+});
+
+for (const id of ['constructor', 'toString']) test(`profile ${id} uses Wi-Fi and owns only its acquired session`, async () => {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const device = { id, name: id, host: '192.168.4.2', connected: true, info: { id: 'c5-probe' }, sessionActive: false };
+  const session = { id: 'owner-' + id, deviceId: id, deadline: 4102444800000 };
+  const view = await page(null, { fetch: async (url, init) => {
+    requests.push({ url, init });
+    const data = url === '/api/v1/c5' ? { devices: [device] }
+      : url.endsWith('/session') && init?.method === 'POST' ? session : {};
+    return { ok: true, json: async () => data };
+  } });
+  view.context.profileId = id;
+  view.run('location.hash = "#/devices/" + profileId + "/overview"; route = parseRoute(location.hash); render()');
+  assert.equal(view.run('transportFor(profileId)'), 'wifi');
+  assert.equal(view.run('sessions[profileId]'), undefined);
+  assert.match(view.root.innerHTML, /data-action="acquire"/);
+  assert.doesNotMatch(view.root.innerHTML, /本页持有会话/);
+  requests.length = 0;
+  const acquire = new view.Element('BUTTON'); acquire.dataset.action = 'acquire';
+  await view.root.listeners.get('click')({ target: acquire });
+  assert.equal(view.run('sessions[profileId].id'), session.id);
+  assert.match(view.root.innerHTML, /data-action="release"/);
+  const release = new view.Element('BUTTON'); release.dataset.action = 'release';
+  await view.root.listeners.get('click')({ target: release });
+  assert.equal(view.run('sessions[profileId]'), undefined);
+  assert.match(view.root.innerHTML, /data-action="acquire"/);
+  const mutations = requests.filter(({ init }) => init?.method === 'POST' || init?.method === 'DELETE');
+  assert.deepEqual(mutations.map(({ url, init }) => [url, init?.method]), [
+    ['/api/v1/c5/' + id + '/session', 'POST'], ['/api/v1/c5/' + id + '/session/' + session.id, 'DELETE'],
+  ]);
+  for (const { init } of mutations) assert.equal((init?.headers as Record<string, string>)['X-TetherBench-Transport'], 'wifi');
+  assert.equal((mutations[0].init?.headers as Record<string, string>)['X-TetherBench-Session'], undefined);
+  assert.equal((mutations[1].init?.headers as Record<string, string>)['X-TetherBench-Session'], session.id);
+});
+
+test('an unread C5 OTA state is not presented as a failed update', async () => {
+  const view = await page();
+  view.run('devices = [{ id: "probe", name: "C5", connected: false, ota: null }]; route = parseRoute("#/devices/probe/ota"); render()');
+  assert.match(view.root.innerHTML, /设备更新状态[\s\S]*?阶段<\/dt><dd>尚未读取<\/dd>/);
+  assert.doesNotMatch(view.root.innerHTML, /阶段<\/dt><dd>失败<\/dd>/);
+});
+
+test('changing the target link after releasing UART keeps SPI status separate from UART capabilities', async () => {
+  const device = { id: 'probe', name: 'C5', host: '192.168.4.2', connected: true, info: { id: 'c5-probe' } };
+  const empty = { jobId: '0', phase: 0, bootResult: 0, received: 0, checkpoint: 0, total: 0, rollbackIndex: '0', activeVersion: '' };
+  const spiState = { jobId: '77', phase: 5, bootResult: 0, received: 16, checkpoint: 8, total: 64, rollbackIndex: '1', activeVersion: '1.0' };
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const view = await page(null, { fetch: async (url, init) => {
+    requests.push({ url, init });
+    const data = url === '/api/v1/c5' ? { devices: [device] }
+      : url.endsWith('/target-ota/info') ? { boardId: 'UART-only-board', bootloaderVersion: 'uart-boot', capabilities: 255, maxImageLength: 4096, maxChunk: 983, status: empty }
+      : url.endsWith('/target-ota/status') ? spiState : { info: device.info, ota: null, pins: [] };
+    return { ok: true, json: async () => data };
+  } });
+  view.run('sessions.probe = { id: "owner", deadline: 4102444800000 }; location.hash = "#/devices/probe/ota"; route = parseRoute(location.hash); render()');
+  const action = async (name: string, protocol?: string) => {
+    const button = new view.Element('BUTTON'); button.dataset.action = name; button.dataset.protocol = protocol;
+    await view.root.listeners.get('click')({ target: button });
+  };
+  await action('target-ota/info');
+  assert.match(view.root.innerHTML, /UART-only-board/);
+  view.context.location.hash = '#/devices/probe/pins'; await view.run('navigate()');
+  await action('disable', '2');
+  view.context.location.hash = '#/devices/probe/ota'; await view.run('navigate()');
+  const selector = view.root.fields.find((field: any) => field.name === 'target-protocol');
+  selector.value = '3';
+  await view.root.listeners.get('change')({ target: selector });
+  assert.doesNotMatch(view.root.innerHTML, /UART-only-board|uart-boot/);
+  await action('target-ota/status');
+  assert.doesNotMatch(view.root.innerHTML, /UART-only-board|uart-boot/);
+  assert.match(view.root.innerHTML, /阶段<\/dt><dd>已中止<\/dd>/);
+  assert.equal(view.run('targetUpdates.get("probe:3").jobId'), '77');
+  assert.equal(view.run('targetInfos.get("probe:2").boardId'), 'UART-only-board');
+  for (const [suffix, protocol] of [['info', 2], ['status', 3]]) {
+    const request = requests.find(({ url }) => url.endsWith('/target-ota/' + suffix));
+    assert.equal(JSON.parse(String(request?.init?.body)).protocol, protocol);
+  }
+});
+
+test('target OTA upload reports terminal states without offering another activation', async (t) => {
+  for (const [phase, bootResult, text] of [[2, 0, '校验完成'], [4, 2, '已确认'], [5, 0, '已中止'], [6, 3, '已回滚']] as const) {
+    await t.test(text, async () => {
+      const state = { jobId: '77', phase, bootResult, received: phase === 5 ? 16 : 64, checkpoint: phase === 5 ? 8 : 64, total: 64, rollbackIndex: '1', activeVersion: '1.0' };
+      let sends = 0;
+      class ResponseXhr {
+        upload = {}; status = 200; responseText = JSON.stringify(state); onload?: () => void;
+        open() {} setRequestHeader() {}
+        send() { sends++; Promise.resolve().then(() => this.onload?.()); }
+      }
+      const view = await page(null, { XMLHttpRequest: ResponseXhr });
+      view.context.File = Blob;
+      view.context.FormData = class { get(name: string) { return name === 'target-protocol' ? '3' : new Blob([new Uint8Array(185)]); } };
+      view.run('devices = [{ id: "probe", name: "C5", connected: false, ota: null }]; sessions.probe = { id: "owner", deadline: 4102444800000 }; location.hash = "#/devices/probe/ota"; route = parseRoute(location.hash)');
+      const form = new view.Element('FORM'); form.dataset.form = 'target-ota';
+      await view.root.listeners.get('submit')({ target: form, preventDefault() {} });
+      assert.equal(sends, 1);
+      assert.equal(view.run('targetUpdates.get("probe:3").phase'), phase);
+      assert.match(view.run('uploads.get("probe:target-ota").message'), new RegExp(text));
+      assert.match(view.run('activity[0].message'), new RegExp(text));
+      if (phase !== 2) assert.doesNotMatch(view.run('activity[0].message'), /激活|校验完成/);
+    });
+  }
+});
+
+test('a rejected OTA upload preserves the Gateway error code and explains ownership in the console', async () => {
+  class RejectedUpload {
+    upload = {}; status = 409; onload?: () => void;
+    responseText = JSON.stringify({ error: { code: 'session_expired', sessionReason: 'owner_mismatch', message: 'Session rejected.' } });
+    open() {} setRequestHeader() {} send() { this.onload?.(); }
+  }
+  const view = await page(null, { XMLHttpRequest: RejectedUpload });
+  view.run('sessions.probe = { id: "owner" }; route = parseRoute("#/devices/probe/ota")');
+  await view.run('mutate(() => upload("probe", "ota", new Blob(["image"])), ["probe"])');
+  assert.equal(view.run('sessions.probe'), undefined);
+  assert.match(view.run('activity[0].message'), /属于其他持有者.*HTTP 409 · session_expired/);
+  assert.match(view.run('uploads.get("probe:ota").message'), /先读取设备 OTA 状态/);
+});
+
+test('malformed OTA responses preserve unknown-outcome recovery guidance without replay', async (t) => {
+  for (const endpoint of ['ota', 'target-ota']) for (const [status, responseText] of [[200, '{'], [200, '{}'], [200, 'null'], [502, '{}']] as const) {
+    await t.test(`${endpoint} HTTP ${status} ${responseText}`, async () => {
+      let sends = 0;
+      class ResponseXhr {
+        upload = {}; status = status; responseText = responseText; onload?: () => void;
+        open() {} setRequestHeader() {}
+        send() { sends++; Promise.resolve().then(() => this.onload?.()); }
+      }
+      const view = await page(null, { XMLHttpRequest: ResponseXhr });
+      view.run('sessions.probe = { id: "owner" }; route = parseRoute("#/devices/probe/ota")');
+      const error = await view.run(`upload("probe", "${endpoint}", new Blob(["image"]), 3)`).then(() => null, (error: Error) => error);
+      assert.match(error.message, /设备接收结果未知/);
+      assert.match(error.message, endpoint === 'ota' ? /先读取设备 OTA 状态/ : /先读取目标 OTA 状态/);
+      assert.equal(sends, 1);
+      assert.equal(view.run(`uploads.get("probe:${endpoint}").progress`), 0);
+    });
+  }
 });
 
 test('console runs different devices concurrently and keeps shared operations exclusive', async () => {
@@ -645,27 +963,38 @@ test('a paired operation failure cannot attribute an expired peer session to the
   assert.equal(view.run('sessions.b.id'), 'owner-b');
 });
 
-test('session renewal reaches other devices while one device is busy or its renewal stalls', async () => {
-  const pending = deferred<unknown>(), requests: string[] = [];
+test('session renewal continues across ticks while another renewal and the P4 refresh stall', async () => {
+  const pending = deferred<unknown>(), p4 = deferred<unknown>(), requests: string[] = [];
   let running = false;
   const session = (id: string) => ({ id: 'owner-' + id, deviceId: id, deadline: 4102444800000 });
   const profiles = ['a', 'b', 'c'].map((id) => ({ id, name: id, connected: false }));
   const view = await page(null, { fetch: async (url) => {
     if (running) requests.push(url);
+    if (running && url === '/api/v1/p4/status') return p4.promise;
     if (running && url.includes('/b/session/')) return pending.promise;
     return { ok: true, json: async () => url.includes('/c/session/') ? session('c') : { devices: profiles } };
   } });
   view.context.saved = Object.fromEntries(['a', 'b', 'c'].map((id) => [id, session(id)]));
   view.run('sessions = saved; operations.add("a")'); running = true;
-  const renewal = view.run('tick()');
+  const timers: Array<{ callback: () => Promise<void>; delay: number }> = [];
+  view.context.setTimeout = (callback: () => Promise<void>, delay: number) => timers.push({ callback, delay });
+  const refresh = view.run('refreshPeriodically()'), renewal = view.run('tick()');
   await new Promise((resolve) => setImmediate(resolve));
   try {
     assert.ok(requests.some((url) => url.includes('/b/session/')));
     assert.ok(requests.some((url) => url.includes('/c/session/')));
     assert.equal(requests.some((url) => url.includes('/a/session/')), false);
+    assert.ok(requests.includes('/api/v1/p4/status'));
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0]!.delay, 20000);
+    await timers[0]!.callback();
+    assert.equal(requests.filter((url) => url.includes('/b/session/')).length, 1);
+    assert.equal(requests.filter((url) => url.includes('/c/session/')).length, 2);
     view.run('sessions.b = { id: "replacement-b", deviceId: "b", deadline: 4102444800000 }');
   } finally {
-    pending.resolve({ ok: true, json: async () => session('b') }); await renewal;
+    pending.resolve({ ok: true, json: async () => session('b') });
+    p4.resolve({ ok: true, json: async () => ({ portOpen: false, linkState: 'unchecked' }) });
+    await Promise.all([refresh, renewal]);
   }
   assert.equal(view.run('sessions.b.id'), 'replacement-b');
   assert.equal(view.run('sessions.c.id'), 'owner-c');

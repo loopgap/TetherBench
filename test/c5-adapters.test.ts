@@ -26,6 +26,34 @@ async function receive(socket: Socket, count: number): Promise<Buffer> {
   while (size < count) { const part = socket.read(count - size); if (part) { parts.push(part); size += part.length; } else { if (socket.readableEnded) throw new Error('Disconnected'); await once(socket, 'readable'); } }
   return Buffer.concat(parts);
 }
+function usbSubmit(sequence: number, direction: number, endpoint: number, length: number, setup: Buffer = Buffer.alloc(8), data: Buffer = Buffer.alloc(0)): Buffer {
+  const header = Buffer.alloc(48); header.writeUInt32BE(1); header.writeUInt32BE(sequence, 4); header.writeUInt32BE(0x10001, 8);
+  header.writeUInt32BE(direction, 12); header.writeUInt32BE(endpoint, 16); header.writeUInt32BE(length, 24); header.writeInt32BE(-1, 32); setup.copy(header, 40);
+  return Buffer.concat([header, data]);
+}
+async function usbReply(socket: Socket, sequence: number): Promise<Buffer> {
+  const header = await receive(socket, 48); assert.equal(header.readUInt32BE(), 3); assert.equal(header.readUInt32BE(4), sequence); assert.equal(header.readInt32BE(20), 0);
+  return header.readUInt32BE(12) ? receive(socket, header.readUInt32BE(24)) : Buffer.alloc(0);
+}
+function usbAdapterFixture(uartConfigured = true) {
+  let now = 1000, lease = 0n;
+  const calls: Array<{ op: number; data: Buffer }> = [];
+  const config = Buffer.alloc(48); for (let index = 0; index < 4; index++) { config[index * 12] = index + 1; config.fill(0xff, index * 12 + 8, index * 12 + 12); }
+  if (uartConfigured) { config[13] = 2; config.writeUInt32LE(230400, 16); config[20] = 8; config[21] = 9; }
+  const profile: C5Profile = { id: 'test', name: 'C5', host: '127.0.0.1', fingerprint: 'a'.repeat(64), token: 'b'.repeat(64), certificate: Buffer.from('certificate') };
+  const registry = new C5Registry([profile], { now: () => now, discovery: async () => [], clientFactory: () => ({
+    host: '127.0.0.1', get lease() { return lease; }, set lease(value) { lease = value; }, close() {}, async info() { return deviceInfo(); }, async acquire() { lease = 42n; }, async renew() {},
+    async rpc(op: number, data = Buffer.alloc(0), lease?: bigint) {
+      calls.push({ op, data: Buffer.from(data) });
+      if (op === OP.CONFIG) { assert.equal(lease, 0n); return Buffer.from(config); }
+      if (op === OP.DAP) return Buffer.from([0, 1, 1]);
+      if (op === OP.PINS) return Buffer.alloc(0);
+      assert.equal(op, OP.BUS); return Buffer.alloc(data.readUInt16LE(6), 0x5a);
+    },
+  } as unknown as InstanceType<typeof C5Client>) });
+  const adapters = new C5Adapters(registry);
+  return { registry, adapters, calls, expire() { now += 61000; adapters.sweep(); } };
+}
 
 test('OpenOCD TCP handles segmentation, rejects a second client and closes malformed requests', async () => {
   let calls = 0;
@@ -51,6 +79,8 @@ test('Adapter owns its C5 resources, waits for maintenance and closes when its s
   try {
     await registry.refresh(); const session = await registry.acquire('test');
     const info = await adapters.start('test', session.id, 'openocd'); assert.match(info.configuration, /cmsis-dap tcp host 127/);
+    assert.match(info.configuration, /^cmsis-dap tcp min_timeout 150$/m);
+    assert.doesNotMatch(info.configuration, /cmsis-dap tcp min_timeout 5500/);
     await assert.rejects(registry.command('test', session.id, OP.DAP, Buffer.from([0, 0xf0])), { code: 'adapter_active' });
     await assert.rejects(adapters.start('test', session.id, 'openocd'), { code: 'adapter_active' });
     let unlock!: () => void; const held = registry.run('test', () => new Promise<void>((resolve) => { unlock = resolve; }));
@@ -58,6 +88,58 @@ test('Adapter owns its C5 resources, waits for maintenance and closes when its s
     unlock(); await held; assert.equal((await receive(socket, 11))[8], 0); assert.equal(calls, 1);
     now += 61000; const closed = once(socket, 'close'); adapters.sweep(); await closed; assert.equal(adapters.list('test').length, 0);
   } finally { socket?.destroy(); adapters.close(); registry.close(); }
+});
+
+for (const type of ['usb-dap', 'usb-uart', 'usb-spi', 'usb-i2c'] as const) for (const finish of ['stop', 'expire'] as const) {
+  test(type + ' starts its USB/IP model, forwards bytes and closes on ' + finish, { timeout: 5000 }, async () => {
+    const { registry, adapters, calls, expire } = usbAdapterFixture(); let socket: Socket | undefined;
+    try {
+      await registry.refresh(); const session = await registry.acquire('test');
+      const info = await adapters.start('test', session.id, type);
+      assert.equal(info.type, type); assert.equal(info.host, '127.0.0.1'); assert.equal(info.connected, false);
+      assert.ok(info.configuration.includes('USB/IP 127.0.0.1:' + info.port + ', busid 1-1'));
+      assert.deepEqual(calls.map((call) => call.op), type === 'usb-uart' ? [OP.CONFIG] : []);
+      socket = connect(info.port, info.host); socket.on('error', () => {}); socket.setTimeout(2000, () => socket?.destroy(new Error('USB/IP test timed out.'))); await once(socket, 'connect');
+      const imported = Buffer.alloc(40); imported.writeUInt16BE(0x0111); imported.writeUInt16BE(0x8003, 2); imported.write('1-1', 8); socket.write(imported);
+      const attached = await receive(socket, 320); assert.equal(attached.readUInt16BE(2), 3); assert.equal(attached.readUInt32BE(4), 0);
+      assert.equal(attached[314], type === 'usb-uart' ? 0xef : 0); assert.equal(adapters.list('test')[0].connected, true);
+      socket.write(usbSubmit(1, 0, 0, 0, Buffer.from([0, 9, 1, 0, 0, 0, 0, 0]))); await usbReply(socket, 1);
+      if (type === 'usb-uart') {
+        socket.write(usbSubmit(2, 1, 0, 7, Buffer.from([0xa1, 0x21, 0, 0, 0, 0, 7, 0])));
+        const coding = await usbReply(socket, 2); assert.equal(coding.readUInt32LE(), 230400); assert.deepEqual([...coding.subarray(4)], [0, 0, 8]);
+        coding.writeUInt32LE(115200); socket.write(usbSubmit(3, 0, 0, 7, Buffer.from([0x21, 0x20, 0, 0, 0, 0, 7, 0]), coding)); await usbReply(socket, 3);
+      }
+      const data = Buffer.from([0x12, 0x34, 0x56]);
+      let request: Buffer;
+      if (type === 'usb-dap') request = Buffer.from([0, 0xf0]);
+      else if (type === 'usb-uart') request = data;
+      else {
+        request = Buffer.alloc(12 + data.length); request[0] = type === 'usb-spi' ? 3 : 4; request.writeUInt16LE(type === 'usb-i2c' ? 0x52 : 0, 2);
+        request.writeUInt16LE(data.length, 4); request.writeUInt16LE(data.length, 6); request.writeUInt16LE(50, 8); data.copy(request, 12);
+      }
+      socket.write(usbSubmit(4, 0, 1, request.length, Buffer.alloc(8), request)); await usbReply(socket, 4);
+      socket.write(usbSubmit(5, 1, 1, 3)); assert.deepEqual(await usbReply(socket, 5), type === 'usb-dap' ? Buffer.from([0, 1, 1]) : Buffer.alloc(3, 0x5a));
+      const forwarded = calls.filter((call) => call.op !== OP.CONFIG);
+      if (type === 'usb-uart') {
+        assert.deepEqual(forwarded.map((call) => call.op), [OP.PINS, OP.BUS, OP.BUS]); assert.deepEqual(forwarded[0].data, Buffer.from([2, 2, 0, 0, 0, 0xc2, 1, 0, 8, 9, 0xff, 0xff]));
+        assert.equal(forwarded[1].data[0], 2); assert.equal(forwarded[1].data.readUInt16LE(4), 3); assert.equal(forwarded[1].data.readUInt16LE(6), 0); assert.deepEqual(forwarded[1].data.subarray(12), data);
+        assert.equal(forwarded[2].data[0], 2); assert.equal(forwarded[2].data.readUInt16LE(4), 0); assert.equal(forwarded[2].data.readUInt16LE(6), 3);
+      } else assert.deepEqual(forwarded, [{ op: type === 'usb-dap' ? OP.DAP : OP.BUS, data: request }]);
+      const closed = once(socket, 'close'); if (finish === 'stop') adapters.stop('test', session.id); else expire(); await closed;
+      assert.deepEqual(adapters.list('test'), []); assert.equal(registry.record('test').adapter, null);
+      await assert.rejects(async () => { const attempt = connect(info.port, info.host); try { await once(attempt, 'connect'); } finally { attempt.destroy(); } }, { code: 'ECONNREFUSED' });
+    } finally { socket?.destroy(); adapters.close(); registry.close(); }
+  });
+}
+
+test('usb-uart rejects an unconfigured UART before publishing a listener or retaining ownership', async () => {
+  const { registry, adapters, calls } = usbAdapterFixture(false);
+  try {
+    await registry.refresh(); const session = await registry.acquire('test');
+    await assert.rejects(adapters.start('test', session.id, 'usb-uart'), { code: 'uart_unconfigured', status: 409 });
+    assert.deepEqual(calls, [{ op: OP.CONFIG, data: Buffer.alloc(0) }]); assert.deepEqual(adapters.list('test'), []);
+    assert.equal(adapters.entries.size, 0); assert.equal(registry.record('test').adapter, null);
+  } finally { adapters.close(); registry.close(); }
 });
 
 test('stopping or closing an adapter during startup cannot publish a late listener', async () => {

@@ -187,15 +187,17 @@ static uint32_t remaining_ms(uint64_t deadline)
 static enum tb_status uart_exchange(const struct tb_target_frame *request, struct tb_target_frame *response,
                                     uint8_t payload[TB_TARGET_PAYLOAD_MAX])
 {
-    uint8_t tx[TB_TARGET_UART_MAX], rx[TB_TARGET_UART_MAX];
-    size_t tx_size = tb_target_uart_encode(request, tx, sizeof tx), received = 0;
+    uint8_t rx[TB_TARGET_UART_MAX];
+    size_t tx_size = tb_target_uart_encode(request, rx, sizeof rx), received = 0;
     if (!tx_size)
         return TB_INVALID;
     uint64_t deadline = (uint64_t)esp_timer_get_time() + TB_TARGET_TIMEOUT_MS * 1000u;
     uint32_t timeout = remaining_ms(deadline);
     if (!timeout)
         return TB_TIMEOUT;
-    enum tb_status status = bus_call(TB_UART, tx, tx_size, NULL, 0, timeout, &received);
+    /* Safe to alias: bus_call copies TX into its own frame and passes rx_size 0 here,
+       so the transmit never reads or writes this buffer after that copy. */
+    enum tb_status status = bus_call(TB_UART, rx, tx_size, NULL, 0, timeout, &received);
     if (status != TB_OK)
         return status;
     if (!remaining_ms(deadline))

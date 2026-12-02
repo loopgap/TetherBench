@@ -13,6 +13,8 @@ test('Pin selection rejects unavailable GPIO, duplicate pins, optional holes and
   for (const values of [['2', '2', ''], ['2', '5', ''], ['2', '', '4']]) assert.throws(() => pinSelection(1, values, 1000000, mask));
   assert.throws(() => pinSelection(1, ['2', '3', ''], 4000001, mask));
   assert.throws(() => pinSelection(2, ['2', '3', '4', ''], 115200, mask));
+  assert.deepEqual(pinSelection(1, ['2', '3', null], 1000000, mask), { protocol: 1, pins: [2, 3], hz: 1000000 });
+  assert.throws(() => pinSelection(1, [null, '3', ''], 1000000, mask | 1));
 });
 test('Hex input accepts byte separators and rejects odd, malformed and oversized input', () => {
   assert.equal(hexText('01 02 AA'), '0102aa');

@@ -51,6 +51,23 @@
 
 | 2026-11-28 双 C5 只读 HIL 复核 | `tools/hil_two_c5.py --ap-port COM7 --sta-port COM8 --seconds 60` 在不复位、不烧录条件下同时打开两路串口并保留日志；两份新日志均为 0 字节，严格校验失败：缺少新的 AP 侧 802.11ax/20 MHz 关联事件。端口失败、截止时间和空采集回归已接入 `tools/test_core.py`，6 项 Python 测试通过。该结果只说明当前运行态没有可用的新链路证据，不能替代纯 C5 应用层 RPC/DAP/OTA HIL。 |
 
+## 2026-12-01 本地整合与 UART 栈占用
+
+状态：主机回归已验证，ESP32-C5 实机栈占用与目标 OTA 尚未复测。保留较新的 P4/TBLK、peer TLS、OTA journal 恢复和完整测试发现入口；旧分支中重复的 SWD 模型与编译步骤不再叠加。协议文档统一为有效 journal 只允许恢复同一 UART/SPI 协议的引脚，存储故障仍拒绝所有 PINS。
+
+目标 OTA 的 UART 请求先同步发送，再接收响应，因此两个阶段复用一个有界缓冲区。MinGW GCC 使用 `-O2 -fno-inline -fstack-usage` 编译同一源文件，`uart_exchange` 静态栈帧从 2192 降为 1168 字节，SPI 为 2224 字节未变；这是主机编译器测量，不是 ESP32-C5 运行时测量。回归用非均匀字节上传 983 字节最大块并逐段核对目标替身内存，保留分片接收、100 ms 期限和失败恢复检查。
+
+使用已安装且包含 `cryptography 48.0.1` 的 IDF Python 运行 `firmware/probe-c5/tools/test_core.py` 通过：可移植 C 检查、生产 DAP 包装层的引脚门控/期限清理回归、7 项 pyOCD 传输测试及 49 项 Python 测试均成功；修改的 C 文件通过 `clang-format --dry-run --Werror`。本节没有新增烧录、目标接线或硬件验收结果。
+
+## 合并保留的历史验收
+
+以下两条来自本地 `main` 的既有记录，保留原执行日期和当时的能力边界，不代表本轮重新运行。
+
+| 检查 | 证据 |
+|---|---|
+| 2026-11-27 标准 IDF 构建与 COM7 验证 | `tools/build.ps1` 激活本机 ESP-IDF 6.1.1 并完成全量构建；`python tools/test_core.py` 通过。镜像 0x120f80 字节，OTA 槽余 0xbf080 字节（40%）。esptool 识别 COM7 为 ESP32-C5HF4 rev1.0、4 MiB，写入 `ota_0` 应用后哈希校验通过；20 秒串口日志确认运行 ELF SHA 前缀 `560a39202`、IDF 6.1.1、TLS RPC 443 和 UDP 4440 已启动，未观察到新 panic。STA 曾关联 Windows 移动热点，但实际协商为 2.4 GHz `11bgn/he:0`；热点广播/单播发现均为空，直连 TLS `INFO` 超时，因此无线控制未验收，HIL 未执行。启动仍发现 5376 字节旧 coredump，其应用 SHA `50f8ff3e0` 与当前 ELF 不符，未解码或擦除。未映射 GPIO、未运行 SWD 或目标 MCU OTA。 |
+| 2026-11-28 双 C5 AP/STA 真机无线链路 | ESP-IDF 6.1.1 STA 镜像（0x1214f0，OTA 槽余 40%）构建并烧录 COM7，写入哈希校验通过；COM8 AP 串口记录到 COM7 MAC、802.11ax/20 MHz 与 DHCP 分配 192.168.4.3；COM7 记录信道 6、HE20 和同一地址。随后连续 60 秒双串口无断连事件；电脑未连接 C5 AP。`tools/verify_two_c5_link.py` 从两份串口日志核对 MAC、IP、信道、HE20 与断连，并已并入 `tools/test_core.py`。验证范围为两台 C5 的 Wi-Fi 关联与 DHCP。固件当前没有 C5→C5 的发现/RPC 发起端，`tools/hil.py` 仍是主机连接单台设备的测试，因此应用层双机 HIL 未通过；不能把本项记作完整 HIL。串口日志保存在忽略目录 `.local/`。 |
+
 构建日志、串口原始日志、本机凭据在忽略提交的 `.local/`。协议与可复现工具留在源码目录。不得提交私钥、密码或原始 Flash。
 
 本机无线适配器为 RZ608 Wi-Fi 6E 80MHz，但客户端支持 11ax 不代表 Windows 热点以 11ax 提供服务。没有静默降级到 11n，也没有把 TLS 服务启动日志当作无线端到端通过。当前仅保留本地 main 基线，完整验收前不推送远端。
@@ -78,3 +95,13 @@ SPI 短事务、连续坏 CRC、driver 未归还 descriptor、pending-stop 与 f
 STA 非活动槽实际接收 1198064 字节镜像，上传耗时 74.984 秒，包含协议和 Flash 开销的有效镜像速率为 15977.7 字节/秒。P-256 manifest、Flash 全镜像摘要、项目和版本检查通过，状态达到完整 `VERIFIED`；随后取消并读回空 journal、无 pending boot、运行身份和版本不变。未发送激活或复位命令，因此不代表启动确认、掉电或回滚已通过。HIL 先释放 OTA 期间不用的 AP 会话，完成后重新获取，避免把正确的租约到期误判为设备故障。
 
 根目录 `npm run check` 最终 83/83 通过。Gateway acquire/显式续租/后台续租统一为 60000 ms，后台维护不延长本地截止时间；四处 HE20 消费者均使用稳定 `wifi.he20` 字段。AP/STA 双频实机切换、纯 C5 电脑直连路线、目标 MCU 和原生 USB DAP 仍待各自验收。完整命令、失败保留记录和原始日志入口见 [P4 验证记录](../../bridge-p4/docs/validation.md)。
+
+## 2026-12-01 STM32F405 只读 SWD 验收
+
+在获准恢复 P4、COM7/AP 和 COM8/STA 后，电脑经 COM10 P4 CDC、AP SPI、无线 peer 和 STA 完成真实 SWD。两端身份与角色正确，STA `he20=true`。现场 GPIO8 接 F405 PA13/SWDIO，GPIO9 接 PA14/SWCLK，软件按 `[SWCLK,SWDIO]=[9,8]`、1 MHz 配置并读回；AP 的 SPI 引脚保持不变。
+
+DP IDCODE 为 `0x2BA01477`，AP IDR 为 `0x24770011`，CPUID 为 `0x410FC241`，DBGMCU 为 `0x10076413`，Flash 容量为 1024 KiB；读到有效 UID 和向量表。现有 `D:\Destop\f405_motor\MDK-ARM\f405_test\f405_test.hex` 的 `0x08000000..0x08005CCF` 共 23760 B 与目标逐字节一致。共完成 120 条 DAP 命令及两次顺序会话续期；独立审查从原始响应重建 Flash 再次确认一致。没有 halt/reset、目标 RAM/Flash 写入或电机工程修改。
+
+DAP Disconnect 已确认，停止适配器、清空 SWD 并读回四组空 CONFIG、释放 lease 后，STA 空闲状态通过复核。现有链路验收追加 20 轮 PING、顺序/分片 DAP TCP、会话互斥、AP 保留引脚拒绝与串口重连，全部通过；`npm run check` 451/451 和 SWD 工具离线回归 6/6 通过。完整范围、摘要和忽略目录中的日志入口见[整合记录](../../../docs/development/integration-2026-12-01.md#stm32f405-只读-swd-与-hex-实测)。
+
+本次仅验证已有 HEX 对应范围的读取，不代表当前源码重建、运行控制、目标写入、其他总线、USB 协商速度、波形或长时稳定性已通过。

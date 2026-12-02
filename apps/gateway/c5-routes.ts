@@ -92,15 +92,23 @@ function targetUploadState(data: Buffer, jobId: bigint, total: number, phases: r
 }
 export async function uploadC5(registry: C5Registry, id: string, sessionId: string, input: AsyncIterable<Buffer> & Pick<Readable, 'destroy'>, declaredSize: number, transport?: C5RpcTransport): Promise<C5OtaState> {
   return registry.run(id, async (record) => {
-    const session = registry.owner(record, sessionId);
+    registry.owner(record, sessionId);
     if (record.adapter) fail(409, 'adapter_active', 'Stop the active adapter before updating firmware.');
     const client = registry.client(record);
-    const rpc = transport ?? ((op: number, payload: Buffer, lease: bigint) => client.rpc(op, payload, lease));
-    let pending = Buffer.alloc(0), manifest: Buffer | null = null, total = 0, inputBytes = 0, imageOffset = 0, received = 0, checkpoint = 0, renewed = Date.now(), jobId = 0n;
+    await registry.renewOwned(record, sessionId, transport);
+    let renewed = registry.now();
+    const rpc = async (op: number, payload: Buffer, lease: bigint) => {
+      if (registry.now() - renewed >= 10000) {
+        await registry.renewOwned(record, sessionId, transport);
+        renewed = registry.now();
+      }
+      registry.owner(record, sessionId);
+      return transport ? transport(op, payload, lease) : client.rpc(op, payload, lease);
+    };
+    let pending = Buffer.alloc(0), manifest: Buffer | null = null, total = 0, inputBytes = 0, imageOffset = 0, received = 0, checkpoint = 0, jobId = 0n;
     const timer = setTimeout(() => input.destroy(new Error('OTA upload exceeded three minutes.')), 180000); timer.unref();
     try {
       for await (const chunk of uploadChunks(input)) {
-        session.deadline = registry.now() + 60000;
         inputBytes += chunk.length;
         if (inputBytes > declaredSize) fail(413, 'ota_size', 'OTA upload exceeds declared length.');
         pending = Buffer.concat([pending, chunk]);
@@ -123,7 +131,6 @@ export async function uploadC5(registry: C5Registry, id: string, sessionId: stri
           if (state.received !== imageOffset + count || state.checkpoint < checkpoint) throw new Error('C5 returned an invalid OTA write checkpoint.');
           record.ota = state; checkpoint = state.checkpoint;
           imageOffset += count; received = imageOffset; pending = pending.subarray(count);
-          if (Date.now() - renewed >= 10000) { await registry.renewOwned(record, sessionId, transport); renewed = Date.now(); }
         }
       }
       if (!manifest || inputBytes !== declaredSize || imageOffset !== total) fail(400, 'ota_truncated', 'OTA upload was truncated.');
@@ -141,11 +148,15 @@ export async function uploadTarget(registry: C5Registry, id: string, sessionId: 
     registry.owner(record, sessionId);
     if (record.adapter) fail(409, 'adapter_active', 'Stop the active adapter before updating the target.');
     const client = registry.client(record);
-    const rpc = transport ?? ((op: number, payload: Buffer, lease: bigint) => client.rpc(op, payload, lease));
+    const rpc = (op: number, payload: Buffer, lease: bigint) => {
+      registry.owner(record, sessionId);
+      return transport ? transport(op, payload, lease) : client.rpc(op, payload, lease);
+    };
+    await registry.renewOwned(record, sessionId, transport);
     const info: C5TargetInfo = decodeTargetInfo(await rpc(OP.TARGET_INFO, Buffer.from([protocol]), client.lease));
     if ((info.capabilities & 0xff) !== 0xff) fail(422, 'target_unsupported', 'The target does not provide all required OTA capabilities.');
     if (info.maxChunk > 983) fail(502, 'target_protocol', 'The target reports an unsupported write chunk size.');
-    let pending = Buffer.alloc(0), manifest: Buffer | null = null, initialState: C5TargetOtaState | null = null, total = 0, inputBytes = 0, imageOffset = 0, received = 0, checkpoint = 0, resumable = false, renewed = Date.now(), targetJobId = 0n;
+    let pending = Buffer.alloc(0), manifest: Buffer | null = null, initialState: C5TargetOtaState | null = null, total = 0, inputBytes = 0, imageOffset = 0, received = 0, checkpoint = 0, resumable = false, renewed = registry.now(), targetJobId = 0n;
     const timer = setTimeout(() => input.destroy(new Error('Target OTA upload exceeded three minutes.')), 180000); timer.unref();
     try {
       for await (const chunk of uploadChunks(input)) {
@@ -182,7 +193,8 @@ export async function uploadTarget(registry: C5Registry, id: string, sessionId: 
           const expectedReceived = replaying ? received : imageOffset + count;
           if (state.received !== expectedReceived || state.checkpoint < checkpoint) fail(502, 'target_ota_state', 'Target returned an invalid write checkpoint.');
           imageOffset += count; received = state.received; checkpoint = state.checkpoint; pending = pending.subarray(count);
-          if (Date.now() - renewed >= 10000) { await registry.renewOwned(record, sessionId, transport); renewed = Date.now(); }
+          registry.owner(record, sessionId).deadline = registry.now() + 60000;
+          if (registry.now() - renewed >= 10000) { await registry.renewOwned(record, sessionId, transport); renewed = registry.now(); }
         }
       }
       if (!manifest || inputBytes !== declaredSize || (resumable && imageOffset !== total) || pending.length) fail(400, 'target_ota_truncated', 'Target OTA upload was truncated.');

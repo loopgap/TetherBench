@@ -26,7 +26,7 @@ export function startDapTcp(command: (payload: Buffer) => Promise<Buffer>): Prom
     socket.on('close', () => { sockets.delete(socket); if (client === socket) client = null; });
     socket.on('timeout', () => socket.destroy());
     async function pump() {
-      if (processing || socket.destroyed) return; processing = true; socket.pause();
+      if (processing || socket.destroyed) return; processing = true;
       try {
         while (buffered.length >= 8) {
           const count = buffered.readUInt16LE(4);
@@ -37,13 +37,29 @@ export function startDapTcp(command: (payload: Buffer) => Promise<Buffer>): Prom
           if (!Buffer.isBuffer(response) || response.length > 1024 || !response.length) throw new Error('Invalid CMSIS-DAP response.');
           if (socket.destroyed || stopped) return;
           const header = Buffer.alloc(8); header.writeUInt32LE(0x00504144); header.writeUInt16LE(response.length, 4); header[6] = 2;
-          socket.write(Buffer.concat([header, response]));
+          if (!socket.write(Buffer.concat([header, response]))) {
+            socket.setTimeout(10000);
+            await new Promise<void>((resolve, reject) => {
+              const cleanup = () => {
+                socket.off('drain', drained); socket.off('close', closed); socket.off('error', closed);
+              };
+              const drained = () => { cleanup(); resolve(); };
+              const closed = () => { cleanup(); reject(new Error('DAP TCP closed before its response drained.')); };
+              socket.once('drain', drained); socket.once('close', closed); socket.once('error', closed);
+              if (socket.destroyed || stopped) closed();
+            });
+            socket.setTimeout(0);
+            if (socket.destroyed || stopped) return;
+          }
         }
         socket.setTimeout(buffered.length ? 10000 : 0);
       } catch { socket.destroy(); }
-      finally { processing = false; if (!socket.destroyed) socket.resume(); }
+      finally { processing = false; }
     }
-    socket.on('data', (chunk) => {
+    // Keep consuming bounded input so a FIN behind queued frames reaches the socket during an RPC.
+    socket.on('readable', () => {
+      const chunk: Buffer | null = socket.read();
+      if (!chunk) return;
       if (buffered.length + chunk.length > 16 * 1032) { socket.destroy(); return; }
       buffered = Buffer.concat([buffered, chunk]); pump();
     });
@@ -108,7 +124,7 @@ export class C5Adapters {
         throw new ControlError(409, 'adapter_stopped', 'C5 adapter startup was stopped.');
       }
       entry.server = server;
-      const configuration = type === 'openocd' ? ['adapter driver cmsis-dap', 'cmsis-dap backend tcp', 'cmsis-dap tcp host 127.0.0.1', 'cmsis-dap tcp port ' + server.port, 'cmsis-dap tcp min_timeout 5500', 'transport select swd', 'adapter speed 1000', '', 'pyOCD 0.46.1:', 'python firmware/probe-c5/tools/pyocd_probe.py --endpoint ' + id + '=' + server.port + ' -- list'].join(String.fromCharCode(10))
+      const configuration = type === 'openocd' ? ['adapter driver cmsis-dap', 'cmsis-dap backend tcp', 'cmsis-dap tcp host 127.0.0.1', 'cmsis-dap tcp port ' + server.port, 'cmsis-dap tcp min_timeout 150', 'transport select swd', 'adapter speed 1000', '', 'pyOCD 0.46.1:', 'python firmware/probe-c5/tools/pyocd_probe.py --endpoint ' + id + '=' + server.port + ' -- list'].join(String.fromCharCode(10))
         : 'USB/IP 127.0.0.1:' + server.port + ', busid 1-1' + String.fromCharCode(10) + '需要安装支持指定端口的 USB/IP 客户端驱动。仅本机访问；挂载与系统枚举仍需验证。';
       return { ...this.list(id)[0], configuration };
     }); } catch (error) {

@@ -64,6 +64,17 @@ test('a lost P4 link cannot leave cached online device records showing a live ro
   }
 });
 
+test('an offline AP link leaves routed STA status unverified and direct Wi-Fi independent', () => {
+  const state = fixture();
+  state.p4 = { ...state.p4!, linkState: 'offline', ap: null };
+  state.devices = state.devices.map((device) => ({ ...device, connected: false }));
+  const html = renderChainDashboard(state);
+  assert.match(html, /AP 链路离线，STA 待验证/);
+  assert.match(card(html, 'Bench STA'), /<span class="badge">P4 未就绪<\/span>/);
+  state.transports = { sta: 'wifi' };
+  assert.match(card(renderChainDashboard(state), 'Bench STA'), /<span class="badge">离线<\/span>/);
+});
+
 test('a cached P4 PING without an AP identity response cannot report a currently online AP', () => {
   const state = fixture(); state.devices = []; state.details = new Map();
   const html = renderChainDashboard(state);

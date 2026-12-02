@@ -67,7 +67,7 @@ INFO 字段：id、board、version、idf、protocol、maxPayload、dapPacket、l
 
 PINS 是同步、不可由网页取消的设备操作。同一设备已有 DAP 或 BUS RPC 执行时，客户端必须等待该有界 RPC 返回后才能再次读取 CONFIG/allowedPins、展示二次确认并提交 PINS；不得并发提交或用浏览器取消当作总线操作已停止。若请求超时、断连或响应无法验证，状态视为不确定：先重新认证/取得租约并读取 CONFIG、INFO 及适用的 OTA/切频状态，确认设备状态后才可重试；不得把超时解释为 PINS 成功或失败。
 
-C5 自身 OTA、UART/SPI 目标 MCU OTA、非 IDLE 切频阶段或任何状态不确定期间，调用方必须禁用 PINS 并由 C5 拒绝重配。目标 OTA 期间（包括目标更新存储状态故障）PINS 返回 BUSY；C5 OTA 或 band.stage 非 IDLE 返回 STATE。先使用协议允许的安全恢复路径：未激活的 OTA 可在其状态机允许时 ABORT；目标 OTA 仅可在试启动前安全 ABORT，已激活后查询终态并等待 CONFIRMED/ROLLED_BACK；已知切频事务用 BAND_CANCEL 并核实恢复结果。恢复操作的结果未确认前不得重试 PINS。响应丢失或超时后，重新读取 INFO、CONFIG 及相关 OTA 状态，再按读回的真实状态决定下一步，不得盲目重放不同配置。BAND_FINALIZE 后的 15 秒补偿窗口仅影响切频恢复，不代表 GPIO 资源仍被占用，且不额外阻止 PINS。
+C5 自身 OTA、非 IDLE 切频阶段或任何状态不确定期间，调用方必须禁用普通 PINS 重配。目标 OTA 仅允许在有效 journal 指定的同一 UART/SPI 协议上恢复引脚配置；重新取得租约并核对实际接线后才能恢复，仍须通过引脚、时钟、资源占用及 P4 互连校验。其他协议或目标更新存储状态故障返回 BUSY；C5 OTA 或 band.stage 非 IDLE 返回 STATE。先使用协议允许的安全恢复路径：未激活的 OTA 可在其状态机允许时 ABORT；目标 OTA 仅可在试启动前安全 ABORT，已激活后查询终态并等待 CONFIRMED/ROLLED_BACK；已知切频事务用 BAND_CANCEL 并核实恢复结果。恢复操作的结果未确认前不得重试 PINS。响应丢失或超时后，重新读取 INFO、CONFIG 及相关 OTA 状态，再按读回的真实状态决定下一步，不得盲目重放不同配置。BAND_FINALIZE 后的 15 秒补偿窗口仅影响切频恢复，不代表 GPIO 资源仍被占用，且不额外阻止 PINS。
 
 | protocol | 名称 | 脚位顺序 | count | 请求上限 |
 |---:|---|---|---|---|
@@ -176,9 +176,8 @@ opcode 49 BAND_PREPARE：transaction_id u64、candidate_channel u8、current_cha
 采用两端最差分数：RSSI 在 -90..-40 dBm 映射到 0..100，减去 loss_permille/10 和 rtt_ms/5，整数截断。候选至少改善 10 分；成功后驻留 30 秒。允许信道 1..11、36、40、44、48，仍受地区规则和驱动约束。
 
 opcode 50 BAND_COMMIT：transaction_id u64、delay_ms u32（500..3000）。PREPARE 5 秒过期；COMMIT 到期切换；切换后 15 秒内无 CONFIRM 则回退。opcode 51 BAND_CONFIRM：transaction_id u64；设备要求网络已就绪、实际信道匹配、RSSI 至少 -80 dBm，且 STA 协商到 HE20；AP 模式要求至少一个已关联的 11ax 客户端且所有关联客户端均支持 11ax。任一条件不满足就拒绝确认，等待自动回退；成功后进入 CONFIRMED，暂留 15 秒补偿窗口。opcode 52 BAND_CANCEL：transaction_id u64，可取消 PREPARED/COMMITTED 阶段；已切换或已确认且仍在 15 秒窗口内时恢复旧信道；重复取消为幂等操作。opcode 53 BAND_FINALIZE：transaction_id u64，双端都 CONFIRM 后结束这次协调并把设备置为 IDLE，同时保留 15 秒的显式补偿窗口。BAND_FINALIZE 后释放或到期租约不会清除此补偿窗口，新租约可在窗口内发送 BAND_CANCEL。相反，非 IDLE 阶段遇到 RELEASE 或租约到期会取消事务；若已切换则先恢复旧信道，再释放协议资源和租约。恢复失败时返回 IO 并保留事务与租约供后续重试。bandStage：0 IDLE、1 PREPARED、2 COMMITTED、3 SWITCHED、4 CONFIRMED。
-opcode 50 BAND_COMMIT：transaction_id u64、delay_ms u32（500..3000）。PREPARE 5 秒过期；COMMIT 到期切换；切换后 15 秒内无 CONFIRM 则回退。opcode 51 BAND_CONFIRM：transaction_id u64；设备要求网络已就绪、实际信道匹配、RSSI 至少 -80 dBm，且 STA 协商到 HE20；AP 模式要求至少一个已关联的 11ax 客户端且所有关联客户端均支持 11ax。任一条件不满足就拒绝确认，等待自动回退；成功后进入 CONFIRMED，暂留 15 秒补偿窗口。opcode 52 BAND_CANCEL：transaction_id u64，可取消 PREPARED/COMMITTED 阶段；已切换或已确认且仍在 15 秒窗口内时恢复旧信道；重复取消为幂等操作。opcode 53 BAND_FINALIZE：transaction_id u64，双端都 CONFIRM 后结束这次协调并把设备置为 IDLE，同时保留 15 秒的显式补偿窗口。BAND_FINALIZE 后释放或到期租约不会清除此补偿窗口，新租约可在窗口内发送 BAND_CANCEL。相反，非 IDLE 阶段遇到 RELEASE 或租约到期会取消事务；若已切换则先恢复旧信道，再释放协议资源和租约。恢复失败时返回 IO 并保留事务与租约供后续重试。bandStage：0 IDLE、1 PREPARED、2 COMMITTED、3 SWITCHED、4 CONFIRMED。
 
-`wireless-console` 分支的 Gateway 对双 C5、双方均为 HE20 STA 的协商实现五轮本地扫描、共同候选信道评分、五次当前链路探测、双端预备与提交、双端确认/完成以及失败补偿。当前 `main` 不含该 Gateway 协调器。当前链路 RTT/丢包是 Gateway 到各 C5 的 TLS 探测数据，不能称为 C5 之间的测量；扫描 RSSI 只代表 C5 到接入点。C5 AP+STA 角色协商、AP 自身候选信道干扰测量和 EMA 平滑尚未实现。Windows 热点信道由 Windows 控制，STA 不会命令它切频。无双 C5 与 Wi-Fi 6 HE20 热点的真机测试环境，主机模拟结果不能替代无线验收。
+Gateway 对双 C5、双方均为 HE20 STA 的协商实现五轮本地扫描、共同候选信道评分、五次当前链路探测、双端预备与提交、双端确认/完成以及失败补偿。当前链路 RTT/丢包是 Gateway 到各 C5 的 TLS 探测数据，不能称为 C5 之间的测量；扫描 RSSI 只代表 C5 到接入点。C5 AP+STA 角色协商、AP 自身候选信道干扰测量和 EMA 平滑尚未实现。Windows 热点信道由 Windows 控制，STA 不会命令它切频。无双 C5 与 Wi-Fi 6 HE20 热点的真机测试环境，主机模拟结果不能替代无线验收。
 
 ## UDP 发现与安全边界
 

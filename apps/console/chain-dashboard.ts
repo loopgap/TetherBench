@@ -46,10 +46,10 @@ const boundRoute = (device: Device): Transport | null => device.host === 'p4-loc
 export function deviceConnectionState(device: Device, state: Pick<ChainDashboardState, 'p4' | 'transports' | 'p4Error' | 'gatewayOnline'>): string {
   const { p4, transports, p4Error, gatewayOnline } = state;
   if (gatewayOnline === false) return '状态待刷新';
-  if (!device.connected) return '离线';
-  const route = transports[device.id] ?? 'wifi';
-  if (boundRoute(device) !== route) return '路径待刷新';
+  const route = Object.hasOwn(transports, device.id) ? transports[device.id] : 'wifi';
   if (route !== 'wifi' && (p4Error || !p4?.portOpen || p4.linkState !== 'ready' || !p4.ap)) return 'P4 未就绪';
+  if (!device.connected) return '离线';
+  if (boundRoute(device) !== route) return '路径待刷新';
   if (!device.info) return '身份未读取';
   if (route !== 'wifi' && (!device.info.wifi || device.info.wifi.ap !== (route === 'p4-local'))) return '角色不匹配';
   return '在线';
@@ -57,7 +57,7 @@ export function deviceConnectionState(device: Device, state: Pick<ChainDashboard
 
 export function renderChainDashboard(state: ChainDashboardState): string {
   const { p4, devices, transports, details, gatewayOnline, p4Error } = state;
-  const selectedRoute = (device: Device): Transport => transports[device.id] ?? 'wifi';
+  const selectedRoute = (device: Device): Transport => Object.hasOwn(transports, device.id) ? transports[device.id] : 'wifi';
   const usbOpen = gatewayOnline !== false && !p4Error && p4?.portOpen === true;
   const bridgeReady = usbOpen && p4?.linkState === 'ready' && p4.ap !== null;
   const deviceState = (device: Device): string => deviceConnectionState(device, state);
@@ -71,7 +71,8 @@ export function renderChainDashboard(state: ChainDashboardState): string {
     { name: 'AP C5', status: apDevices.length ? '身份最近响应' : bridgeReady ? '上次 PING 成功，当前未复测' : usbOpen && p4?.linkState === 'offline' ? '链路离线' : '链路未验证',
       online: apDevices.length > 0, description: apDevices.length ? '已读取身份：' + apDevices.map((device) => device.info!.id).join('、')
         : '尚未通过 p4-local 读取 AP 身份；PING 不提供硬件 ID。' },
-    { name: 'STA C5 / 无线段', status: staDevices.length ? staDevices.length + ' 台在线' : 'peer 路径未验证',
+    { name: 'STA C5 / 无线段', status: staDevices.length ? staDevices.length + ' 台在线'
+      : usbOpen && p4?.linkState === 'offline' ? 'AP 链路离线，STA 待验证' : 'peer 路径未验证',
       online: staDevices.length > 0, description: staDevices.length ? '经 p4-peer 读取身份：' + staDevices.map((device) => device.info!.id).join('、')
         : '需要已绑定 p4-peer、身份与 STA 角色一致的设备响应。' },
   ];

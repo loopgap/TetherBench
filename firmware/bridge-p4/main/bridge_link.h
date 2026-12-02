@@ -25,6 +25,10 @@ bool tb_bridge_link_is_online(void);
 /* Reserve one IRQ rising edge (or the initial high level) until transfer. */
 bool tb_bridge_link_wait_ready(uint32_t timeout_ms);
 
+/* Drop a reservation that will not be transferred, so the next request waits
+   for a fresh IRQ edge instead of reusing this stale one. */
+void tb_bridge_link_release_ready(void);
+
 /* Consume the wait_ready reservation once; never reuse a stale high IRQ. */
 bool tb_bridge_link_transfer(const uint8_t tx[TB_BRIDGE_LINK_TRANSACTION_BYTES],
                              uint8_t rx[TB_BRIDGE_LINK_TRANSACTION_BYTES]);

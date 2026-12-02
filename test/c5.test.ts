@@ -442,7 +442,7 @@ test('C5 Wi-Fi route obtains a temporary peer lease and releases it after negoti
 });
 
 test('Gateway routes encode bounded GPIO and bus transactions and enforce ownership', async () => {
-  const { registry, clients } = fixtures(); await registry.refresh();
+  const { registry, clients, advance } = fixtures(); await registry.refresh();
   const server = createGatewayServer({ c5Registry: registry }); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const base = loopbackUrl(server);
   const api = async (path: string, method = 'GET', body?: unknown): Promise<{ status: number; body: any }> => {
@@ -465,7 +465,15 @@ test('Gateway routes encode bounded GPIO and bus transactions and enforce owners
     assert.equal((await api('/probe-1/bus', 'POST', { sessionId: session.id, protocol: 4, address: 1, data: '01' })).status, 400);
     assert.equal((await api('/probe-1/bus', 'POST', { sessionId: session.id, protocol: 2 })).status, 400);
     assert.equal((await api('/probe-1/bus', 'POST', { sessionId: session.id, protocol: 2, data: 'abc' })).status, 400);
+    for (const [path, reason] of [['/probe-2/session/old', 'missing'], ['/probe-1/session/other', 'owner_mismatch']]) {
+      const result = await api(path!);
+      assert.equal(result.status, 409);
+      assert.equal(result.body.error.code, 'session_expired');
+      assert.equal(result.body.error.sessionReason, reason);
+    }
     assert.equal((await api('/probe-2/dap', 'POST', { sessionId: session.id, data: '00f0' })).status, 409);
+    advance(60000);
+    assert.equal((await api('/probe-1/session/' + session.id)).body.error.sessionReason, 'expired');
     const listing = (await api('')).body; assert.equal(listing.devices.length, 2);
     assert.equal('session' in listing.devices[0], false);
   } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); }
@@ -483,6 +491,53 @@ test('OTA upload streams bounded blocks and resumes from the device offset', asy
     assert.equal(state.phase, 2); assert.equal(state.received, image.length);
     await assert.rejects(uploadC5(registry, 'probe-1', 'wrong-owner', Readable.from([]), wire.length), { code: 'session_expired' });
     await assert.rejects(uploadC5(registry, 'probe-1', session.id, Readable.from([wire.subarray(0, 100)]), wire.length), { code: 'ota_truncated' });
+  } finally { registry.close(); }
+});
+
+for (const afterFirstWrite of [false, true]) {
+  test(`C5 OTA rejects expired ownership ${afterFirstWrite ? 'between image blocks' : 'before BEGIN'}`, async () => {
+    const { registry, clients, advance } = fixtures();
+    try {
+      await registry.refresh();
+      const session = await registry.acquire('probe-1');
+      const wire = Buffer.alloc(176 + 5000);
+      wire.writeBigUInt64LE(42n); wire.writeUInt32LE(5000, 12);
+      const split = afterFirstWrite ? 176 + 4084 : 100;
+      const input = {
+        async *[Symbol.asyncIterator]() {
+          yield wire.subarray(0, split);
+          advance(60000);
+          yield wire.subarray(split);
+        },
+        destroy() { assert.fail('unexpected upload timeout'); },
+      };
+      await assert.rejects(uploadC5(registry, 'probe-1', session.id, input, wire.length), { code: 'session_expired' });
+      assert.equal(clients[0].phase, afterFirstWrite ? 1 : 0);
+      assert.equal(clients[0].received, afterFirstWrite ? 4084 : 0);
+      assert.equal(registry.record('probe-1').session!.deadline, session.deadline);
+    } finally { registry.close(); }
+  });
+}
+
+test('C5 OTA renews the device lease before dispatch after an input pause', async () => {
+  const { registry, clients, advance } = fixtures();
+  try {
+    await registry.refresh();
+    const session = await registry.acquire('probe-1');
+    const manifest = Buffer.alloc(176), image = Buffer.alloc(500);
+    manifest.writeBigUInt64LE(42n); manifest.writeUInt32LE(image.length, 12);
+    const operations: number[] = [];
+    const input = {
+      async *[Symbol.asyncIterator]() { yield manifest; advance(15000); yield image; },
+      destroy() { assert.fail('unexpected upload timeout'); },
+    };
+    const state = await uploadC5(registry, 'probe-1', session.id, input, manifest.length + image.length, async (op, payload) => {
+      operations.push(op);
+      return op === OP.RENEW ? Buffer.alloc(0) : clients[0].rpc(op, payload);
+    });
+    assert.equal(state.phase, 2);
+    assert.deepEqual(operations, [OP.RENEW, OP.OTA_BEGIN, OP.RENEW, OP.OTA_WRITE, OP.OTA_FINISH, OP.OTA_STATUS]);
+    assert.equal(registry.record('probe-1').session!.deadline, 76000);
   } finally { registry.close(); }
 });
 
@@ -545,6 +600,77 @@ test('target OTA upload validates target capabilities and streams resumable UART
     const state = await uploadTarget(registry, 'probe-1', session.id, 2, Readable.from(chunks), wire.length);
     assert.equal(state.jobId, '77'); assert.equal(state.phase, 2); assert.equal(state.received, image.length);
     assert.equal(clients[0].targetProtocol, 2); assert.equal(clients[0].targetReceived, image.length);
+  } finally { registry.close(); }
+});
+
+test('target OTA renews a near-expiry session and keeps the local deadline current between writes', async () => {
+  const { registry, clients, advance } = fixtures();
+  try {
+    await registry.refresh();
+    const session = await registry.acquire('probe-1');
+    const client = clients[0];
+    let remoteDeadline = session.deadline;
+    const renew = client.renew.bind(client);
+    let renewals = 0;
+    client.renew = async (ttl = 30000) => {
+      assert.ok(registry.now() < remoteDeadline, 'the device lease must still be live');
+      await renew(ttl);
+      renewals++;
+      remoteDeadline = registry.now() + ttl;
+    };
+    const rpc = client.rpc.bind(client);
+    let writes = 0, targetInfoCalls = 0;
+    const targetOps = new Set<number>([OP.TARGET_INFO, OP.TARGET_OTA_BEGIN, OP.TARGET_OTA_WRITE, OP.TARGET_OTA_FINISH, OP.TARGET_OTA_STATUS]);
+    client.rpc = async (op: number, data: Buffer = Buffer.alloc(0)) => {
+      if (targetOps.has(op)) {
+        assert.ok(registry.now() < remoteDeadline, 'target RPC must start with a live device lease');
+      }
+      if (op === OP.TARGET_INFO) targetInfoCalls++;
+      if (op === OP.TARGET_OTA_WRITE) { writes++; advance(6000); }
+      return rpc(op, data);
+    };
+
+    advance(58000);
+    await registry.maintain();
+    assert.equal(session.deadline, 61000, 'maintenance must not extend the local session');
+    assert.equal(remoteDeadline, 119000, 'maintenance keeps the remote lease alive');
+
+    const manifest = Buffer.alloc(184), image = Buffer.alloc(2500, 0x5a);
+    manifest.writeBigUInt64LE(77n); manifest[8] = 1; manifest.writeUInt32LE(image.length, 12);
+    Buffer.from('test-mcu').copy(manifest, 80);
+    const wire = Buffer.concat([manifest, image]);
+    const state = await uploadTarget(registry, 'probe-1', session.id, 2, Readable.from([wire]), wire.length);
+    assert.equal(state.phase, 2);
+    assert.equal(state.received, image.length);
+    assert.equal(writes, 3);
+    assert.equal(registry.session('probe-1', session.id).deadline, 137000,
+      'each successful target write extends local ownership');
+    assert.equal(renewals, 3, 'maintenance, upload startup and the ten-second write boundary renew the device lease');
+    assert.ok(registry.now() < remoteDeadline, 'the remote lease remains live through FINISH and STATUS');
+
+    const targetInfoCallsBeforeExpiredOwner = targetInfoCalls;
+    registry.record('probe-1').session!.deadline = registry.now();
+    await assert.rejects(uploadTarget(registry, 'probe-1', session.id, 2, Readable.from([wire]), wire.length), { code: 'session_expired' });
+    assert.equal(targetInfoCalls, targetInfoCallsBeforeExpiredOwner, 'an expired owner must be rejected before TARGET_INFO');
+  } finally { registry.close(); }
+});
+
+test('a stalled target upload cannot revive expired ownership or dispatch its next write', async () => {
+  const { registry, clients, advance } = fixtures();
+  try {
+    await registry.refresh();
+    const session = await registry.acquire('probe-1');
+    const manifest = Buffer.alloc(184), image = Buffer.alloc(983, 0x5a);
+    manifest.writeBigUInt64LE(77n); manifest[8] = 1; manifest.writeUInt32LE(image.length, 12);
+    Buffer.from('test-mcu').copy(manifest, 80);
+    const input = {
+      async *[Symbol.asyncIterator]() { yield manifest; advance(60000); yield image; },
+      destroy() { assert.fail('the deterministic input must not time out'); },
+    };
+    await assert.rejects(uploadTarget(registry, 'probe-1', session.id, 2, input, manifest.length + image.length), { code: 'session_expired' });
+    assert.equal(clients[0].targetPhase, 1, 'only BEGIN may reach the target before the input stalls');
+    assert.deepEqual(clients[0].targetWriteOffsets, []);
+    assert.equal(registry.record('probe-1').session!.deadline, 61000, 'expired ownership must not be extended');
   } finally { registry.close(); }
 });
 

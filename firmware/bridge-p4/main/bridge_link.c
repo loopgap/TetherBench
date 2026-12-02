@@ -181,6 +181,11 @@ bool tb_bridge_link_wait_ready(uint32_t timeout_ms)
     }
 }
 
+void tb_bridge_link_release_ready(void)
+{
+    ready_reserved = false;
+}
+
 bool tb_bridge_link_transfer(const uint8_t tx[TB_BRIDGE_LINK_TRANSACTION_BYTES],
                              uint8_t rx[TB_BRIDGE_LINK_TRANSACTION_BYTES])
 {

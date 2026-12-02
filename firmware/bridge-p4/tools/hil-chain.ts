@@ -14,7 +14,7 @@ import type { C5DeviceInfo } from '../../probe-c5/tools/client.ts';
 import { createC5OtaManifest } from '../../probe-c5/tools/ota-manifest.ts';
 import { validateChainPreflight } from './hil-preflight.ts';
 import type { ChainDetail } from './hil-preflight.ts';
-import { HilHttpClient, detailWhenReady, rebootStaAndRecover } from './hil-recovery.ts';
+import { HilHttpClient, HilHttpError, detailWhenReady, rebootStaAndRecover } from './hil-recovery.ts';
 import type { HilRequestOptions } from './hil-recovery.ts';
 
 type Route = 'p4-local' | 'p4-peer';
@@ -83,7 +83,7 @@ const devices = [{ id: values.ap, route: 'p4-local' as Route }, { id: values.sta
 const sessions = new Map<string, C5Session>();
 const dapTimes: number[] = [];
 let otaCleanup: { id: string; jobId: string } | null = null;
-let stage = 'connect';
+let stage = 'open P4 CDC';
 async function api<T>(path: string, method = 'GET', route?: Route, body?: unknown, expected = 200,
   options?: HilRequestOptions): Promise<T> {
   return http.request<T>(path, method, route, body, expected, options);
@@ -174,6 +174,7 @@ async function tcpDap(port: number) {
 
 try {
   await api('p4/connect', 'POST', undefined, { path: values.port });
+  stage = 'P4 to AP PING';
   await api('p4/ping', 'POST');
   const hardware: C5DeviceInfo[] = [];
   const snapshots: Snapshot[] = [];
@@ -308,7 +309,9 @@ try {
     }, null, 2));
   }
 } catch (error) {
-  console.error(JSON.stringify({ result: 'failed', stage, error: error instanceof Error ? error.message : String(error) }));
+  console.error(JSON.stringify({ result: 'failed', stage, port: values.port,
+    ...(error instanceof HilHttpError ? { status: error.status, code: error.code } : {}),
+    error: error instanceof Error ? error.message : String(error) }));
   process.exitCode = 1;
 } finally {
   if (!http.canContinue) console.error('HIL stopped; no cleanup RPCs will be sent. Inspect device state and wait for lease expiry before another run.');

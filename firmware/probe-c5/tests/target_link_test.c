@@ -552,7 +552,8 @@ static void exercise_target_update(void)
     uint8_t out[TB_TARGET_HELLO_SIZE], chunk[983];
     size_t size = 0;
     const uint64_t job_id = 0x1122334455667788ULL;
-    memset(chunk, 0x5c, sizeof chunk);
+    for (size_t i = 0; i < sizeof chunk; i++)
+        chunk[i] = (uint8_t)(37 * i);
 
     reset_mock();
     assert(tb_target_ota_status(TB_UART, out, &size) == TB_OK && size == TB_TARGET_STATUS_SIZE);
@@ -632,6 +633,9 @@ static void exercise_target_update(void)
     assert(tb_u32(out + 12) == 512 && tb_u32(out + 16) == 512);
     assert(write_target_chunk(job_id, 512, chunk, 983, out, &size) == TB_OK);
     assert(write_target_chunk(job_id, 1495, chunk, 505, out, &size) == TB_OK);
+    assert(!memcmp(target_image, chunk, 512));
+    assert(!memcmp(target_image + 512, chunk, 983));
+    assert(!memcmp(target_image + 1495, chunk, 505));
     assert(tb_target_ota_finish((uint8_t *)&job_id, sizeof job_id, out, &size) == TB_OK);
     assert(out[8] == TB_TARGET_VERIFIED);
     assert(tb_target_ota_activate((uint8_t *)&job_id, sizeof job_id, out, &size) == TB_OK);

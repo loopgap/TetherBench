@@ -40,7 +40,7 @@ Each list item has `id`, `name`, `transport`, `host`, `connected`, `info`, `busy
 | Method and path | Request | Result |
 |---|---|---|
 | `POST /api/v1/c5/{id}/session` | Empty body | `201` with `{ id, deviceId, deadline }` |
-| `GET /api/v1/c5/{id}/session/{sessionId}` | Empty body | Current session, or `409 session_expired` |
+| `GET /api/v1/c5/{id}/session/{sessionId}` | Empty body | Current session, or `409 session_expired`. Ownership checks may include `error.sessionReason` with `missing`, `expired`, or `owner_mismatch`. Clients must also accept responses without this field. |
 | `POST /api/v1/c5/{id}/session/{sessionId}/renew` | Empty body | Session with extended deadline |
 | `DELETE /api/v1/c5/{id}/session/{sessionId}` | Empty body | Release ownership and active adapter |
 | `PUT /api/v1/c5/{id}/pins` | `{ sessionId, protocol, hz, pins, transport? }` | `protocol`: 1 SWD, 2 UART, 3 SPI, 4 I2C; device validates available GPIO and conflicts. |

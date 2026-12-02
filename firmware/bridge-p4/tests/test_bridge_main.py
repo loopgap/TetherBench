@@ -23,6 +23,9 @@ static unsigned queue_count, ticks, wait_calls, transfer_calls, request_transfer
 static unsigned requested_timeout[3], wait_delays[3], respond_on = 2;
 static unsigned online_checks;
 static bool first_wait_fails, transfer_fails, change_epoch_on_wait;
+static bool link_online = true, link_init_result = true;
+static unsigned release_ready_calls;
+static bool stub_ready_reserved;
 static unsigned tx_calls, tx_limit = 1024, tx_clears, rx_clears;
 static uint8_t output[8192];
 static size_t output_size;
@@ -71,9 +74,9 @@ int tinyusb_cdcacm_write_flush(int itf, uint32_t timeout) {
 }
 bool tud_cdc_n_write_clear(uint8_t itf) { assert(itf == 0); ++tx_clears; return true; }
 void tud_cdc_n_read_flush(uint8_t itf) { assert(itf == 0); ++rx_clears; }
-bool tb_bridge_link_init(void) { return true; }
+bool tb_bridge_link_init(void) { return link_init_result; }
 void tb_bridge_link_stop(void) {}
-bool tb_bridge_link_is_online(void) { ++online_checks; return true; }
+bool tb_bridge_link_is_online(void) { ++online_checks; return link_online; }
 bool tb_bridge_link_wait_ready(uint32_t timeout) {
     assert(wait_calls < 3 && timeout > 0);
     unsigned index = wait_calls++;
@@ -82,11 +85,14 @@ bool tb_bridge_link_wait_ready(uint32_t timeout) {
     if (first_wait_fails && !index) { ticks += timeout; return false; }
     if (wait_delays[index] > timeout) { ticks += timeout; return false; }
     ticks += wait_delays[index];
+    stub_ready_reserved = true;
     return true;
 }
+void tb_bridge_link_release_ready(void) { ++release_ready_calls; stub_ready_reserved = false; }
 bool tb_bridge_link_transfer(const uint8_t tx[TB_BRIDGE_LINK_TRANSACTION_BYTES],
                              uint8_t rx[TB_BRIDGE_LINK_TRANSACTION_BYTES]) {
     ++transfer_calls;
+    stub_ready_reserved = false;
     if (!memcmp(tx, "TBLK", 4)) {
         struct tb_link_frame request;
         assert(tb_link_decode(tx, &request));
@@ -123,6 +129,11 @@ int main(int argc, char **argv) {
         first_wait_fails = true;
         process_link(&expected, 0);
         assert(wait_calls == 1 && transfer_calls == 0 && request_transfers == 0);
+        assert((response().flags & 255) == TB_LINK_TIMEOUT);
+    } else if (!strcmp(argv[1], "offline")) {
+        link_online = false; link_init_result = false;
+        process_link(&expected, 0);
+        assert(online_checks == 1 && wait_calls == 0 && transfer_calls == 0);
         assert((response().flags & 255) == TB_LINK_OFFLINE);
     } else if (!strcmp(argv[1], "poll")) {
         process_link(&expected, 0);
@@ -136,6 +147,17 @@ int main(int argc, char **argv) {
         process_link(&expected, 0);
         assert(wait_calls == 2 && requested_timeout[0] == 6000 && requested_timeout[1] == 2500);
         assert(ticks == 6000 && transfer_calls == 1 && request_transfers == 1);
+        assert((response().flags & 255) == TB_LINK_TIMEOUT);
+    } else if (!strcmp(argv[1], "ready-at-deadline")) {
+        wait_delays[0] = 6000;
+        process_link(&expected, 0);
+        assert(wait_calls == 1 && ticks == 6000 && transfer_calls == 0 && request_transfers == 0);
+        assert(release_ready_calls == 1 && !stub_ready_reserved);
+        assert((response().flags & 255) == TB_LINK_TIMEOUT);
+    } else if (!strcmp(argv[1], "poll-ready-at-deadline")) {
+        wait_delays[0] = 1000; wait_delays[1] = 5000;
+        process_link(&expected, 0);
+        assert(wait_calls == 2 && ticks == 6000 && transfer_calls == 1 && request_transfers == 1);
         assert((response().flags & 255) == TB_LINK_TIMEOUT);
     } else if (!strcmp(argv[1], "queue-deadline")) {
         uint8_t wire[TB_LINK_FRAME_BYTES];
@@ -170,6 +192,7 @@ int main(int argc, char **argv) {
         change_epoch_on_wait = true;
         process_link(&expected, 0);
         assert(wait_calls == 1 && transfer_calls == 0 && output_size == 0);
+        assert(release_ready_calls == 1 && !stub_ready_reserved);
     } else if (!strcmp(argv[1], "partial-output")) {
         tx_limit = 137;
         send_link_error(&expected, TB_LINK_BUSY);
@@ -284,7 +307,8 @@ int tinyusb_cdcacm_read(int, uint8_t *, size_t, size_t *);
             "tinyusb_default_config.h": "#pragma once\n#define TINYUSB_DEFAULT_CONFIG() ((tinyusb_config_t){0})\n",
         }
         scenarios = [
-            "first-wait", "poll", "last-poll", "deadline", "queue-deadline", "queue-budget", "queue-budget-wrap",
+            "first-wait", "offline", "poll", "last-poll", "deadline", "ready-at-deadline", "poll-ready-at-deadline",
+            "queue-deadline", "queue-budget", "queue-budget-wrap",
             "transfer-failure", "connection-during-wait",
             "partial-output", "blocked-output", "reconnect", "full-queue", "response-as-request",
         ]

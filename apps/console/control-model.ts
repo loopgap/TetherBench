@@ -38,7 +38,7 @@ export function pinSelection(protocol: number, values: readonly (FormDataEntryVa
   const protocolId = protocol as ProtocolId;
   const spec = PROTOCOLS[protocolId];
   if (!Number.isInteger(hz) || hz < (protocolId === 1 ? 1000 : 1) || hz > spec.maximum) throw new Error('时钟或波特率超出该协议范围。');
-  const pins = values.map((value) => value === '' ? -1 : Number(value));
+  const pins = values.map((value) => value === '' || value === null ? -1 : Number(value));
   while (pins.at(-1) === -1) pins.pop();
   if (pins.length < spec.minimum || pins.length > spec.roles.length || (protocolId === 2 && ![2, 4].includes(pins.length))) throw new Error('请配置完整的信号引脚；UART 硬件流控需要同时配置 RTS 和 CTS。');
   if (pins.some((pin) => !Number.isInteger(pin) || pin < 0 || pin > 28 || !(mask & (1 << pin))) || new Set(pins).size !== pins.length) {
