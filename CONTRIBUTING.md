@@ -27,7 +27,7 @@ All Gateway implementations are validated black-box against
 implementation to test it instead of the Node reference.
 
 ```powershell
-npm run check                                   # unit + conformance + stability + differential (Node reference)
+npm run check                                   # unit + conformance + stability + differential (Node reference); integration self-skips
 node --test test/conformance.test.mjs           # 20 contract checks against any impl
 node --test test/differential.test.mjs          # field-by-field equivalence vs the reference
 TETHERBENCH_SOAK=high node --test test/stability.test.mjs
@@ -35,8 +35,26 @@ node bench/compare.mjs                          # ADR 0001 build/memory/latency/
 node apps/cli/tetherbench.mjs selftest          # 32-step lifecycle smoke test, any impl via --url
 ```
 
+The integration suite spans components (gateway + simulator fleet + CLI +
+console) and spawns processes, so it is opt-in and skipped by `npm run check`;
+CI runs it explicitly:
+
+```powershell
+TETHERBENCH_INTEGRATION=1 node --test test/integration.test.mjs
+```
+
+| Layer | File | Runs in `npm run check` | What it proves |
+|---|---|---|---|
+| Unit | `test/gateway.test.mjs`, `apps/simulator/probe.test.mjs` | yes | reference-server lifecycle, simulator modes |
+| Conformance | `test/conformance.test.mjs` | yes | one implementation satisfies the contract (20 checks) |
+| Differential | `test/differential.test.mjs` | yes (reference vs itself) | a port is *equivalent* to the reference, field by field |
+| Stability | `test/stability.test.mjs` | yes | concurrent load + hostile input leaves no leaked state |
+| Integration | `test/integration.test.mjs` | no (opt-in) | components work together end to end |
+
 See [ADR 0003](docs/adr/0003-conformance-and-differential-testing.md) for why
-the three layers exist and how to interpret a differential divergence.
+the contract/conformance/differential trio exists and how to interpret a
+differential divergence — including when a divergence is a conformant
+difference that belongs in the contract rather than a defect in the port.
 
 ## Changes
 
