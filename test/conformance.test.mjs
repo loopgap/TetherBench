@@ -1,0 +1,487 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import net from 'node:net';
+import { after, before, describe, it } from 'node:test';
+import { createGatewayServer } from '../apps/gateway/server.mjs';
+
+// TETHERBENCH_TARGET_URL 指向外部实现时只发请求；未设置时自启 Node 参考实现。
+const externalUrl = process.env.TETHERBENCH_TARGET_URL;
+const vectors = JSON.parse(await readFile(new URL('../contracts/test-vectors/conformance.json', import.meta.url), 'utf8'));
+const projectVersion = (await readFile(new URL('../VERSION', import.meta.url), 'utf8')).trim();
+
+let baseUrl;
+let server;
+
+async function startNodeServer(options = {}) {
+  const instance = createGatewayServer({ heartbeatTimeoutMs: 10_000, sweepIntervalMs: 50, ...options });
+  await new Promise((resolve, reject) => {
+    instance.once('error', reject);
+    instance.listen(0, '127.0.0.1', resolve);
+  });
+  return { instance, url: `http://127.0.0.1:${instance.address().port}` };
+}
+
+async function stopServer(instance = server) {
+  if (instance?.listening) {
+    await new Promise((resolve, reject) => instance.close((error) => error ? reject(error) : resolve()));
+  }
+  if (instance === server) server = null;
+}
+
+async function api(path, { method = 'GET', body, headers = {}, raw } = {}) {
+  const response = await fetch(new URL(path, baseUrl), {
+    method,
+    headers: raw === undefined && body === undefined ? headers : { 'Content-Type': 'application/json', ...headers },
+    body: raw !== undefined ? raw : body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let parsed = null;
+  if (text.length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { __raw: text };
+    }
+  }
+  return { status: response.status, headers: response.headers, body: parsed, text };
+}
+
+function uniqueId(prefix) {
+  return `${prefix}-${randomUUID().slice(0, 8)}`;
+}
+
+async function registerDevice(device = vectors.device) {
+  const result = await api('/api/v1/devices', { method: 'POST', body: device });
+  assert.equal(result.status, 201, `register ${device.id} failed: ${JSON.stringify(result.body)}`);
+  return result.body;
+}
+
+async function cleanupDevice(id) {
+  await api(`/api/v1/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+}
+
+describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
+  before(async () => {
+    if (externalUrl) {
+      baseUrl = externalUrl;
+      const health = await api('/api/v1/health');
+      assert.equal(health.status, 200, `external target at ${baseUrl} did not answer /api/v1/health`);
+    } else {
+      ({ instance: server, url: baseUrl } = await startNodeServer());
+    }
+  });
+  after(() => stopServer());
+
+  it('reports prototype health from VERSION', async () => {
+    const health = await api('/api/v1/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.body.state, 'prototype');
+    assert.equal(health.body.version, projectVersion);
+    assert.equal(typeof health.body.devices, 'number');
+    assert.equal(typeof health.body.sessions, 'number');
+  });
+
+  it('sends security headers on every response', async () => {
+    const health = await api('/api/v1/health');
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(health.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(health.headers.get('content-security-policy') ?? '', /default-src 'self'/);
+  });
+
+  it('rejects a foreign Host and a foreign Origin', async () => {
+    // fetch 禁止覆盖 Host 头，必须用原始 socket 验证 421。
+    const { port } = new URL(baseUrl);
+    const statusLine = await new Promise((resolve, reject) => {
+      const socket = net.connect(Number(port), '127.0.0.1', () => {
+        socket.write('GET /api/v1/health HTTP/1.1\r\nHost: 10.0.0.5:9999\r\nConnection: close\r\n\r\n');
+      });
+      let data = '';
+      socket.on('data', (chunk) => { data += chunk.toString('latin1'); });
+      socket.on('end', () => resolve(data.split('\r\n', 1)[0]));
+      socket.on('error', reject);
+    });
+    assert.match(statusLine, / 421 /, `foreign Host must yield 421, got: ${statusLine}`);
+
+    const badOrigin = await api('/api/v1/devices', {
+      method: 'POST', body: vectors.device, headers: { Origin: 'https://attacker.invalid' },
+    });
+    assert.equal(badOrigin.status, 403);
+    assert.equal(badOrigin.body.error.code, 'origin_not_allowed');
+
+    const goodOrigin = await api('/api/v1/devices', {
+      method: 'POST', body: { ...vectors.device, id: uniqueId('origin-ok') },
+      headers: { Origin: baseUrl },
+    });
+    assert.equal(goodOrigin.status, 201);
+    await cleanupDevice(goodOrigin.body.id);
+  });
+
+  it('completes the device and session lifecycle', async () => {
+    const id = uniqueId('lifecycle');
+    const registered = await registerDevice({ ...vectors.device, id });
+    try {
+      assert.equal(registered.connected, true);
+      assert.equal(registered.sessionActive, false);
+      assert.equal('sessionId' in registered, false, 'internal session id must not leak');
+      assert.deepEqual(registered.capabilities, vectors.device.capabilities);
+
+      const listed = await api('/api/v1/devices');
+      assert.equal(listed.status, 200);
+      assert.ok(Array.isArray(listed.body.devices));
+      const found = listed.body.devices.find((device) => device.id === id);
+      assert.ok(found, 'registered device must appear in the list');
+      assert.equal('sessionId' in found, false);
+
+      const duplicate = await api('/api/v1/devices', { method: 'POST', body: { ...vectors.device, id } });
+      assert.equal(duplicate.status, 409);
+      assert.equal(duplicate.body.error.code, 'device_exists');
+
+      const heartbeat = await api(`/api/v1/devices/${id}/heartbeat`, { method: 'POST' });
+      assert.equal(heartbeat.status, 200);
+      assert.equal(heartbeat.body.id, id);
+      assert.ok(typeof heartbeat.body.lastSeenAt === 'string');
+      assert.ok(Number.isFinite(Date.parse(heartbeat.body.lastSeenAt)), 'lastSeenAt must be a parseable timestamp');
+
+      const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      assert.equal(acquired.status, 201);
+      assert.equal(acquired.body.deviceId, id);
+      assert.ok(acquired.body.id.length > 0);
+
+      const busy = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      assert.equal(busy.status, 409);
+      assert.equal(busy.body.error.code, 'session_busy');
+
+      const afterAcquire = await api('/api/v1/devices');
+      assert.equal(afterAcquire.body.devices.find((device) => device.id === id).sessionActive, true);
+
+      const exchanged = await api(`/api/v1/sessions/${acquired.body.id}/exchange`, { method: 'POST', body: vectors.exchange });
+      assert.equal(exchanged.status, 200);
+      assert.equal(exchanged.body.data, vectors.exchange.data);
+      assert.equal(exchanged.body.byteLength, Buffer.byteLength(vectors.exchange.data, 'utf8'));
+
+      const released = await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
+      assert.equal(released.status, 200);
+      assert.deepEqual(released.body, { released: true, id: acquired.body.id });
+
+      const missingSession = await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
+      assert.equal(missingSession.status, 404);
+      assert.equal(missingSession.body.error.code, 'session_not_found');
+
+      const reacquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      assert.equal(reacquired.status, 201, 'session must be acquirable again after release');
+      await api(`/api/v1/sessions/${reacquired.body.id}`, { method: 'DELETE' });
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+
+  it('releases the session when its device is deleted', async () => {
+    const id = uniqueId('cascade');
+    await registerDevice({ ...vectors.device, id });
+    const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+    assert.equal(acquired.status, 201);
+
+    const before = await api('/api/v1/health');
+    const disconnected = await api(`/api/v1/devices/${id}`, { method: 'DELETE' });
+    assert.equal(disconnected.status, 200);
+    assert.deepEqual(disconnected.body, { disconnected: true, releasedSession: true });
+
+    const gone = await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
+    assert.equal(gone.status, 404, 'session of a deleted device must be unreachable');
+
+    const after = await api('/api/v1/health');
+    assert.equal(after.body.sessions, before.body.sessions - 1, 'session count must drop with the device');
+    assert.equal(after.body.devices, before.body.devices - 1);
+  });
+
+  it('rejects malformed device payloads', async () => {
+    const cases = [
+      ['idWithSlash', 400, 'invalid_device_id'],
+      ['idEmpty', 400, 'invalid_device_id'],
+      ['idTooLong', 400, 'invalid_device_id'],
+      ['uppercaseCapability', 400, 'invalid_capabilities'],
+      ['duplicateCapability', 400, 'duplicate_capability'],
+      ['tooManyCapabilities', 400, 'invalid_capabilities'],
+      ['emptyName', 400, 'invalid_device_name'],
+      ['longName', 400, 'invalid_device_name'],
+      ['notAnObject', 400, 'invalid_device'],
+    ];
+    for (const [name, status, code] of cases) {
+      const result = await api('/api/v1/devices', { method: 'POST', body: vectors.invalid[name] });
+      assert.equal(result.status, status, `${name} expected ${status}, got ${result.status}`);
+      assert.equal(result.body.error.code, code, `${name} expected code ${code}`);
+    }
+
+    const missingBody = await api('/api/v1/devices', { method: 'POST', raw: '' });
+    assert.equal(missingBody.status, 400);
+
+    const brokenJson = await api('/api/v1/devices', { method: 'POST', raw: '{"id": ' });
+    assert.equal(brokenJson.status, 400);
+    assert.equal(brokenJson.body.error.code, 'invalid_json');
+
+    const wrongType = await api('/api/v1/devices', {
+      method: 'POST', raw: JSON.stringify(vectors.device), headers: { 'Content-Type': 'text/plain' },
+    });
+    assert.equal(wrongType.status, 415);
+    assert.equal(wrongType.body.error.code, 'unsupported_media_type');
+  });
+
+  it('enforces the 16 KiB body limit without buffering unbounded input', async () => {
+    const oversize = await api('/api/v1/devices', {
+      method: 'POST',
+      raw: JSON.stringify({ ...vectors.device, id: uniqueId('big'), name: 'x'.repeat(vectors.limits.maxBodyBytes + 4096) }),
+    });
+    assert.equal(oversize.status, 413);
+    assert.equal(oversize.body?.error?.code, 'body_too_large');
+
+    // 连接必须仍然可用：超限后同一 keep-alive 连接的下一个请求要正常。
+    const after = await api('/api/v1/health');
+    assert.equal(after.status, 200);
+  });
+
+  it('enforces the 4096-byte exchange limit by UTF-8 bytes', async () => {
+    const id = uniqueId('datalimit');
+    await registerDevice({ ...vectors.device, id });
+    try {
+      const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      const tooLong = 'a'.repeat(vectors.limits.maxDataBytes + 1);
+      const result = await api(`/api/v1/sessions/${acquired.body.id}/exchange`, { method: 'POST', body: { data: tooLong } });
+      assert.equal(result.status, 413);
+      assert.equal(result.body.error.code, 'data_too_large');
+
+      // 多字节字符：4096 字节上限按 UTF-8 计算，不是字符数。
+      const multibyte = '字'.repeat(Math.floor(vectors.limits.maxDataBytes / 3));
+      const ok = await api(`/api/v1/sessions/${acquired.body.id}/exchange`, { method: 'POST', body: { data: multibyte } });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.body.byteLength, Buffer.byteLength(multibyte, 'utf8'));
+
+      const notString = await api(`/api/v1/sessions/${acquired.body.id}/exchange`, { method: 'POST', body: { data: 42 } });
+      assert.equal(notString.status, 400);
+      assert.equal(notString.body.error.code, 'invalid_data');
+
+      const missingSession = await api(`/api/v1/sessions/${randomUUID()}/exchange`, { method: 'POST', body: vectors.exchange });
+      assert.equal(missingSession.status, 404);
+      await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+
+  it('returns 404 for unknown paths and unknown resources', async () => {
+    assert.equal((await api('/api/v1/nope')).status, 404);
+    assert.equal((await api(`/api/v1/devices/${randomUUID()}`, { method: 'DELETE' })).status, 404);
+    assert.equal((await api(`/api/v1/devices/${randomUUID()}/heartbeat`, { method: 'POST' })).status, 404);
+    assert.equal((await api(`/api/v1/devices/${randomUUID()}/sessions`, { method: 'POST' })).status, 404);
+    const body = await api('/api/v1/nope');
+    assert.equal(body.body.error.code, 'not_found');
+  });
+
+  it('rejects invalid percent-encoding without crashing', async () => {
+    const result = await api('/api/v1/devices/%E0%A4%A/heartbeat', { method: 'POST' });
+    assert.ok([400, 404].includes(result.status), `expected 400 or 404, got ${result.status}`);
+    assert.equal((await api('/api/v1/health')).status, 200, 'server must stay up after bad encoding');
+  });
+
+  it('survives malformed and hostile request bodies', async () => {
+    const deep = `{"a":${'['.repeat(2000)}${']'.repeat(2000)}}`;
+    const hostile = [
+      Buffer.from([0xff, 0xfe, 0x00, 0x01]),
+      Buffer.from(deep),
+      Buffer.alloc(0),
+    ];
+    for (const raw of hostile) {
+      const result = await fetch(new URL('/api/v1/devices', baseUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: raw.length === 0 ? undefined : raw,
+      }).catch(() => null);
+      if (result) {
+        assert.ok(result.status >= 400 && result.status < 600, `expected 4xx/5xx, got ${result.status}`);
+        await result.text().catch(() => {});
+      }
+    }
+    assert.equal((await api('/api/v1/health')).status, 200);
+  });
+
+  it('keeps keep-alive connections usable after body-less endpoints', async () => {
+    const id = uniqueId('keepalive');
+    await registerDevice({ ...vectors.device, id });
+    try {
+      // 带体但被忽略的端点必须消费请求体，否则残留字节污染下一请求。
+      for (let index = 0; index < 3; index += 1) {
+        const heartbeat = await api(`/api/v1/devices/${id}/heartbeat`, {
+          method: 'POST', raw: JSON.stringify({ ignored: index }),
+        });
+        assert.equal(heartbeat.status, 200, `heartbeat ${index} failed`);
+      }
+      // 错误路径（会话不存在）同样带体：也必须排空，否则同一 keep-alive 连接的下一请求错位。
+      const exchangeMissing = await api(`/api/v1/sessions/${randomUUID()}/exchange`, {
+        method: 'POST', raw: JSON.stringify({ data: 'orphan' }),
+      });
+      assert.equal(exchangeMissing.status, 404);
+      const deleteMissing = await api(`/api/v1/sessions/${randomUUID()}`, {
+        method: 'DELETE', raw: JSON.stringify({ ignored: true }),
+      });
+      assert.equal(deleteMissing.status, 404);
+      const health = await api('/api/v1/health');
+      assert.equal(health.status, 200, 'connection must stay usable after body-bearing error responses');
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+
+  it('serializes concurrent registration of the same device id', async () => {
+    const id = uniqueId('race');
+    const payload = { ...vectors.device, id };
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => api('/api/v1/devices', { method: 'POST', body: payload })),
+    );
+    const created = results.filter((result) => result.status === 201);
+    const conflicts = results.filter((result) => result.status === 409);
+    assert.equal(created.length, 1, `exactly one 201 expected, got ${created.length}`);
+    assert.equal(conflicts.length, 7);
+    await cleanupDevice(id);
+  });
+
+  it('serializes concurrent session acquisition on one device', async () => {
+    const id = uniqueId('sessionrace');
+    await registerDevice({ ...vectors.device, id });
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 8 }, () => api(`/api/v1/devices/${id}/sessions`, { method: 'POST' })),
+      );
+      const created = results.filter((result) => result.status === 201);
+      const busy = results.filter((result) => result.status === 409);
+      assert.equal(created.length, 1, `exactly one session expected, got ${created.length}`);
+      assert.equal(busy.length, 7);
+      await api(`/api/v1/sessions/${created[0].body.id}`, { method: 'DELETE' });
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+
+  it('enforces the 64-device cap with 429 and recovers after deletion', async () => {
+    const ids = [];
+    try {
+      for (let index = 0; index < vectors.limits.maxDevices; index += 1) {
+        const id = uniqueId(`cap${index}`);
+        const result = await api('/api/v1/devices', {
+          method: 'POST',
+          body: { id, name: `Probe ${index}`, capabilities: ['uart'] },
+        });
+        if (result.status === 429) {
+          assert.equal(result.body.error.code, 'device_limit');
+          break;
+        }
+        assert.equal(result.status, 201, `device ${index} failed: ${JSON.stringify(result.body)}`);
+        ids.push(id);
+      }
+      const overflow = await api('/api/v1/devices', {
+        method: 'POST', body: { id: uniqueId('overflow'), name: 'Overflow', capabilities: [] },
+      });
+      assert.equal(overflow.status, 429);
+
+      const victim = ids.pop();
+      await api(`/api/v1/devices/${victim}`, { method: 'DELETE' });
+      const retry = await api('/api/v1/devices', {
+        method: 'POST', body: { id: uniqueId('recovered'), name: 'Recovered', capabilities: [] },
+      });
+      assert.equal(retry.status, 201, 'capacity must free up after deletion');
+      ids.push(retry.body.id);
+    } finally {
+      await Promise.all(ids.map(cleanupDevice));
+    }
+  });
+
+  it('expires a silent probe and releases its session', async () => {
+    if (externalUrl) {
+      // 外部实现的超时由启动方配置；无法断言具体时间时跳过计时部分。
+      console.warn('skipping heartbeat timing against external target; start it with a short timeout to cover this');
+      return;
+    }
+    const { instance, url } = await startNodeServer({ heartbeatTimeoutMs: 120, sweepIntervalMs: 10 });
+    const savedUrl = baseUrl;
+    baseUrl = url;
+    try {
+      const id = uniqueId('silent');
+      await registerDevice({ ...vectors.device, id });
+      const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      assert.equal(acquired.status, 201);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const health = await api('/api/v1/health');
+      const devices = await api('/api/v1/devices');
+      assert.equal(devices.body.devices.some((device) => device.id === id), false, 'silent probe must be swept');
+      assert.equal(health.body.sessions, 0);
+      assert.equal(health.body.devices, 0);
+    } finally {
+      baseUrl = savedUrl;
+      await stopServer(instance);
+    }
+  });
+
+  it('serves the console static files with no-store', async () => {
+    const page = await fetch(new URL('/', baseUrl));
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-type') ?? '', /text\/html/);
+    assert.equal(page.headers.get('cache-control'), 'no-store');
+    const html = await page.text();
+    assert.match(html, /Probe inventory/);
+
+    for (const path of ['/app.js', '/styles.css']) {
+      const asset = await fetch(new URL(path, baseUrl));
+      assert.equal(asset.status, 200, `${path} must be served`);
+      assert.equal(asset.headers.get('cache-control'), 'no-store');
+      await asset.text();
+    }
+
+    const traversal = await fetch(new URL('/../VERSION', baseUrl));
+    assert.ok([400, 404].includes(traversal.status), `path traversal must not serve VERSION, got ${traversal.status}`);
+    const text = await traversal.text().catch(() => '');
+    assert.ok(!text.includes('alpha'), 'VERSION content must not leak');
+  });
+
+  it('answers 405 with Allow for a known path and wrong method', async () => {
+    const result = await api('/api/v1/devices', { method: 'DELETE' });
+    assert.equal(result.status, 405);
+    assert.ok(result.headers.get('allow')?.includes('POST'), 'Allow header must list POST');
+  });
+
+  it('sustains 300 sequential lifecycle rounds without leaking state', async () => {
+    const baseline = await api('/api/v1/health');
+    for (let round = 0; round < 300; round += 1) {
+      const id = `soak-${round}`;
+      const registered = await api('/api/v1/devices', { method: 'POST', body: { ...vectors.device, id } });
+      assert.equal(registered.status, 201);
+      const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      assert.equal(acquired.status, 201);
+      await api(`/api/v1/sessions/${acquired.body.id}/exchange`, { method: 'POST', body: vectors.exchange });
+      await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
+      const removed = await api(`/api/v1/devices/${id}`, { method: 'DELETE' });
+      assert.equal(removed.status, 200);
+    }
+    const after = await api('/api/v1/health');
+    assert.equal(after.body.devices, baseline.body.devices, 'device count must return to baseline');
+    assert.equal(after.body.sessions, baseline.body.sessions, 'session count must return to baseline');
+  });
+
+  it('handles 200 concurrent exchanges without dropping requests', async () => {
+    const id = uniqueId('concurrent');
+    await registerDevice({ ...vectors.device, id });
+    try {
+      const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      const results = await Promise.all(
+        Array.from({ length: 200 }, (_, index) => api(`/api/v1/sessions/${acquired.body.id}/exchange`, {
+          method: 'POST', body: { data: `payload-${index}` },
+        })),
+      );
+      for (const [index, result] of results.entries()) {
+        assert.equal(result.status, 200, `exchange ${index} failed`);
+        assert.equal(result.body.data, `payload-${index}`);
+      }
+      await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+});

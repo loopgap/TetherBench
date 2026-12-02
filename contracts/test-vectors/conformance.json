@@ -1,0 +1,34 @@
+{
+  "device": {
+    "id": "conformance-probe-01",
+    "name": "Conformance probe",
+    "capabilities": ["cmsis-dap", "uart"]
+  },
+  "secondDevice": {
+    "id": "conformance-probe-02",
+    "name": "Second probe",
+    "capabilities": ["swd"]
+  },
+  "exchange": {
+    "data": "串口 mock 数据 ✓"
+  },
+  "invalid": {
+    "idWithSlash": { "id": "../escape", "name": "Bad", "capabilities": [] },
+    "idEmpty": { "id": "", "name": "Bad", "capabilities": [] },
+    "idTooLong": { "id": "a01234567890123456789012345678901234567890123456789012345678901234", "name": "Bad", "capabilities": [] },
+    "uppercaseCapability": { "id": "bad-cap", "name": "Bad", "capabilities": ["BAD"] },
+    "duplicateCapability": { "id": "dup-cap", "name": "Bad", "capabilities": ["uart", "uart"] },
+    "tooManyCapabilities": { "id": "many-cap", "name": "Bad", "capabilities": ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13", "c14", "c15", "c16"] },
+    "emptyName": { "id": "empty-name", "name": "   ", "capabilities": [] },
+    "longName": { "id": "long-name", "name": "012345678901234567890123456789012345678901234567890123456789012345", "capabilities": [] },
+    "notAnObject": [1, 2, 3],
+    "nullBody": null
+  },
+  "oversizeName": "0123456789012345678901234567890123456789012345678901234567890123456789",
+  "limits": {
+    "maxBodyBytes": 16384,
+    "maxDevices": 64,
+    "maxCapabilities": 16,
+    "maxDataBytes": 4096
+  }
+}

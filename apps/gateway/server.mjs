@@ -34,6 +34,10 @@ function fail(status, code, message) {
 }
 
 async function readJson(request) {
+  // 先校验媒体类型，避免为注定 415 的请求缓冲最多 16 KiB。
+  if (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+    fail(415, 'unsupported_media_type', 'Content-Type must be application/json.');
+  }
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
@@ -41,14 +45,33 @@ async function readJson(request) {
     if (size > MAX_BODY_BYTES) fail(413, 'body_too_large', 'Request body exceeds 16 KiB.');
     chunks.push(chunk);
   }
-  if (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
-    fail(415, 'unsupported_media_type', 'Content-Type must be application/json.');
-  }
   if (size === 0) fail(400, 'empty_body', 'A JSON request body is required.');
   try {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
     fail(400, 'invalid_json', 'Request body is not valid JSON.');
+  }
+}
+
+function allowedMethodsFor(pathname) {
+  if (STATIC_FILES.has(pathname)) return ['GET'];
+  if (pathname === '/api/v1/health' || pathname === '/api/v1/devices') return ['GET', 'POST'];
+  if (/^\/api\/v1\/devices\/[^/]+$/.test(pathname)) return ['DELETE'];
+  if (/^\/api\/v1\/devices\/[^/]+\/heartbeat$/.test(pathname)) return ['POST'];
+  if (/^\/api\/v1\/devices\/[^/]+\/sessions$/.test(pathname)) return ['POST'];
+  if (/^\/api\/v1\/sessions\/[^/]+\/exchange$/.test(pathname)) return ['POST'];
+  if (/^\/api\/v1\/sessions\/[^/]+$/.test(pathname)) return ['DELETE'];
+  return [];
+}
+
+async function drainBody(request) {
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      request.destroy();
+      return;
+    }
   }
 }
 
@@ -59,7 +82,9 @@ function validateDevice(value) {
   if (typeof value.id !== 'string' || !DEVICE_ID.test(value.id)) {
     fail(400, 'invalid_device_id', 'Device ID has an invalid format.');
   }
-  if (typeof value.name !== 'string' || value.name.trim().length < 1 || value.name.length > 64) {
+  // 按裁剪后长度校验：存储的就是 trim 后的值，避免 64 原始字符裁剪后远小于 64 的不对称。
+  const trimmedName = typeof value.name === 'string' ? value.name.trim() : '';
+  if (typeof value.name !== 'string' || trimmedName.length < 1 || trimmedName.length > 64) {
     fail(400, 'invalid_device_name', 'Device name must contain 1 to 64 characters.');
   }
   if (!Array.isArray(value.capabilities) || value.capabilities.length > MAX_CAPABILITIES
@@ -120,9 +145,10 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     if (request.method === 'GET' && STATIC_FILES.has(pathname)) {
       const [relativePath, contentType] = STATIC_FILES.get(pathname);
-      const file = new URL(relativePath, import.meta.url);
+      // 先读后发头：读失败时响应头尚未提交，错误处理才能给出 500 而不是挂起套接字。
+      const body = await readFile(new URL(relativePath, import.meta.url));
       response.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
-      response.end(await readFile(file));
+      response.end(body);
       return;
     }
     if (request.method === 'GET' && pathname === '/api/v1/health') {
@@ -154,6 +180,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     let match = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/heartbeat$/);
     if (request.method === 'POST' && match) {
+      await drainBody(request);
       const id = decodeURIComponent(match[1]);
       const device = devices.get(id);
       if (!device) fail(404, 'device_not_found', 'Device is not registered.');
@@ -164,6 +191,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     match = pathname.match(/^\/api\/v1\/devices\/([^/]+)$/);
     if (request.method === 'DELETE' && match) {
+      await drainBody(request);
       const id = decodeURIComponent(match[1]);
       const device = devices.get(id);
       if (!device) fail(404, 'device_not_found', 'Device is not registered.');
@@ -175,6 +203,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     match = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/sessions$/);
     if (request.method === 'POST' && match) {
+      await drainBody(request);
       const id = decodeURIComponent(match[1]);
       const device = devices.get(id);
       if (!device) fail(404, 'device_not_found', 'Device is not registered.');
@@ -190,7 +219,10 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     if (request.method === 'POST' && match) {
       const id = decodeURIComponent(match[1]);
       const session = sessions.get(id);
-      if (!session) fail(404, 'session_not_found', 'Session is not active.');
+      if (!session) {
+        await drainBody(request);
+        fail(404, 'session_not_found', 'Session is not active.');
+      }
       const body = await readJson(request);
       if (!body || Array.isArray(body) || typeof body !== 'object' || typeof body.data !== 'string') {
         fail(400, 'invalid_data', 'Data must be a string.');
@@ -203,6 +235,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     match = pathname.match(/^\/api\/v1\/sessions\/([^/]+)$/);
     if (request.method === 'DELETE' && match) {
+      await drainBody(request);
       const id = decodeURIComponent(match[1]);
       const session = sessions.get(id);
       if (!session) fail(404, 'session_not_found', 'Session is not active.');
@@ -213,6 +246,15 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       return;
     }
 
+    const allowed = allowedMethodsFor(pathname);
+    if (allowed.length > 0 && !allowed.includes(request.method)) {
+      await drainBody(request);
+      response.setHeader('Allow', allowed.join(', '));
+      json(response, 405, { error: { code: 'method_not_allowed', message: 'Method is not allowed for this endpoint.' } });
+      return;
+    }
+
+    await drainBody(request);
     json(response, 404, { error: { code: 'not_found', message: 'Endpoint was not found.' } });
   }
 
@@ -247,14 +289,23 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const port = Number(process.env.TETHERBENCH_PORT ?? 4173);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    console.error('TETHERBENCH_PORT must be an integer between 1 and 65535.');
+  // 仅接受纯十进制端口：避免 0x1051/1e3 被 Number() 解释成非预期端口，
+  // 且空字符串回落到默认值而非退化为 0。
+  const rawPort = process.env.TETHERBENCH_PORT?.trim();
+  const port = rawPort === undefined || rawPort === '' ? 4173 : Number(rawPort);
+  if (!/^\d+$/.test(rawPort ?? '4173') || !Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error('TETHERBENCH_PORT must be a decimal integer between 1 and 65535.');
     process.exitCode = 2;
   } else {
     const server = createGatewayServer();
     server.listen(port, '127.0.0.1', () => {
       console.log(`TetherBench prototype: http://127.0.0.1:${port}`);
     });
+    // 优雅关闭：停止接受新连接，停止心跳扫荡定时器（由 'close' 事件清理）。
+    for (const signal of ['SIGINT', 'SIGTERM']) {
+      process.once(signal, () => {
+        server.close(() => process.exit(0));
+      });
+    }
   }
 }
