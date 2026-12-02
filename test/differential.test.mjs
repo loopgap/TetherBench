@@ -294,6 +294,17 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
         });
       }
     }
+    // 语料会注册若干设备且故意不删除（删除本身也是被测语义之一）。清理两侧，
+    // 使本套件可与其他套件共享同一网关而不留下脏状态。
+    for (const base of [referenceUrl, targetUrl]) {
+      const listed = await probe(base, '/api/v1/devices');
+      for (const device of listed.shape?.devices ?? []) {
+        if (String(device.id).startsWith('diff-')) {
+          await probe(base, `/api/v1/devices/${encodeURIComponent(device.id)}`, { method: 'DELETE' });
+        }
+      }
+    }
+
     assert.deepEqual(
       divergences.map((entry) => `${entry.case}: ref=${entry.reference.status}/${entry.reference.code} target=${entry.target.status}/${entry.target.code}`),
       [],

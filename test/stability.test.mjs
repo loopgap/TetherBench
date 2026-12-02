@@ -165,6 +165,9 @@ describe(`Gateway stability (${externalUrl ?? 'node reference'})`, () => {
   });
 
   it('stays responsive after a burst of hostile input', async () => {
+    // 以基线增量断言，而非绝对归零：被测网关可能由其他套件共享（差分语料会注册
+    // 设备），本用例要保证的是"敌意输入自身不产生脏状态"。
+    const baseline = (await api('/api/v1/health')).body;
     // 受控并发：一次性发起数百个 TCP 连接测的是 OS listen backlog，不是网关健壮性。
     const hostile = [];
     for (let index = 0; index < 100; index += 1) {
@@ -197,11 +200,11 @@ describe(`Gateway stability (${externalUrl ?? 'node reference'})`, () => {
       assert.ok(result.status >= 400 && result.status < 600, `hostile input must yield 4xx/5xx, got ${result.status}`);
       assert.notEqual(result.status, 500, `hostile input must not cause 500: ${JSON.stringify(result.body)}`);
     }
-    // 服务必须仍然健康可用，且未留下任何脏状态。
+    // 服务必须仍然健康可用，且敌意输入自身未新增任何脏状态。
     const health = await api('/api/v1/health');
     assert.equal(health.status, 200);
-    assert.equal(health.body.devices, 0, 'hostile burst must not leave stray devices');
-    assert.equal(health.body.sessions, 0, 'hostile burst must not leave stray sessions');
+    assert.equal(health.body.devices, baseline.devices, `hostile burst left stray devices: ${baseline.devices} -> ${health.body.devices}`);
+    assert.equal(health.body.sessions, baseline.sessions, `hostile burst left stray sessions: ${baseline.sessions} -> ${health.body.sessions}`);
     assert.equal({}.polluted, undefined, 'prototype must not be polluted by hostile JSON keys');
   });
 
