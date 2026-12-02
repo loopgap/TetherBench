@@ -8,10 +8,16 @@
 flowchart LR
   UI[浏览器控制台
   已实现] -->|本机 HTTP/JSON| GW[Gateway 原型
-  Node.js，临时实验实现]
-  SIM[独立模拟探针
+  Node.js 参考实现]
+  CLI[命令行客户端 apps/cli
   已实现] -->|本机 HTTP/JSON| GW
-  IDE[IDE / CLI / Agent
+  SIM[独立模拟探针
+  已实现，多探针+故障注入] -->|本机 HTTP/JSON| GW
+  ALT[Go 等价实现 gateway-go
+  已过一致性契约] -.-> GW
+  RST[Rust 等价实现 gateway-rs
+  开发中] -.-> GW
+  IDE[IDE / Agent 集成
   规划] -.-> GW
   GW -.-> AD[OpenOCD / pyOCD / probe-rs 适配器
   待验证]
@@ -23,6 +29,10 @@ flowchart LR
   规划]
   P4 -.-> MCU
 ```
+
+Gateway 存在三个实现（Node 参考、Go、Rust 进行中），行为由
+[`contracts/gateway-conformance.md`](../../contracts/gateway-conformance.md)
+统一约束，验证机制见 [ADR 0003](../adr/0003-conformance-and-differential-testing.md)。
 
 ## 纯 Wi-Fi 接入（规划）
 
@@ -58,7 +68,12 @@ flowchart BT
   CONTRACTS[contracts：接口唯一来源]
   GW[apps/gateway] --> CONTRACTS
   CONSOLE[apps/console] --> CONTRACTS
+  CLI[apps/cli] --> CONTRACTS
   SIM[apps/simulator] --> CONTRACTS
+  GOGO[gateway-go] --> CONTRACTS
+  GORS[gateway-rs] --> CONTRACTS
+  TEST[test：一致性/差分/稳定性/集成] --> CONTRACTS
+  BENCH[bench：等价实验基准] --> CONTRACTS
   PROBE[firmware/probe-c5] --> CONTRACTS
   P4[firmware/bridge-p4：规划] --> CONTRACTS
   HOSTED[firmware/hosted-c5：规划] --> CONTRACTS
