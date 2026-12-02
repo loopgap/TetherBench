@@ -34,12 +34,14 @@
 | 热构建 | — | 0.8 s | 3.7 s ※ | 稳定 |
 | 产物体积 | 13 KB 源 | 6 929 KB | **260 KB** | 确定 |
 | 空闲内存 | 75.9 MB | 19.2 MB | **5.7 MB** | 稳定 |
+| 空闲 CPU | 0–1.4% | **0%** | 1.1–2.5% † | 稳定（4 次采样） |
 | 生命周期 mean | 2.12 ms | 2.47 ms | 1.99 ms | **不稳定** |
 | 生命周期 p99 | 4.58 ms | 5.88 ms | 5.43 ms | **不稳定** |
 | 吞吐 @20 设备 | 3 688 rps | 3 148 rps | 3 388 rps | **不稳定** |
 | 请求失败 / 泄漏 | 0 / 无 | 0 / 无 | 0 / 无 | 确定 |
 
 ※ Rust 计时含 vcvars 启动开销（约 3–4 s），与 Go 纯 `go build` 不完全同口径。
+† Rust 空闲 CPU 来自 accept 循环的 1ms sleep 轮询（`gateway-rs/src/main.rs` 的 `serve()`），Go/Node 用阻塞 accept 故为 0%。属可修复实现缺陷，非语言成本；修复后应与 Go 同量级，故不构成对 Rust 的反对理由。
 
 **延迟/吞吐不可用于选型**：同一份代码前后两轮测量延迟排序发生翻转（一轮 Node 最慢、另一轮 Node 最快），三者差异落在 ±30% 量级而轮次漂移同量级。可用于决策的是确定性差异——内存与产物体积差一个数量级。方向上倾向 Rust，但 ADR 0001 的最终锁定仍待调试后端接入路径验证（硬件工具链缺失阻塞）。详见 [`adr/0001-gateway-runtime.md`](adr/0001-gateway-runtime.md)。
 
@@ -59,6 +61,12 @@ node apps/cli/tetherbench.mjs selftest --url ... # 任意实现的 32 步冒烟
 - **差分测试的价值**：固定向量只覆盖已知期望；差分测试用组合缺陷输入逐字段比对，抓到了一致性测试永久看不见的真实缺陷——Go 的 exchange 端点对非对象 JSON 体 panic 返回零字节（CRITICAL）、Go 重复 Origin 头绕过 CSRF 检查（HIGH）、Rust 设备名裁剪语义分歧、Rust 缺少点段归一化。每抓到一个，就往语料加一条回归。
 - **契约必须精确到能区分"合规差异"与"缺陷"**：非法百分号编码上 Go 传输层拒绝、Node 应用层拒绝，两者都 400 且 fail-closed，是合规差异；据此精确化契约并给该语料标 `statusOnly`，而非强行统一或放宽整个比对。
 - **Windows 平台陷阱**：`accept()` 返回的 socket 继承 listener 非阻塞模式（Unix 不会），导致 Rust keep-alive 第二请求 ECONNRESET；`child.kill('SIGTERM')` 在 Windows 是 `TerminateProcess`，信号 handler 不运行；Git Bash 的 GNU `link.exe` 遮蔽 MSVC 链接器。均已处理或在文档中标注。
+
+## 待修项（不需硬件，可立即推进）
+
+- **Rust 空闲 CPU 轮询**：`gateway-rs/src/main.rs` 的 `serve()` 用 1ms sleep 轮询 accept，空闲占用 1.1–2.5%（Go/Node 为 0%）。改为阻塞 accept（独立线程或事件驱动）即可消除。注意其注释已记录历史：曾因轮询睡眠过长导致每请求 +50ms，修复时须避免重蹈——阻塞 accept 需确保关闭时能被唤醒（可用 `SO_REUSEADDR` + 自连接，或 `poll`/IOCP）。
+- **前端选型实验未做**：`apps/console/` 是零依赖无构建步实现，从未与任何框架对照；`docs/upstream/research.md` 要求的比较仍空缺。
+- **空闲 CPU 未纳入 `bench/compare.mjs`**：本轮用独立脚本测得，ADR 已记录；如需常态回归应并入 compare。
 
 ## 未解决的阻塞（需硬件或授权）
 
