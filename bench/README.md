@@ -1,0 +1,54 @@
+# 基准测试
+
+ADR 0001（Gateway 运行时选型）要求的等价实验工具。零第三方依赖，仅 Node 内置模块。
+
+## 文件
+
+| 文件 | 用途 |
+|---|---|
+| `workload.mjs` | 对单个 Gateway 跑固定工作负载，输出 JSON |
+| `compare.mjs` | 编排三种实现的构建 + 一致性 + 负载测量，输出对比报告 |
+
+`results/` 已被 `.gitignore` 排除；测量产物不入库，只把结论写进 ADR 与 [`../docs/TASK_BOARD.md`](../docs/TASK_BOARD.md)。
+
+## 工作负载内容
+
+`workload.mjs` 对目标实现跑同一组场景，使不同语言的结果可比：
+
+1. **生命周期延迟** — 200 轮串行的注册→获取会话→交换→释放→删除，报告 mean/min/p50/p90/p99/max。
+2. **稳态吞吐** — 分别在 1/5/20 个设备上做受控并发 `exchange`（默认并发 32），报告 rps 与延迟分布。ADR 0001 指定 1/5/20 档位。
+3. **注册延迟随规模增长** — 1/5/20 个设备下的注册与列表查询延迟。
+4. **状态泄漏检查** — 全部场景结束后 `devices`/`sessions` 必须回到基线，否则退出码非零。
+
+并发上限默认 32，刻意低于服务端 listen backlog（Node 默认 511）。若调得过高，测到的是连接被拒而非实现性能。用 `TETHERBENCH_CONCURRENCY` 覆盖。
+
+## 用法
+
+单实现测量：
+
+```bash
+node bench/workload.mjs                                    # 自启 Node 参考实现
+TETHERBENCH_TARGET_URL=http://127.0.0.1:4175 \
+TETHERBENCH_LABEL=gateway-go node bench/workload.mjs       # 测外部实现
+```
+
+结果 JSON 走 stdout，进度走 stderr，便于管道分离。
+
+三实现对比（ADR 0001 数据）：
+
+```bash
+node bench/compare.mjs                 # 全部已存在的实现
+node bench/compare.mjs --only go,node   # 指定子集
+TETHERBENCH_REPEATS=3 node bench/compare.mjs
+```
+
+`compare.mjs` 对每个实现：冷构建（先清缓存）→ 热构建 → 记录产物体积 → 启动服务 → 就绪轮询 → 跑一致性套件 → 跑工作负载 → 读空闲工作集。重复 `TETHERBENCH_REPEATS` 次（ADR 0001 要求至少 3 次）。目录不存在的实现记为 `skipped`，不算失败。
+
+报告写入 `bench/results/latest.json`，并在 stdout 打印精简对比表。任一实现一致性失败或构建失败时退出码为 1。
+
+## 结果解读注意
+
+- 本机单跑数据只指示方向；ADR 0001 要求冷/热各 ≥3 次取中位数后再下结论。
+- 延迟含 Node 客户端 `fetch` 开销，被测实现与测量端共用一台机器，跨语言对比时这部分是共同基线。
+- 空闲工作集在 Windows 上用 `Get-Process.WorkingSet64` 读取，是工作集而非严格 RSS；其他平台记为 `null`。
+- 模拟器不是实体吞吐测试，不能据此宣称探针容量或硬件性能。

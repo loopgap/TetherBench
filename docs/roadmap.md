@@ -13,9 +13,10 @@
 
 ## 当前未解决的阻塞
 
-- 本机没有 Go、ESP-IDF、OpenOCD 或 STM32 硬件工具链，因此语言比较和固件构建未完成。
+- 本机现已具备 Go 1.27.3、Rust 1.99.1、Node 24.14；**ADR 0001 语言等价实验已可执行**：Node 参考与 Go 实现均通过一致性契约 20/0，基准数据见 [`TASK_BOARD.md`](TASK_BOARD.md)。Rust 实现进行中。
+- 仍无 ESP-IDF、OpenOCD 或 STM32 硬件工具链，固件构建与真实烧录/调试未完成。
 - 没有确认具体 C5/P4 板卡和电气设计，不能给出引脚、SWD 时钟或 USB High-Speed 声明。
-- `gh auth status` 为 401；仓库权限、分支保护、Draft PR 和 CODEOWNERS 责任人均未验证。
+- `gh` 已认证（loopgap，含 repo/workflow 权限）；分支保护、Draft PR 与 CODEOWNERS 责任人仍待仓库策略确认。
 - 设备配对、远端身份、TLS、升级密钥和 STM32 Bootloader 安全模型仍需决策。
 
-下一项最小工作：准备可复现的 Rust/Go 原型实验环境，定下 Gateway；并在确定硬件板卡后只安装 C5 目标所需 ESP-IDF，再构建 Probe C5 骨架。
+下一项最小工作：补齐 Rust 等价实现并跑满 ADR 0001 要求的冷/热各 ≥3 次基准，据此把 ADR 0001 由“待决”转为生产 Gateway 语言决策；随后在确定硬件板卡后只安装 C5 目标所需 ESP-IDF，再构建 Probe C5 骨架。

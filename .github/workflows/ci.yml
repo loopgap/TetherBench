@@ -4,16 +4,160 @@ on:
   push:
     branches: [main, "feat/**"]
   pull_request:
+  workflow_dispatch:
+
+# PRs supersede in-flight runs; pushes to a branch keep theirs.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
+# All action refs pinned to full SHAs verified via `gh api repos/<owner>/<repo>/git/refs/tags/<tag>`
+# on 2026-12-02; the tag comment records what each SHA was at verification time.
+env:
+  # Ports match the local-run convention in contracts/gateway-conformance.md.
+  GO_GATEWAY_PORT: "4175"
+  RUST_GATEWAY_PORT: "4174"
+
 jobs:
   node:
+    name: Node reference (check + tests)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.1.0
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      - run: npm run check
+          # No npm cache: the project has zero npm dependencies and no lockfile,
+          # so `cache: npm` would fail ("lock file is not found"). Enable it the
+          # day a package-lock.json is committed.
+      - name: Syntax check + test suite
+        run: npm run check
+
+  go:
+    name: Go gateway (vet, fmt, build, conformance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Skips cleanly while gateway-go/ does not exist yet.
+    if: hashFiles('gateway-go/**') != ''
+    defaults:
+      run:
+        working-directory: gateway-go
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go (version from gateway-go/go.mod)
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: gateway-go/go.mod
+          # std-only project: no go.sum, so there is no module cache to restore.
+          # Flip to true (and add cache-dependency-path) once deps + go.sum land.
+          cache: false
+      - name: Go vet
+        run: go vet ./...
+      - name: gofmt check
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Build
+        run: go build -o gateway-go-server .
+      - name: Conformance suite against the Go gateway
+        working-directory: .
+        env:
+          TB_PORT: ${{ env.GO_GATEWAY_PORT }}
+        run: |
+          [ -d gateway-go ] || { echo "gateway-go not present; skipping"; exit 0; }
+          sh .github/scripts/run-conformance.sh ./gateway-go/gateway-go-server
+
+  rust:
+    name: Rust gateway (fmt, clippy, build, conformance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Skips cleanly while gateway-rs/ does not exist yet.
+    if: hashFiles('gateway-rs/**') != ''
+    defaults:
+      run:
+        working-directory: gateway-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust stable (with clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # branch "stable", verified 2026-12-02
+        with:
+          components: clippy, rustfmt
+      - name: Restore cargo + target cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            gateway-rs/target
+          key: rust-${{ runner.os }}-${{ hashFiles('gateway-rs/Cargo.lock', 'gateway-rs/Cargo.toml') }}
+          restore-keys: rust-${{ runner.os }}-
+      - name: cargo fmt --check
+        run: cargo fmt --check
+      - name: cargo clippy (-D warnings)
+        run: |
+          # Non-fatal if the clippy driver is unavailable; fatal if it reports warnings.
+          if cargo clippy --version >/dev/null 2>&1; then
+            cargo clippy --all-targets -- -D warnings
+          else
+            echo "clippy not available; skipping"
+          fi
+      - name: Build (release)
+        run: cargo build --release
+      - name: Conformance suite against the Rust gateway
+        working-directory: .
+        env:
+          TB_PORT: ${{ env.RUST_GATEWAY_PORT }}
+        run: |
+          [ -d gateway-rs ] || { echo "gateway-rs not present; skipping"; exit 0; }
+          binary=$(find gateway-rs/target/release -maxdepth 1 -type f -perm -u+x ! -name '*.d' | head -n 1)
+          if [ -z "$binary" ]; then
+            echo "no release binary found under gateway-rs/target/release" >&2
+            exit 1
+          fi
+          echo "gateway binary: $binary"
+          sh .github/scripts/run-conformance.sh "$binary"
+
+  security:
+    name: Security + repo hygiene scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout (full history for diff-based checks)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Scan secrets, DOM sinks, artifacts, whitespace
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            sh .github/scripts/security-scan.sh "${{ github.event.pull_request.base.sha }}...HEAD"
+          else
+            sh .github/scripts/security-scan.sh
+          fi
+
+  docs:
+    name: Docs + version integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Check markdown links, VERSION single-source, ADR index
+        run: node .github/scripts/docs-check.mjs
