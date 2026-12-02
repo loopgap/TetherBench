@@ -58,6 +58,8 @@ const ERROR_GUIDANCE = {
   empty_body: 'A JSON request body is required.',
   invalid_path: 'The request path has invalid percent-encoding.',
   invalid_url: 'The request URL is invalid.',
+  bad_request: 'The request was malformed at the transport layer (for example Content-Length and Transfer-Encoding were both present).',
+  not_implemented: 'This Gateway does not support the transfer encoding used (chunked request bodies are rejected).',
   internal_error: 'The Gateway reported an internal error. Try again or restart the Gateway.',
   not_found: 'Unknown endpoint.',
   gateway_offline: 'Cannot reach the local Gateway. Check that it is running (npm run dev) and retry.',
@@ -393,7 +395,9 @@ function render() {
   // 与 updateFreshness 保持同一条件：render() 在轮询期间也会执行，
   // 只看 actionInFlight 会把刷新按钮重新启用，导致点击静默无效。
   el['refresh-button'].disabled = actionInFlight || pollInFlight;
-  el['connect-button'].disabled = actionInFlight || Boolean(browserProbeId);
+  // 与其余动作按钮一致：离线时禁用。connect 会 POST 到网关，离线必失败，
+  // 与其点击后只重显离线横幅，不如直接禁用，状态更一致。
+  el['connect-button'].disabled = !gatewayOnline || actionInFlight || Boolean(browserProbeId);
 }
 
 function updateSeenLabels() {
@@ -575,10 +579,13 @@ el['exchange-form'].addEventListener('submit', (event) => {
       method: 'POST',
       body: { data: payload },
     });
-    // byteLength is UTF-8 bytes; character count differs for multibyte input.
+    // byteLength is UTF-8 bytes. The character count is console-local display;
+    // count code points ([...s]), not UTF-16 units (s.length) — astral chars
+    // like emoji are one character but two .length units.
+    const chars = [...payload].length;
     el['exchange-result'].textContent =
-      `Echo OK · ${result.byteLength} bytes · ${payload.length} characters\n${result.data}`;
-    announce(`Exchange completed: ${result.byteLength} bytes, ${payload.length} characters.`);
+      `Echo OK · ${result.byteLength} bytes · ${chars} characters\n${result.data}`;
+    announce(`Exchange completed: ${result.byteLength} bytes, ${chars} characters.`);
   });
 });
 

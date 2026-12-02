@@ -8,7 +8,7 @@ import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import {
-  CliError, EXIT_OK, EXIT_USAGE, EXIT_GATEWAY,
+  CliError, EXIT_OK, EXIT_USAGE, EXIT_GATEWAY, EXIT_BAD_RESPONSE,
   gatewayExpect, gatewayRequest, emitText, pad, relativeSeen,
   validateDeviceId, validateDeviceName, validateCapabilities, validateExchangeData,
   MAX_DATA_BYTES,
@@ -62,6 +62,13 @@ export function sleep(ctx, ms) {
 
 export async function cmdHealth(ctx) {
   const { body } = await gatewayExpect(ctx, 'GET', '/api/v1/health');
+  // 200 + 可解析 JSON 不代表对端是 TetherBench Gateway。不校验形状时，指向任意
+  // 返回 {"foo":1} 的服务会打印四行 undefined 并 exit 0，违反 --help 承诺的
+  // "malformed / not a TetherBench Gateway = exit 5"；--json 还会把垃圾体透传。
+  if (typeof body?.state !== 'string' || typeof body.version !== 'string'
+    || !Number.isFinite(body.devices) || !Number.isFinite(body.sessions)) {
+    throw new CliError('Health response does not look like a TetherBench Gateway response (expected string state/version and finite devices/sessions counts).', EXIT_BAD_RESPONSE);
+  }
   emitText(ctx, `state:     ${body.state}`);
   emitText(ctx, `version:   ${body.version}`);
   emitText(ctx, `devices:   ${body.devices}`);
@@ -74,9 +81,25 @@ export async function cmdHealth(ctx) {
 // devices / ls
 // ---------------------------------------------------------------------------
 
+// 设备条目的最小形状检查。cmdDevices 与 cmdWatch 共用：响应含 null 条目时，
+// 渲染代码（String(d.id).length / seenIds.add(d.id)）会抛 TypeError，落到
+// "非 CliError 一律 exit 1"分支——而 exit 1 是 selftest FAIL 的专用码，
+// 调用者无法区分"响应畸形"与"自检失败"。
+const isWellFormedDevice = (d) => Boolean(d) && typeof d.id === 'string';
+
 export async function cmdDevices(ctx) {
   const { body } = await gatewayExpect(ctx, 'GET', '/api/v1/devices');
-  const devices = body.devices ?? [];
+  // `body.devices ?? []` 曾把畸形体（缺字段/非数组）伪装成"无设备"并 exit 0；
+  // 与 health 同理，这不是 TetherBench Gateway 的响应，统一归 exit 5。
+  if (!Array.isArray(body?.devices)) {
+    throw new CliError('Devices response does not look like a TetherBench Gateway response (expected a "devices" array).', EXIT_BAD_RESPONSE);
+  }
+  const devices = body.devices;
+  for (const d of devices) {
+    if (!isWellFormedDevice(d)) {
+      throw new CliError('Malformed device entry in gateway response; the target does not look like a TetherBench Gateway.', EXIT_BAD_RESPONSE);
+    }
+  }
   if (devices.length === 0) {
     emitText(ctx, 'No devices registered. Register one with: tetherbench register --id <id> --name <name>');
   } else {
@@ -210,7 +233,7 @@ export async function cmdRelease(ctx, parsed) {
 // --data is passed verbatim.
 const stripTrailingNewline = (text) => text.replace(/\r?\n$/, '');
 
-async function readExchangeData(parsed) {
+async function readExchangeData(parsed, signal) {
   if (parsed.values.data != null) return String(parsed.values.data);
   if (parsed.values['data-file'] != null) {
     const file = String(parsed.values['data-file']);
@@ -220,33 +243,60 @@ async function readExchangeData(parsed) {
       throw new CliError(`Cannot read --data-file "${file}": ${error.message}`, EXIT_USAGE);
     }
   }
-  if (!process.stdin.isTTY) return stripTrailingNewline((await readStdin()).toString('utf8'));
+  if (!process.stdin.isTTY) return stripTrailingNewline((await readStdin(signal)).toString('utf8'));
   throw new CliError('No exchange data. Provide --data <text>, --data-file <path>, or pipe it via stdin.', EXIT_USAGE);
 }
 
-function readStdin() {
+// stdin 读取发生在任何 HTTP 请求之前，天然不受 --timeout 的 AbortController
+// 约束：CI/守护进程 spawn 时若管道打开但无数据（常见于忘设 stdin=DEVNULL），
+// 进程会无限挂起，Ctrl+C 也只 abort controller 而不碰 stdin。让外部 signal
+// 直接销毁 stdin，使 SIGINT 路径与 HTTP 请求享有同样的可中止性。
+// 导出并允许注入 stream，是为了让测试不依赖 OS 信号语义（见 cli.test.mjs）。
+export function readStdin(signal, stream = process.stdin) {
+  if (signal?.aborted) return Promise.reject(new CliError('Interrupted.', 130));
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
-    process.stdin.on('data', (chunk) => {
+    let settled = false;
+    // 注意：onError 不在 cleanup 中移除——destroy() 后仍可能有 error 事件到达，
+    // 无监听的 'error' 会让进程崩溃；留着它（由 settled 守卫成 no-op）最安全。
+    const cleanup = () => {
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      stream.removeListener('data', onData);
+      stream.removeListener('end', onEnd);
+    };
+    const fail = (error) => { if (!settled) { cleanup(); reject(error); } };
+    const succeed = (value) => { if (!settled) { cleanup(); resolve(value); } };
+    const onAbort = () => {
+      if (settled) return;
+      cleanup();
+      stream.destroy();
+      reject(new CliError('Interrupted.', 130));
+    };
+    const onData = (chunk) => {
       size += chunk.length;
       // Bound memory like the gateway bounds request bodies (16 KiB) — the
       // payload limit is 4096 bytes anyway.
       if (size > 16 * 1024) {
-        reject(new CliError(`stdin exceeds 16 KiB; exchange payloads are limited to ${MAX_DATA_BYTES} bytes.`, EXIT_USAGE));
-        process.stdin.destroy();
+        fail(new CliError(`stdin exceeds 16 KiB; exchange payloads are limited to ${MAX_DATA_BYTES} bytes.`, EXIT_USAGE));
+        stream.destroy();
         return;
       }
       chunks.push(chunk);
-    });
-    process.stdin.on('end', () => resolve(Buffer.concat(chunks)));
-    process.stdin.on('error', reject);
+    };
+    const onEnd = () => succeed(Buffer.concat(chunks));
+    const onError = (error) => fail(error);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+    stream.on('error', onError);
   });
 }
 
 export async function cmdExchange(ctx, parsed) {
   const sessionId = requiredArg(parsed.values.session, '--session <sessionId>');
-  const data = await readExchangeData(parsed);
+  const data = await readExchangeData(parsed, ctx.signal);
   const byteLength = validateExchangeData(data); // client-side 4096-byte check
   const { body } = await gatewayExpect(ctx, 'POST', `${sessionPath(sessionId)}/exchange`, { data }, [200]);
   emitText(ctx, `Echo (${body.byteLength} UTF-8 bytes, ${data.length} characters):`);
@@ -272,7 +322,7 @@ export async function cmdWatch(ctx, parsed) {
       const result = await poll(ctx, 'GET', '/api/v1/devices'); // awaited: never overlaps
       if (result.interrupted) break;
       polls += 1;
-      if (result.status === 200 && Array.isArray(result.body?.devices)) {
+      if (result.status === 200 && Array.isArray(result.body?.devices) && result.body.devices.every(isWellFormedDevice)) {
         const seenIds = new Set();
         for (const d of result.body.devices) {
           seenIds.add(d.id);
@@ -293,6 +343,11 @@ export async function cmdWatch(ctx, parsed) {
             note(ctx, changes, `- device removed: ${id} (unregistered or heartbeat expired)`);
           }
         }
+      } else if (result.status === 200) {
+        // 200 但设备列表畸形：watch 是长时监视器，记一次轮询错误继续跑，
+        // 而非让一个坏响应以 TypeError/exit 1 掀翻整个会话。
+        pollErrors += 1;
+        process.stderr.write('tetherbench: watch poll returned a malformed device list; skipping this poll.\n');
       } else if (result.status !== 0) {
         pollErrors += 1;
         process.stderr.write(`tetherbench: watch poll failed (${result.code ?? `HTTP ${result.status}`})\n`);

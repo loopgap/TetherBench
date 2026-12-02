@@ -68,7 +68,10 @@ export function describeCode(code) {
 // ---------------------------------------------------------------------------
 
 export function resolveBaseUrl(flagUrl) {
-  const raw = flagUrl ?? process.env.TETHERBENCH_URL ?? DEFAULT_URL;
+  // 用 || 而非 ??：TETHERBENCH_URL=（已声明但为空，在 compose/CI/.env 中常见）
+  // 须回落到默认 URL，与 apps/gateway/server.mjs 对 TETHERBENCH_PORT 的同一约定
+  // 一致（见该文件第 336-338 行注释）。?? 不捕获空串，会让空声明退化成 exit 2。
+  const raw = flagUrl ?? (process.env.TETHERBENCH_URL?.trim() || undefined) ?? DEFAULT_URL;
   let url;
   try {
     url = new URL(raw);

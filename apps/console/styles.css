@@ -114,7 +114,7 @@ body {
   text-rendering: optimizeLegibility;
 }
 
-h1, h2, h3, p, dd, dt { overflow-wrap: anywhere; }
+h1, h2, h3, p, dd, dt, .device-name, .device-id, .device-capabilities { overflow-wrap: anywhere; }
 .mono { font-family: var(--font-mono); font-size: 0.94em; letter-spacing: 0.01em; }
 .muted { color: var(--ink-dim); font-size: var(--text-sm); }
 

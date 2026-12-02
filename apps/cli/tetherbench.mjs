@@ -100,7 +100,11 @@ function requireValue(argv, index, flag) {
   return argv[index];
 }
 
-let jsonMode = false;
+// jsonMode 必须在任何可能抛错的解析之前确定：extractGlobals 的 requireValue
+// 缺值会抛 CliError，若此时 jsonMode 仍为 false，--json 调用者会收到 stderr
+// 散文而非 stdout JSON 文档，违反 lib.mjs 顶部"failures still emit exactly
+// one JSON document"的承诺。先扫一遍 argv 即可，成本 O(n)。
+let jsonMode = process.argv.slice(2).includes('--json');
 
 async function main() {
   const { globals, rest } = extractGlobals(process.argv.slice(2));
@@ -112,14 +116,27 @@ async function main() {
   }
 
   const commandName = rest.length > 0 ? (ALIASES[rest[0]] ?? rest[0]) : null;
-  if (globals.help || commandName === null) {
+  if (globals.help) {
+    // 显式 --help：人类主动请求帮助，即使 --json 也输出 usage 散文到 stdout。
     process.stdout.write(USAGE);
-    return commandName === null && !globals.help ? EXIT_USAGE : 0;
+    return 0;
+  }
+  if (commandName === null) {
+    // 无命令是用法错误。--json 下 stdout 必须是单一 JSON 文档（由顶层
+    // reportFailure 输出），usage 散文改走 stderr 以免污染 JSON.parse(stdout)；
+    // 人类调用者（非 --json）仍得到完整 usage 到 stdout，行为不变。
+    if (jsonMode) {
+      process.stderr.write(USAGE);
+      throw new CliError('No command given. Run with --help for the command list.', EXIT_USAGE);
+    }
+    process.stdout.write(USAGE);
+    return EXIT_USAGE;
   }
   const spec = SPECS[commandName];
   if (!spec) {
-    process.stderr.write(`tetherbench: unknown command "${rest[0]}". Run with --help for the command list.\n`);
-    return EXIT_USAGE;
+    // 抛 CliError 走顶层 reportFailure：非 --json 输出与原文一致的 stderr 行，
+    // --json 输出单一 JSON 错误文档到 stdout，统一两条路径的输出契约。
+    throw new CliError(`unknown command "${rest[0]}". Run with --help for the command list.`, EXIT_USAGE);
   }
 
   const parsed = parseCommandArgs(commandName, spec, rest.slice(1));
@@ -179,8 +196,27 @@ function reportFailure(error) {
   return exitCode;
 }
 
+// 退出策略（H-1）：以自然退出为主——事件循环排空即退出，stdout 由循环完整刷出。
+// 只补一个 unref 的兜底定时器：undici 在连接建立阶段被 abort 后，处于 CONNECTING
+// 的 TCP 句柄会滞留循环直到 OS 连接尝试自然失败（Windows 黑洞 IP 实测约 8.6s），
+// 使 --timeout 约束不了进程生命周期；宽限期到点后强制退出一次。
+//
+// 为什么不无条件 process.exit()：Windows libuv 的信号模拟基于 uv_async 句柄，
+// main() 刚移除 SIGINT/SIGTERM 监听器，该句柄可能仍在关闭中
+// （UV_HANDLE_CLOSING），此刻强拆事件循环会命中 async.c 的 Assertion failed
+// 并以 127 abort（selftest 实测约 3/5 概率）。宽限期让关闭自然完成，消除竞态；
+// 句柄本就干净时循环会先自然排空，兜底定时器（unref）根本不触发。
+function flush(stream) {
+  return new Promise((resolve) => stream.write('', resolve));
+}
+
 try {
   process.exitCode = await main();
 } catch (error) {
   process.exitCode = reportFailure(error);
 }
+// 兜底强退会截断管道中未刷出的缓冲（selftest --json 文档可达数 KB），先等
+// 空写回调——它保证此前所有写入都已刷出——再起表。
+await flush(process.stdout);
+await flush(process.stderr);
+setTimeout(() => process.exit(process.exitCode), 1000).unref();
