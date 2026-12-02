@@ -9,6 +9,7 @@
     "dev": "node apps/gateway/server.mjs",
     "simulate": "node apps/simulator/probe.mjs",
     "test": "node --test",
-    "check": "node --check apps/gateway/server.mjs && node --check apps/simulator/probe.mjs && node --check apps/console/app.js && node --test"
+    "check:syntax": "node scripts/check-syntax.mjs",
+    "check": "node scripts/check-syntax.mjs && node --test"
   }
 }
