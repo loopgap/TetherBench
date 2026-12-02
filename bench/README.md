@@ -8,6 +8,7 @@ ADR 0001（Gateway 运行时选型）要求的等价实验工具。零第三方�
 |---|---|
 | `workload.mjs` | 对单个 Gateway 跑固定工作负载，输出 JSON |
 | `compare.mjs` | 编排三种实现的构建 + 一致性 + 负载测量，输出对比报告 |
+| `analyze.mjs` | 读 `results/latest.json`，判定每个指标**能否用于选型** |
 
 `results/` 已被 `.gitignore` 排除；测量产物不入库，只把结论写进 ADR 与 [`../docs/TASK_BOARD.md`](../docs/TASK_BOARD.md)。
 
@@ -45,6 +46,19 @@ TETHERBENCH_REPEATS=3 node bench/compare.mjs
 `compare.mjs` 对每个实现：冷构建（先清缓存）→ 热构建 → 记录产物体积 → 启动服务 → 就绪轮询 → 跑一致性套件 → 跑工作负载 → 在零请求窗口采样空闲工作集与空闲 CPU。重复 `TETHERBENCH_REPEATS` 次（ADR 0001 要求至少 3 次）。目录不存在的实现记为 `skipped`，不算失败。
 
 报告写入 `bench/results/latest.json`，并在 stdout 打印精简对比表。任一实现一致性失败或构建失败时退出码为 1。
+
+判定指标能否用于选型：
+
+```bash
+node bench/analyze.mjs
+```
+
+`analyze.mjs` 读 `results/latest.json`，对每个指标做两项判定并输出决策矩阵：
+
+- **分离性**：各实现 N 次运行的 `[min, max]` 区间是否两两不重叠。不重叠 = 差异真实、可排序；重叠 = 组内漂移掩盖组间差异、**不可排序**。全同值（如三者空闲 CPU 都是 0.000%）单列为"同为最优"，不算不可排序。
+- **名次稳定性**：同一次调用内各次运行的名次是否翻转。这比跨轮次对比更硬——翻转发生在连续几秒内，排除了"机器负载随时段变化"的借口。
+
+ADR 0001 的延迟/吞吐"不可用于选型"结论由此脚本的这两项判定支撑，不要凭单次运行的中位数下结论。
 
 ## 结果解读注意
 

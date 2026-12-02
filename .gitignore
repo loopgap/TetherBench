@@ -88,6 +88,9 @@ managed_components/
 # Benchmark artifacts (ADR 0001 等价实验输出；不入库)
 bench/results/
 
+# 本地工具配置（Claude Code 等），非项目产物，不入库
+.claude/
+
 # 语言实现的本地产物目录（*.exe 只兜住 Windows，Linux 构建无扩展名）
 gateway-go/bin/
 gateway-rs/bin/

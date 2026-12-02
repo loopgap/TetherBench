@@ -45,8 +45,8 @@ TETHERBENCH_INTEGRATION=1 node --test test/integration.test.mjs
 
 | Layer | File | Runs in `npm run check` | What it proves |
 |---|---|---|---|
-| Unit | `test/gateway.test.mjs`, `apps/simulator/probe.test.mjs` | yes | reference-server lifecycle, simulator modes |
-| Conformance | `test/conformance.test.mjs` | yes | one implementation satisfies the contract (20 checks) |
+| Unit | `test/gateway.test.mjs`, `apps/simulator/probe.test.mjs`, `apps/cli/cli.test.mjs` | yes | reference-server lifecycle, simulator modes, CLI argument/exit-code contract |
+| Conformance | `test/conformance.test.mjs` | yes | one implementation satisfies the contract (29 checks) |
 | Differential | `test/differential.test.mjs` | yes (reference vs itself) | a port is *equivalent* to the reference, field by field |
 | Stability | `test/stability.test.mjs` | yes | concurrent load + hostile input leaves no leaked state |
 | Integration | `test/integration.test.mjs` | no (opt-in) | components work together end to end |
