@@ -36,10 +36,11 @@ const IMPLEMENTATIONS = [
     key: 'rust',
     dir: 'gateway-rs',
     // Git Bash 的 GNU link.exe 遮蔽 MSVC 链接器，Windows 上 cargo 必须经
-    // vcvars64 包装脚本构建（见 gateway-rs/README.md）。计时含 vcvars 启动开销
-    // （约 3-4s），与 Go 的纯 `go build` 不完全同口径，报告时注明。
+    // vcvars64 包装脚本构建（见 gateway-rs/README.md）。`cmd /c` 不解析当前目录下
+    // 的裸 .bat 名，须带 .\ 前缀。计时含 vcvars 启动开销（约 3-4s），与 Go 的纯
+    // `go build` 不完全同口径，报告时注明。
     build: process.platform === 'win32'
-      ? { cold: ['cmd', '/c', 'cargo-vcvars.bat', 'clean'], command: 'cmd', args: ['/c', 'cargo-vcvars.bat', 'build', '--release'] }
+      ? { cold: ['cmd', '/c', '.\\cargo-vcvars.bat', 'clean'], command: 'cmd', args: ['/c', '.\\cargo-vcvars.bat', 'build', '--release'] }
       : { cold: ['cargo', 'clean'], command: 'cargo', args: ['build', '--release'] },
     binary: process.platform === 'win32'
       ? 'gateway-rs/target/release/tetherbench-gateway-rs.exe'
