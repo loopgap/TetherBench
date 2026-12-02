@@ -42,7 +42,7 @@ node bench/compare.mjs --only go,node   # 指定子集
 TETHERBENCH_REPEATS=3 node bench/compare.mjs
 ```
 
-`compare.mjs` 对每个实现：冷构建（先清缓存）→ 热构建 → 记录产物体积 → 启动服务 → 就绪轮询 → 跑一致性套件 → 跑工作负载 → 读空闲工作集。重复 `TETHERBENCH_REPEATS` 次（ADR 0001 要求至少 3 次）。目录不存在的实现记为 `skipped`，不算失败。
+`compare.mjs` 对每个实现：冷构建（先清缓存）→ 热构建 → 记录产物体积 → 启动服务 → 就绪轮询 → 跑一致性套件 → 跑工作负载 → 在零请求窗口采样空闲工作集与空闲 CPU。重复 `TETHERBENCH_REPEATS` 次（ADR 0001 要求至少 3 次）。目录不存在的实现记为 `skipped`，不算失败。
 
 报告写入 `bench/results/latest.json`，并在 stdout 打印精简对比表。任一实现一致性失败或构建失败时退出码为 1。
 
@@ -50,5 +50,6 @@ TETHERBENCH_REPEATS=3 node bench/compare.mjs
 
 - 本机单跑数据只指示方向；ADR 0001 要求冷/热各 ≥3 次取中位数后再下结论。
 - 延迟含 Node 客户端 `fetch` 开销，被测实现与测量端共用一台机器，跨语言对比时这部分是共同基线。
-- 空闲工作集在 Windows 上用 `Get-Process.WorkingSet64` 读取，是工作集而非严格 RSS；其他平台记为 `null`。
+- 空闲工作集在 Windows 上用 `Get-Process.WorkingSet64` 读取，是工作集而非严格 RSS；空闲 CPU 是零请求窗口内 `TotalProcessorTime` 的增量占窗口时长的百分比（单核 = 100%）。两者其他平台均记为 `null`。窗口长度用 `TETHERBENCH_IDLE_SAMPLE_MS` 调整（默认 3000）。
+- 空闲 CPU 能暴露"阻塞式 accept"与"轮询式 accept"的实现差异：轮询实现即使零请求也持续唤醒。这类占用属实现缺陷而非语言成本，解读时须区分（见 ADR 0001 的 † 脚注）。
 - 模拟器不是实体吞吐测试，不能据此宣称探针容量或硬件性能。

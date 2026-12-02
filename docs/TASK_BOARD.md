@@ -66,7 +66,7 @@ node apps/cli/tetherbench.mjs selftest --url ... # 任意实现的 32 步冒烟
 
 - **Rust 空闲 CPU 轮询**：`gateway-rs/src/main.rs` 的 `serve()` 用 1ms sleep 轮询 accept，空闲占用 1.1–2.5%（Go/Node 为 0%）。改为阻塞 accept（独立线程或事件驱动）即可消除。注意其注释已记录历史：曾因轮询睡眠过长导致每请求 +50ms，修复时须避免重蹈——阻塞 accept 需确保关闭时能被唤醒（可用 `SO_REUSEADDR` + 自连接，或 `poll`/IOCP）。
 - **前端选型实验未做**：`apps/console/` 是零依赖无构建步实现，从未与任何框架对照；`docs/upstream/research.md` 要求的比较仍空缺。
-- **空闲 CPU 未纳入 `bench/compare.mjs`**：本轮用独立脚本测得，ADR 已记录；如需常态回归应并入 compare。
+- ~~**空闲 CPU 未纳入 `bench/compare.mjs`**~~：✅ 已闭合——compare 现于零请求窗口采样 CPU 时间增量与工作集（`TETHERBENCH_IDLE_SAMPLE_MS`，默认 3s），三实现复测 node 0% / go 0% / rust 3.43%。
 
 ## 未解决的阻塞（需硬件或授权）
 
