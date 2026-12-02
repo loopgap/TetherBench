@@ -55,7 +55,11 @@ test('bounded default run registers, heartbeats and unregisters cleanly', async 
 test('fleet mode clamps to the 64-device server cap with a warning', async () => {
   const { server, url } = await startGateway();
   try {
-    const { code, output } = await runSimulator(url, ['--probes', '80', '--duration', '2', '--quiet']);
+    // 15 s ceiling, not the 30 s default: a 2 s bounded run normally exits in
+    // ~2.5 s, so this leaves 6x headroom while making a shutdown hang (which
+    // prints `result: PASS` and then never terminates) fail roughly twice as
+    // fast. This exact test is what caught the orphaned-heartbeat-interval race.
+    const { code, output } = await runSimulator(url, ['--probes', '80', '--duration', '2', '--quiet'], 15_000);
     assert.equal(code, 0, output);
     assert.match(output, /clamping to 64/);
     assert.match(output, /spawned=64/);
