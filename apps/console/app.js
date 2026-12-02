@@ -205,6 +205,9 @@ function setOnline(currentHealth) {
 async function refresh({ silent = true } = {}) {
   if (pollInFlight) return;
   pollInFlight = true;
+  // 立即同步禁用，否则用户点击后要等请求返回才看到反馈——期间的点击全被
+  // pollInFlight 吞掉，看起来像按钮坏了。恢复由 finally 里的 updateFreshness 负责。
+  el['refresh-button'].disabled = true;
   try {
     const [currentHealth, list] = await Promise.all([request('/health'), request('/devices')]);
     devices = Array.isArray(list?.devices) ? list.devices : [];
@@ -222,6 +225,9 @@ async function refresh({ silent = true } = {}) {
 }
 
 function updateFreshness() {
+  // 刷新按钮在轮询在途时禁用：否则点击会静默无响应（refresh 直接 return），
+  // 看起来像按钮坏了。此处在 finally 中同步，保证轮询结束后恢复可用。
+  el['refresh-button'].disabled = actionInFlight || pollInFlight;
   if (!gatewayOnline) return; // offline banner owns the freshness copy
   el['list-freshness'].textContent = lastPollAt
     ? `Updated ${relativeSeen(lastPollAt.toISOString())}`
@@ -384,7 +390,9 @@ function render() {
   el['release-button'].disabled = !gatewayOnline || actionInFlight || !session;
   el['disconnect-button'].disabled = !gatewayOnline || actionInFlight || !selected;
   el['exchange-button'].disabled = !gatewayOnline || actionInFlight || !session;
-  el['refresh-button'].disabled = actionInFlight;
+  // 与 updateFreshness 保持同一条件：render() 在轮询期间也会执行，
+  // 只看 actionInFlight 会把刷新按钮重新启用，导致点击静默无效。
+  el['refresh-button'].disabled = actionInFlight || pollInFlight;
   el['connect-button'].disabled = actionInFlight || Boolean(browserProbeId);
 }
 
