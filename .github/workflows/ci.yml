@@ -181,6 +181,104 @@ jobs:
           TETHERBENCH_DIFF_PORT=${{ env.RUST_GATEWAY_PORT }} \
             node --test test/differential.test.mjs
 
+  # Windows coverage is targeted, not a matrix duplicate: only the two
+  # components with proven Windows-only defects get a Windows job — the Rust
+  # gateway (accepted sockets inherit the listener's non-blocking mode on
+  # Winsock; Unix clears it, which hid a 100x keep-alive regression) and the
+  # Node simulator/test suite (process.exit with pooled undici sockets tripped
+  # a libuv assert, 0xC0000409). No windows-go job: Go's runtime normalizes
+  # accept semantics, no Windows defect was ever demonstrated there, and its
+  # conformance assertions would purely duplicate the Linux job.
+  windows-rust:
+    name: Rust gateway on Windows (build + conformance)
+    runs-on: windows-latest
+    # Windows runners are slower and a cold cargo build without a cache hit
+    # costs extra; Linux rust job is 25, keep the same headroom ratio.
+    timeout-minutes: 30
+    # Skips cleanly while gateway-rs/ does not exist yet.
+    if: hashFiles('gateway-rs/**') != ''
+    defaults:
+      run:
+        working-directory: gateway-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # branch "stable", verified 2026-12-02
+        # No clippy/rustfmt components: fmt/clippy are platform-independent and
+        # already gated by the Linux rust job; this job exists for Winsock runtime
+        # semantics, not static checks.
+      - name: Restore cargo + target cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            gateway-rs/target
+          key: rust-${{ runner.os }}-${{ hashFiles('gateway-rs/Cargo.lock', 'gateway-rs/Cargo.toml') }}
+          restore-keys: rust-${{ runner.os }}-
+      - name: Build (release, MSVC via vcvars wrapper)
+        # Git Bash's GNU link.exe shadows the MSVC linker, so build inside the
+        # vcvars wrapper. cmd shell: the wrapper is a batch file; `.\` prefix is
+        # required for cmd to resolve it from the working directory. If the
+        # wrapper's hardcoded VS path misses on the runner image, `call` fails
+        # non-fatally and cargo falls back to rustc's own MSVC detection (no
+        # GNU link.exe on PATH under cmd).
+        shell: cmd
+        run: .\cargo-vcvars.bat build --release
+      - name: Conformance suite against the Rust gateway
+        working-directory: .
+        shell: bash # Git Bash: run-conformance.sh is POSIX sh + node
+        env:
+          TB_PORT: ${{ env.RUST_GATEWAY_PORT }}
+        run: |
+          [ -d gateway-rs ] || { echo "gateway-rs not present; skipping"; exit 0; }
+          # Windows binary discovery: match *.exe — `find -perm -u+x` has no
+          # meaning on NTFS and returns nothing on Windows runners.
+          binary=$(find gateway-rs/target/release -maxdepth 1 -type f -name '*.exe' | head -n 1)
+          if [ -z "$binary" ]; then
+            echo "no release binary found under gateway-rs/target/release" >&2
+            exit 1
+          fi
+          echo "gateway binary: $binary"
+          sh .github/scripts/run-conformance.sh "$binary"
+
+  windows-node:
+    name: Node simulator + tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          # No npm cache: zero npm dependencies and no lockfile (same as Linux node job).
+      - name: Syntax check + test suite
+        # Includes apps/simulator/probe.test.mjs — the suite that caught the
+        # process.exit/undici libuv assert (0xC0000409) on Windows.
+        shell: bash
+        run: npm run check
+      - name: Simulator fleet soak with contract-asserted fault injection
+        shell: bash # backgrounding + trap; Git Bash kill = TerminateProcess, fine for teardown
+        run: |
+          node apps/gateway/server.mjs &
+          gateway=$!
+          trap 'kill $gateway 2>/dev/null' EXIT
+          for _ in $(seq 1 50); do
+            if node apps/cli/tetherbench.mjs --url http://127.0.0.1:4173 health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          # duration must exceed the ~15 s heartbeat timeout or the starvation
+          # checks self-SKIP instead of asserting the sweep.
+          node apps/simulator/probe.mjs --url http://127.0.0.1:4173 \
+            --probes 20 --duration 25 --faults all --quiet
+
   security:
     name: Security + repo hygiene scan
     runs-on: ubuntu-latest

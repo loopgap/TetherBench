@@ -91,3 +91,6 @@ bench/results/
 # 语言实现的本地产物目录（*.exe 只兜住 Windows，Linux 构建无扩展名）
 gateway-go/bin/
 gateway-rs/bin/
+# CI 的 go/rust 作业把二进制建到工程根（无扩展名），显式忽略，避免误入库。
+gateway-go/gateway-go-server
+gateway-rs/target/
