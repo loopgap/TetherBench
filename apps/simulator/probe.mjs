@@ -302,6 +302,13 @@ async function registerDevice(p) {
       p.state = 'registered';
       stats.registered += 1;
       line(p.id, 'register', resultFields(r));
+      // 注册在关闭期间落地：shutdown() 已快照过 registered 集合，不会再注销本探针，
+      // 于是网关上残留一个设备。state.shutting 只在循环顶部检查过一次，而 send()
+      // 可能跨越整个关闭流程，故必须在此复检并自行注销。
+      if (state.shutting) {
+        await unregisterDevice(p);
+        return false;
+      }
       return true;
     }
     if (r.status === 409 && r.code === 'device_exists') {
@@ -333,6 +340,11 @@ async function registerDevice(p) {
 
 function startHeartbeat(p) {
   stopHeartbeat(p);
+  // 关闭后绝不新建 interval：shutdown() 已清空 state.intervals，此时创建的定时器
+  // 永远不会被 clear，事件循环无法排空，进程打印完摘要后挂住不退出。
+  // 触发路径：--duration 在交错注册途中到期，已在 await send() 中的探针仍以 201
+  // 返回，main() 随后调用本函数。守在这里可同时覆盖所有调用方。
+  if (state.shutting) return;
   const interval = legacy ? HEARTBEAT_INTERVAL_MS : HEARTBEAT_INTERVAL_MS + rand(HEARTBEAT_JITTER_MS);
   p.timer = setInterval(() => { void beat(p).catch((e) => warn(`${p.id}: heartbeat task error: ${e.message}`)); }, interval);
   state.intervals.add(p.timer);
