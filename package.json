@@ -8,6 +8,8 @@
   "scripts": {
     "dev": "node apps/gateway/server.mjs",
     "simulate": "node apps/simulator/probe.mjs",
+    "cli": "node apps/cli/tetherbench.mjs",
+    "bench": "node bench/compare.mjs",
     "test": "node --test",
     "check:syntax": "node scripts/check-syntax.mjs",
     "check": "node scripts/check-syntax.mjs && node --test"

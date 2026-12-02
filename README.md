@@ -16,6 +16,20 @@ npm run dev
 
 打开 `http://127.0.0.1:4173`。另开终端运行 `npm run simulate` 注册模拟探针。控制台可查看能力、申请独占调试会话、交换模拟数据并释放会话。按 Ctrl+C 停止模拟探针。
 
+也可以不用浏览器，改用命令行客户端：
+
+```powershell
+npm run cli -- selftest                        # 32 步契约自检，可指向任意实现（--url）
+npm run cli -- devices                         # 列出探针
+npm run cli -- register --id probe-1 --name "Lab probe" --capability cmsis-dap --capability uart
+npm run cli -- acquire --id probe-1            # 申请独占会话，打印会话 ID
+npm run cli -- exchange --session <id> --data "hello"
+npm run cli -- release --session <id>
+npm run cli -- watch                           # 实时打印设备/会话变化
+```
+
+`npm run cli -- --help` 列出全部命令与退出码。CLI 拒绝非回环地址，除非显式设置 `TETHERBENCH_ALLOW_REMOTE=1`（此时会警告该 API 无认证）。
+
 原型状态仅保存在内存中，并且只监听本机回环地址。它没有设备认证能力；此 JSON API 不是探针固件协议。
 
 ## 架构状态
