@@ -1,0 +1,7 @@
+# Scaffold defaults only. Never built; values are standard sdkconfig keys.
+# Deliberately minimal: no Wi-Fi, TLS, USB, OTA, or memory settings are
+# claimed until hardware and ADR 0002 decisions exist.
+
+# Board profile is not identified (AGENTS.md: do not invent pins).
+# TODO(board): flip to y once main/board_profile.c holds a real profile.
+CONFIG_PROBE_BOARD_PROFILE_REQUIRED=n

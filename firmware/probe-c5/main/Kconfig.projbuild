@@ -1,0 +1,29 @@
+# Project-level Kconfig. Exposes scaffold decisions as menuconfig options.
+# NOTE: this scaffold has never been built (no ESP-IDF on the authoring
+# machine); the file follows standard Kconfig syntax but is unverified.
+
+menu "TetherBench Probe C5"
+
+    config PROBE_BOARD_PROFILE_REQUIRED
+        bool "Require an identified board profile at compile time"
+        default n
+        help
+            When enabled, the build fails until main/board_profile.c is
+            filled from an identified board (AGENTS.md rule: do not invent
+            pins from the chip name). The scaffold defaults this to off so
+            pre-hardware development can proceed; runtime guards then refuse
+            debug/UART operations. TODO(board): enable once a real profile
+            exists.
+
+    config PROBE_MGMT_PROTOCOL_NONE
+        bool "Management protocol: undecided (ADR 0002)"
+        default y
+        help
+            The C5-to-Gateway management wire format is an OPEN decision per
+            docs/adr/0002-device-protocol.md (candidates: MCUmgr SMP/CBOR,
+            length-framed CBOR, Protobuf/nanopb). This placeholder option
+            documents that no protocol is selected. Replace with a choice
+            group only when ADR 0002 is decided — do not implement a wire
+            format under this option.
+
+endmenu
