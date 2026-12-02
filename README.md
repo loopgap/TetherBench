@@ -53,7 +53,8 @@ bench/              实现无关的负载与等价对比基准
 contracts/          API 契约、一致性规范和测试向量
 firmware/probe-c5/  ESP-IDF C/C++ 最小工程配置
 docs/               架构、决策、研究证据、任务看板和路线图
-test/               一致性、差分、稳定性与生命周期测试
+test/               一致性、差分、稳定性、集成与生命周期测试
+scripts/            仓库级检查工具（check-syntax：npm run check 的语法门禁）
 ```
 
 ## 对任意实现跑测试

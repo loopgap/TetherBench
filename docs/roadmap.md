@@ -20,6 +20,7 @@
 - 没有确认具体 C5/P4 板卡和电气设计，不能给出引脚、SWD 时钟或 USB High-Speed 声明。
 - 探针管理协议与数据面（[ADR 0002](adr/0002-device-protocol.md)）仍未选型；`firmware/probe-c5/` 的 mgmt_link 接缝据此留空。
 - `gh` 已认证（loopgap，含 repo/workflow 权限）；分支保护、Draft PR 与 CODEOWNERS 责任人仍待仓库策略确认。
+- **GitHub 私有漏洞上报未启用**（2026-12-02 经 `gh api` 核实为 `enabled: false`），因此当前不存在私密上报通道；`SECURITY.md` 已据此写明替代上报方式。启用需仓库所有者授权。secret scanning 与 push protection 已启用，Dependabot 安全更新未启用。
 - 设备配对、远端身份、TLS、升级密钥和 STM32 Bootloader 安全模型仍需决策。
 
 下一项最小工作（均不依赖硬件，可立即推进）：
