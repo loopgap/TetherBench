@@ -53,26 +53,18 @@ async function readJson(request) {
   }
 }
 
+// Allow 必须只列真正可用的方法：广告一个会返回 404 的方法自相矛盾。
+// /api/v1/health 只有 GET 路由。
 function allowedMethodsFor(pathname) {
   if (STATIC_FILES.has(pathname)) return ['GET'];
-  if (pathname === '/api/v1/health' || pathname === '/api/v1/devices') return ['GET', 'POST'];
+  if (pathname === '/api/v1/health') return ['GET'];
+  if (pathname === '/api/v1/devices') return ['GET', 'POST'];
   if (/^\/api\/v1\/devices\/[^/]+$/.test(pathname)) return ['DELETE'];
   if (/^\/api\/v1\/devices\/[^/]+\/heartbeat$/.test(pathname)) return ['POST'];
   if (/^\/api\/v1\/devices\/[^/]+\/sessions$/.test(pathname)) return ['POST'];
   if (/^\/api\/v1\/sessions\/[^/]+\/exchange$/.test(pathname)) return ['POST'];
   if (/^\/api\/v1\/sessions\/[^/]+$/.test(pathname)) return ['DELETE'];
   return [];
-}
-
-async function drainBody(request) {
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > MAX_BODY_BYTES) {
-      request.destroy();
-      return;
-    }
-  }
 }
 
 function validateDevice(value) {
@@ -134,6 +126,15 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       }
     }
 
+    // 超限请求体在任何端点、路由之前一律 413（契约不变式 2）。用声明的
+    // Content-Length 判定，无需读体：既不为注定失败的请求缓冲 16 KiB，也不像
+    // 旧的 drainBody 那样在丢弃前销毁 socket（那会让客户端收到零字节响应）。
+    // 响应发出后由 Node 的 _dump() 排空剩余体，keep-alive 连接仍可复用。
+    const declaredLength = Number(request.headers['content-length']);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+      fail(413, 'body_too_large', 'Request body exceeds 16 KiB.');
+    }
+
     let url;
     try {
       url = new URL(request.url, `http://127.0.0.1:${port}`);
@@ -180,7 +181,6 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     let match = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/heartbeat$/);
     if (request.method === 'POST' && match) {
-      await drainBody(request);
       const id = decodeURIComponent(match[1]);
       const device = devices.get(id);
       if (!device) fail(404, 'device_not_found', 'Device is not registered.');
@@ -191,7 +191,6 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     match = pathname.match(/^\/api\/v1\/devices\/([^/]+)$/);
     if (request.method === 'DELETE' && match) {
-      await drainBody(request);
       const id = decodeURIComponent(match[1]);
       const device = devices.get(id);
       if (!device) fail(404, 'device_not_found', 'Device is not registered.');
@@ -203,7 +202,6 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     match = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/sessions$/);
     if (request.method === 'POST' && match) {
-      await drainBody(request);
       const id = decodeURIComponent(match[1]);
       const device = devices.get(id);
       if (!device) fail(404, 'device_not_found', 'Device is not registered.');
@@ -220,7 +218,6 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       const id = decodeURIComponent(match[1]);
       const session = sessions.get(id);
       if (!session) {
-        await drainBody(request);
         fail(404, 'session_not_found', 'Session is not active.');
       }
       const body = await readJson(request);
@@ -235,7 +232,6 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     match = pathname.match(/^\/api\/v1\/sessions\/([^/]+)$/);
     if (request.method === 'DELETE' && match) {
-      await drainBody(request);
       const id = decodeURIComponent(match[1]);
       const session = sessions.get(id);
       if (!session) fail(404, 'session_not_found', 'Session is not active.');
@@ -248,13 +244,11 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 
     const allowed = allowedMethodsFor(pathname);
     if (allowed.length > 0 && !allowed.includes(request.method)) {
-      await drainBody(request);
       response.setHeader('Allow', allowed.join(', '));
       json(response, 405, { error: { code: 'method_not_allowed', message: 'Method is not allowed for this endpoint.' } });
       return;
     }
 
-    await drainBody(request);
     json(response, 404, { error: { code: 'not_found', message: 'Endpoint was not found.' } });
   }
 
@@ -289,11 +283,12 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  // 仅接受纯十进制端口：避免 0x1051/1e3 被 Number() 解释成非预期端口，
-  // 且空字符串回落到默认值而非退化为 0。
-  const rawPort = process.env.TETHERBENCH_PORT?.trim();
-  const port = rawPort === undefined || rawPort === '' ? 4173 : Number(rawPort);
-  if (!/^\d+$/.test(rawPort ?? '4173') || !Number.isInteger(port) || port < 1 || port > 65535) {
+  // 仅接受纯十进制端口：避免 0x1051/1e3 被 Number() 解释成非预期端口。
+  // 用 || 而非 ??：TETHERBENCH_PORT=（已声明但为空，在 compose/CI/.env 中常见）
+  // 须回落到默认端口，?? 不捕获空串会让它退化成 exit 2。
+  const rawPort = process.env.TETHERBENCH_PORT?.trim() || '4173';
+  const port = Number(rawPort);
+  if (!/^\d+$/.test(rawPort) || !Number.isInteger(port) || port < 1 || port > 65535) {
     console.error('TETHERBENCH_PORT must be a decimal integer between 1 and 65535.');
     process.exitCode = 2;
   } else {
@@ -301,10 +296,15 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     server.listen(port, '127.0.0.1', () => {
       console.log(`TetherBench prototype: http://127.0.0.1:${port}`);
     });
-    // 优雅关闭：停止接受新连接，停止心跳扫荡定时器（由 'close' 事件清理）。
-    for (const signal of ['SIGINT', 'SIGTERM']) {
+    // 优雅关闭（契约不变式 8）：停止接受新连接，立即回收空闲 keep-alive 连接，
+    // 有界等待在途请求。server.close() 会等所有连接结束——慢速客户端（发一半
+    // 请求体就停顿）或从未发请求行的空闲 socket 会让它永不返回，故加 5s 上限。
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK']) {
       process.once(signal, () => {
+        const force = setTimeout(() => process.exit(1), 5_000);
+        force.unref();
         server.close(() => process.exit(0));
+        server.closeIdleConnections?.();
       });
     }
   }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import net from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import { createGatewayServer } from '../apps/gateway/server.mjs';
 
@@ -69,16 +70,66 @@ async function probe(baseUrl, path, { method = 'GET', body, raw, headers } = {})
       parsed = { __unparseable: true };
     }
   }
+  const shape = normalize(parsed, path, method);
   return {
     status: response.status,
     code: parsed?.error?.code ?? null,
     // 规范化：剥离随时间/随机性变化的字段，只比对语义。
-    shape: normalize(parsed, path, method),
+    shape,
+    // 逐字节比对仅在响应不含时间戳/随机会话 ID 时有意义（见 bytesComparable）。
+    raw: text,
+    contentLength: response.headers.get('content-length'),
     nosniff: response.headers.get('x-content-type-options'),
     referrer: response.headers.get('referrer-policy'),
     cspSelf: (response.headers.get('content-security-policy') ?? '').startsWith("default-src 'self'"),
     allow: response.headers.get('allow'),
   };
+}
+
+// 归一化后不含占位符的响应可以逐字节比对——JSON.parse 会吞掉尾随空白、
+// 编码差异等"解析后不可见"的分歧，故对确定性响应额外做字节级比较。
+function bytesComparable(shape) {
+  return !JSON.stringify(shape ?? null).includes('<timestamp>')
+    && !JSON.stringify(shape ?? null).includes('<session-id>');
+}
+
+// 原始套接字请求：fetch/undici 禁止重复头与畸形请求行，只有裸 socket 能发。
+function rawRequest(port, requestText) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => socket.write(requestText));
+    let data = '';
+    socket.setEncoding('latin1');
+    socket.on('data', (chunk) => { data += chunk; });
+    socket.on('end', () => resolve(data));
+    socket.on('error', reject);
+    setTimeout(() => { socket.destroy(); resolve(data); }, 4000);
+  });
+}
+
+function rawStatusAndBody(responseText) {
+  const status = Number((responseText.match(/^HTTP\/[\d.]+ (\d{3})/) ?? [])[1]);
+  const separator = responseText.indexOf('\r\n\r\n');
+  return { status, body: separator === -1 ? '' : responseText.slice(separator + 4) };
+}
+
+function truncate(text) {
+  return text.length > 300 ? `${text.slice(0, 300)}…(${text.length} bytes)` : text;
+}
+
+function portOf(baseUrl) {
+  return Number(new URL(baseUrl).port);
+}
+
+// 取真实（未归一化）响应体：probe() 会把会话 ID 归一化成占位符，
+// 但原始套接字测试需要真实 ID 才能拼出请求行。
+async function fetchJson(baseUrl, path, { method = 'GET', body } = {}) {
+  const response = await fetch(new URL(path, baseUrl), {
+    method,
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  return { status: response.status, value: text ? JSON.parse(text) : null };
 }
 
 // 归一化易变字段，使两个实现的响应可逐字节比较。
@@ -129,6 +180,52 @@ const CORPUS = [
   ['method-not-allowed', 'DELETE', '/api/v1/devices', {}],
   ['bad-percent-encoding', 'POST', '/api/v1/devices/%E0%A4%A/heartbeat', { body: {} }, { statusOnly: true }],
   ['oversize-name', 'POST', '/api/v1/devices', { body: { ...vectors.device, id: 'diff-big', name: 'x'.repeat(20_000) } }],
+
+  // --- 回归语料：以下每条都对应一个曾被差分测试漏掉的真实分歧 ---
+  // H3：错误媒体类型 + 超限界。校验顺序决定 415 还是 413。
+  ['wrong-ct-oversize', 'POST', '/api/v1/devices', {
+    raw: JSON.stringify({ ...vectors.device, id: 'diff-ct', name: 'x'.repeat(20_000) }),
+    headers: { 'Content-Type': 'text/plain' },
+  }],
+  // H4：设备名长度须按裁剪后的值校验（存储的就是裁剪后的值）。
+  ['name-pad-raw67-trim63', 'POST', '/api/v1/devices', { body: { id: 'diff-pad', name: `  ${'n'.repeat(63)}  `, capabilities: [] } }],
+  ['name-pad-raw65-trim1', 'POST', '/api/v1/devices', { body: { id: 'diff-pad2', name: `${' '.repeat(64)}A`, capabilities: [] } }],
+  ['name-spaces-64', 'POST', '/api/v1/devices', { body: { id: 'diff-pad3', name: ' '.repeat(64), capabilities: [] } }],
+  // M6：U+FEFF 属 JS trim 的空白集，但不属 Go strings.TrimSpace。
+  ['name-bom-wrap', 'POST', '/api/v1/devices', { body: { id: 'diff-bom', name: '﻿ab﻿', capabilities: [] } }],
+  ['name-nbsp-wrap', 'POST', '/api/v1/devices', { body: { id: 'diff-nbsp', name: ' ab ', capabilities: [] } }],
+  // M3(b)：合法十六进制但非法 UTF-8 的转义（与畸形十六进制不同，两者都到得了应用层）。
+  ['invalid-utf8-escape-fffe', 'DELETE', '/api/v1/devices/%FF%FE', {}],
+  ['invalid-utf8-escape-overlong', 'DELETE', '/api/v1/devices/%C0%80', {}],
+  ['invalid-utf8-escape-surrogate', 'DELETE', '/api/v1/devices/%ED%A0%80', {}],
+  ['valid-utf8-escape-cjk', 'DELETE', '/api/v1/devices/%E4%B8%AD', {}],
+  ['encoded-slash-segment', 'DELETE', '/api/v1/devices/a%2Fb', {}],
+  // M2：URL 点段规范化（RFC 3986）。方向是 fail-closed，但必须一致。
+  ['dot-segment-static', 'GET', '/./app.js', {}],
+  ['dot-segment-api', 'GET', '/./api/v1/health', {}],
+  ['dot-segment-mid', 'GET', '/api/v1/./health', {}],
+  ['double-slash-api', 'GET', '/api/v1//health', {}],
+  ['trailing-slash-static', 'GET', '/app.js/', {}],
+  // M1：Allow 只能列真正可用的方法。/api/v1/health 无 POST 路由，广告 POST 会让
+  // Allow 与实际 404/405 自相矛盾（Node 与 Go 曾一起错，差分因两边同错而漏过）。
+  ['put-health-allow', 'PUT', '/api/v1/health', {}],
+  ['post-health-not-advertised', 'POST', '/api/v1/health', {}],
+  ['put-devices-allow', 'PUT', '/api/v1/devices', {}],
+  ['get-device-path-allow', 'GET', '/api/v1/devices/some-id', {}],
+  // H1：超限体必须在所有端点返回 413，包括忽略请求体的那些；且不得零字节断链。
+  ['oversize-body-bodyless-heartbeat', 'POST', '/api/v1/devices/ghost/heartbeat', {
+    raw: 'x'.repeat(20_480),
+  }],
+  ['oversize-body-bodyless-delete', 'DELETE', '/api/v1/devices/ghost', {
+    raw: 'x'.repeat(20_480),
+  }],
+  ['oversize-body-unknown-path', 'POST', '/api/v1/nope', { raw: 'x'.repeat(20_480) }],
+  ['oversize-body-wrong-method', 'DELETE', '/api/v1/devices', { raw: 'x'.repeat(20_480) }],
+  // 字节级：确定性响应（无时间戳/会话 ID）逐字节比对，抓尾随换行等解析后不可见的分歧。
+  ['health-bytes', 'GET', '/api/v1/health', {}],
+  ['empty-device-list-bytes', 'GET', '/api/v1/devices', {}],
+  ['not-found-envelope-bytes', 'GET', '/api/v1/definitely-not-a-route', {}],
+  ['method-not-allowed-envelope-bytes', 'DELETE', '/api/v1/devices', {}],
 ];
 
 describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference self-check'})`, () => {
@@ -170,17 +267,31 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
       const expected = await probe(referenceUrl, path, { method, ...options });
       const actual = await probe(targetUrl, path, { method, ...options });
       // 契约允许多种合规实现时只比状态码；否则逐字段比对。
-      const diverged = flags?.statusOnly
-        ? expected.status !== actual.status
-        : expected.status !== actual.status
+      let diverged;
+      if (flags?.statusOnly) {
+        diverged = expected.status !== actual.status;
+      } else {
+        diverged = expected.status !== actual.status
           || expected.code !== actual.code
           || JSON.stringify(expected.shape) !== JSON.stringify(actual.shape)
           || expected.nosniff !== actual.nosniff
           || expected.referrer !== actual.referrer
           || expected.cspSelf !== actual.cspSelf
           || (expected.allow ?? null) !== (actual.allow ?? null);
+        // 确定性响应额外逐字节比对：JSON.parse 容忍尾随空白与编码差异，
+        // 字节级比较才能抓到（曾漏掉 Go 每个 JSON 响应多一个 \n）。
+        if (!diverged && bytesComparable(expected.shape)) {
+          diverged = expected.raw !== actual.raw;
+        }
+      }
       if (diverged) {
-        divergences.push({ case: name, method, path, reference: expected, target: actual });
+        divergences.push({
+          case: name,
+          method,
+          path,
+          reference: { ...expected, raw: truncate(expected.raw) },
+          target: { ...actual, raw: truncate(actual.raw) },
+        });
       }
     }
     assert.deepEqual(
@@ -216,5 +327,68 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     assert.equal(refHealth.shape.version, projectVersion);
     assert.equal(targetHealth.shape.version, refHealth.shape.version, 'version must come from VERSION in both');
     assert.equal(targetHealth.shape.state, 'prototype');
+  });
+
+  // 以下两项 fetch/undici 结构上无法表达，必须用原始套接字：
+  // - 重复 Origin 头（undici 禁止重复设置该头）
+  // - 服务器 panic/崩溃导致的零字节响应（fetch 抛异常而非给出状态码）
+
+  it('rejects a duplicated Origin header the same way (no fail-open)', async () => {
+    const good = new URL(referenceUrl).origin;
+    const request = [
+      'GET /api/v1/health HTTP/1.1',
+      `Host: 127.0.0.1:${portOf(referenceUrl)}`,
+      `Origin: ${good}`,
+      'Origin: https://evil.invalid',
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n');
+
+    const ref = rawStatusAndBody(await rawRequest(portOf(referenceUrl), request));
+    const target = rawStatusAndBody(await rawRequest(portOf(targetUrl), request.replace(`127.0.0.1:${portOf(referenceUrl)}`, `127.0.0.1:${portOf(targetUrl)}`)));
+
+    assert.equal(ref.status, 403, 'reference must fail closed on a duplicated Origin');
+    assert.equal(target.status, ref.status, `duplicate-Origin divergence: reference ${ref.status}, target ${target.status} (fail-open is a security defect)`);
+  });
+
+  it('answers a non-object exchange body on a live session with 400, not an empty response', async () => {
+    const results = {};
+    for (const [label, base] of [['reference', referenceUrl], ['target', targetUrl]]) {
+      const id = `diff-panic-${label}`;
+      await fetchJson(base, '/api/v1/devices', { method: 'POST', body: { ...vectors.device, id } });
+      const acquired = await fetchJson(base, `/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      assert.equal(acquired.status, 201, `${label}: setup must acquire a session`);
+      const sessionId = acquired.value.id;
+
+      // 会话存活 + 顶层非对象 JSON：未加保护的类型断言会在此 panic。
+      const body = '[1,2]';
+      const request = [
+        `POST /api/v1/sessions/${sessionId}/exchange HTTP/1.1`,
+        `Host: 127.0.0.1:${portOf(base)}`,
+        'Content-Type: application/json',
+        `Content-Length: ${Buffer.byteLength(body)}`,
+        'Connection: close',
+        '',
+        body,
+      ].join('\r\n');
+
+      const raw = await rawRequest(portOf(base), request);
+      const parsed = rawStatusAndBody(raw);
+      results[label] = { status: parsed.status, body: parsed.body.slice(0, 120), bytes: raw.length };
+
+      await fetchJson(base, `/api/v1/sessions/${sessionId}`, { method: 'DELETE' });
+      await fetchJson(base, `/api/v1/devices/${id}`, { method: 'DELETE' });
+    }
+
+    assert.equal(results.reference.status, 400, 'reference must answer 400 invalid_data');
+    assert.ok(results.reference.bytes > 0, 'reference must send a response');
+    assert.equal(
+      results.target.status,
+      results.reference.status,
+      `exchange non-object body divergence: reference ${results.reference.status} vs target ${results.target.status}; `
+      + `target sent ${results.target.bytes} byte(s) — zero bytes means a panic/aborted connection, not an error response`,
+    );
+    assert.ok(results.target.bytes > 0, 'target must send an error response, not an empty reply');
   });
 });

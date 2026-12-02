@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -96,6 +98,28 @@ type gateway struct {
 // utf16Len mirrors JavaScript's String.length (UTF-16 code units).
 func utf16Len(s string) int {
 	return len(utf16.Encode([]rune(s)))
+}
+
+// isJSTrimSpace reports whether r is in ECMAScript's WhiteSpace + LineTerminator
+// set. strings.TrimSpace cannot be used here: it follows the Unicode White_Space
+// property, which differs from JS in two places that matter for contract parity.
+// Go trims U+0085 (NEL), which JS does not; JS trims U+FEFF (BOM), which Go does
+// not. The BOM difference was measured as a real divergence: for a device name of
+// not. The BOM difference was measured as a real divergence: a device name of
+// "U+FEFF" + "ab" + "U+FEFF" stores "ab" in the reference but kept the BOM here.
+func isJSTrimSpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', 0xA0, 0xFEFF:
+		return true
+	case 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
+		return true
+	}
+	return r >= 0x2000 && r <= 0x200A
+}
+
+// trimJS mirrors JavaScript String.prototype.trim.
+func trimJS(s string) string {
+	return strings.TrimFunc(s, isJSTrimSpace)
 }
 
 // ---------- JSON response shapes ----------
@@ -178,19 +202,23 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	if err := enc.Encode(v); err != nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, `{"error":{"code":"internal_error","message":"Gateway request failed."}}`)
+		_, _ = fmt.Fprint(w, `{"error":{"code":"internal_error","message":"Gateway request failed."}}`)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	w.Write(buf.Bytes())
+	// Encoder.Encode 追加换行符，JSON.stringify 不追加：逐字节等价须去掉它。
+	_, _ = w.Write(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
 }
 
 // newSessionID returns a RFC 4122 v4 UUID from crypto/rand (mirrors randomUUID).
+//
+// 会话 ID 是能力凭证（持有即可 exchange/DELETE），不可预测性优先于可用性：
+// crypto/rand 失败时不降级到时间派生的可预测值，直接终止进程。
 func newSessionID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "s-" + strconv.FormatInt(time.Now().UnixNano(), 36) // ponytail: crypto/rand is fatal anyway; keeps server up
+		panic("crypto/rand unavailable: cannot mint unpredictable session ids")
 	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
@@ -199,21 +227,28 @@ func newSessionID() string {
 
 // ---------- request helpers ----------
 
-// readJSON mirrors Node readJson ordering: size cap -> content type -> empty -> parse.
+// readJSON mirrors Node readJson ordering for in-limit bodies:
+// size cap -> content type -> empty -> parse.
+//
+// 超限体不会走到这里：ServeHTTP 在路由前已按 Content-Length 拒绝（契约规定
+// 413 优先于 415）。此处的 LimitReader 仍保留，用于兜住 chunked（无
+// Content-Length，无法在路由前判定）的请求。
 func readJSON(r *http.Request) (any, *httpError) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil {
-		return nil, fail(400, "invalid_json", "Request body is not valid JSON.")
-	}
-	if len(body) > maxBodyBytes {
-		return nil, fail(413, "body_too_large", "Request body exceeds 16 KiB.")
-	}
+	// 媒体类型先判，与参考实现一致：无需读体即可判定，故对 chunked 超限 + 错误
+	// 媒体类型的请求也返回 415（而非 413），逐字节对齐 Node readJson。
 	ct := r.Header.Get("Content-Type")
 	if i := strings.IndexByte(ct, ';'); i >= 0 {
 		ct = ct[:i]
 	}
 	if strings.ToLower(strings.TrimSpace(ct)) != "application/json" {
 		return nil, fail(415, "unsupported_media_type", "Content-Type must be application/json.")
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil {
+		return nil, fail(400, "invalid_json", "Request body is not valid JSON.")
+	}
+	if len(body) > maxBodyBytes {
+		return nil, fail(413, "body_too_large", "Request body exceeds 16 KiB.")
 	}
 	if len(body) == 0 {
 		return nil, fail(400, "empty_body", "A JSON request body is required.")
@@ -226,9 +261,16 @@ func readJSON(r *http.Request) (any, *httpError) {
 }
 
 // decodeSegment mirrors decodeURIComponent, including the URIError -> 400 mapping.
+//
+// url.PathUnescape 只校验十六进制合法性，不校验 UTF-8；decodeURIComponent 对
+// 非法 UTF-8（%FF%FE、overlong %C0%80、代理 %ED%A0%80）会抛 URIError。补一次
+// utf8.ValidString 才能与参考实现等价。
+//
+// 注：畸形十六进制（如 %A）到不了这里——net/http 在 url.ParseRequestURI 阶段
+// 就以纯文本 400 拒绝，属契约已澄清的合规实现差异。
 func decodeSegment(raw string) (string, *httpError) {
 	s, err := url.PathUnescape(raw)
-	if err != nil {
+	if err != nil || !utf8.ValidString(s) {
 		return "", fail(400, "invalid_path", "Path encoding is invalid.")
 	}
 	return s, nil
@@ -251,8 +293,14 @@ func validateDevice(v any) (deviceInput, *httpError) {
 	if !reDeviceID.MatchString(id) {
 		return in, fail(400, "invalid_device_id", "Device ID has an invalid format.")
 	}
-	name, ok := obj["name"].(string)
-	if !ok || utf16Len(strings.TrimSpace(name)) < 1 || utf16Len(name) > maxNameLen {
+	// 长度按裁剪后的值校验：存储的就是裁剪后的值，用原始长度校验会与参考实现
+	// 分叉（"  "+63*'n' 原始 67 字符、裁剪后 63，参考实现接受）。
+	rawName, ok := obj["name"].(string)
+	if !ok {
+		return in, fail(400, "invalid_device_name", "Device name must contain 1 to 64 characters.")
+	}
+	name := trimJS(rawName)
+	if utf16Len(name) < 1 || utf16Len(name) > maxNameLen {
 		return in, fail(400, "invalid_device_name", "Device name must contain 1 to 64 characters.")
 	}
 	rawCaps, ok := obj["capabilities"].([]any)
@@ -283,8 +331,12 @@ func allowedMethodsFor(pathname string) []string {
 	if _, ok := staticFiles[pathname]; ok {
 		return []string{"GET"}
 	}
+	// Allow 只能列真正可用的方法：/api/v1/health 只有 GET 路由，广告 POST 会让
+	// Allow 与实际的 404 自相矛盾。
 	switch pathname {
-	case "/api/v1/health", "/api/v1/devices":
+	case "/api/v1/health":
+		return []string{"GET"}
+	case "/api/v1/devices":
 		return []string{"GET", "POST"}
 	}
 	switch {
@@ -330,8 +382,17 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	// 契约不变式 2：超限体在任何端点、路由之前一律 413，且不得断链。用声明的
+	// Content-Length 判定，无需读体。这让 413 优先于 readJSON 里的 415（媒体类型），
+	// 与参考实现逐字节一致。无 Content-Length（chunked）的请求落到 readJSON 的
+	// LimitReader 兜底。
+	if r.ContentLength > maxBodyBytes {
+		writeJSON(w, 413, errorEnvelope{Error: errorPayload{Code: "body_too_large", Message: "Request body exceeds 16 KiB."}})
+		return
+	}
 	// Spec invariant 1: bodies ignored by an endpoint must still be consumed
-	// (bounded) so the keep-alive connection stays reusable.
+	// (bounded) so the keep-alive connection stays reusable. Drain happens after
+	// the response is written, so it never delays the reply.
 	if r.Body != nil {
 		defer io.Copy(io.Discard, io.LimitReader(r.Body, maxBodyBytes+1))
 	}
@@ -340,15 +401,64 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// isSingleDotSegment / isDoubleDotSegment follow the URL Standard, which counts
+// the encoded form "%2e" as a dot (ASCII case-insensitive).
+func isSingleDotSegment(seg string) bool {
+	return seg == "." || strings.EqualFold(seg, "%2e")
+}
+
+func isDoubleDotSegment(seg string) bool {
+	return seg == ".." || strings.EqualFold(seg, ".%2e") ||
+		strings.EqualFold(seg, "%2e.") || strings.EqualFold(seg, "%2e%2e")
+}
+
+// normalizePath applies WHATWG dot-segment removal to an escaped path so that
+// "/./app.js" and "/api/v1/./health" route like the reference implementation,
+// which parses the request URL with new URL(). Empty segments are preserved, so
+// "/api/v1//health" still 404s exactly as the reference does.
+func normalizePath(p string) string {
+	// 快路径：绝大多数字符串不含点段，避免每次请求都 split/join。
+	if !strings.Contains(p, ".") {
+		return p
+	}
+	segments := strings.Split(p, "/")
+	out := make([]string, 0, len(segments))
+	for i, seg := range segments {
+		isLast := i == len(segments)-1
+		switch {
+		case isSingleDotSegment(seg):
+			if isLast {
+				out = append(out, "")
+			}
+		case isDoubleDotSegment(seg):
+			// WHATWG "shorten path": drop the last segment unless at root.
+			if len(out) > 1 {
+				out = out[:len(out)-1]
+			}
+			if isLast {
+				out = append(out, "")
+			}
+		default:
+			out = append(out, seg)
+		}
+	}
+	return strings.Join(out, "/")
+}
+
 func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 	if !slices.Contains(g.allowedHosts, r.Host) {
 		return fail(421, "invalid_host", "Use the loopback Gateway address.")
 	}
-	if origin := r.Header.Get("Origin"); origin != "" && !slices.Contains(g.allowedOrigins, origin) {
+	// Header.Get 只返回第一个 Origin：把恶意值放在第二个头即可绕过这道
+	// DNS-rebinding/CSRF 防线。参考实现读到的是逗号拼接串（必然不在允许集合，
+	// 403 fail-closed），这里用 Values+Join 逐字节对齐。
+	if origin := strings.Join(r.Header.Values("Origin"), ", "); origin != "" && !slices.Contains(g.allowedOrigins, origin) {
 		return fail(403, "origin_not_allowed", "Cross-origin requests are not allowed.")
 	}
 
-	pathname := r.URL.EscapedPath() // encoded form, like Node's new URL(...).pathname
+	// encoded form, like Node's new URL(...).pathname — but that constructor also
+	// performs dot-segment removal, which EscapedPath does not, so do it here.
+	pathname := normalizePath(r.URL.EscapedPath())
 	method := r.Method
 
 	if st, ok := staticFiles[pathname]; ok && method == "GET" {
@@ -391,18 +501,24 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 		if herr != nil {
 			return herr
 		}
+		// 快照后解锁再写：持锁跨 socket 写会让慢客户端（填满内核发送缓冲区后
+		// 阻塞 Write）拖住全局锁与心跳扫荡。public() 必须在锁内调用——它读
+		// lastSeen/sessionID，而扫荡会改这些字段。
 		g.mu.Lock()
-		defer g.mu.Unlock()
 		if _, exists := g.devices[in.id]; exists {
+			g.mu.Unlock()
 			return fail(409, "device_exists", "A device with this ID is already registered.")
 		}
 		if len(g.devices) >= maxDevices {
+			g.mu.Unlock()
 			return fail(429, "device_limit", "The prototype supports at most 64 devices.")
 		}
 		d := &device{id: in.id, name: in.name, capabilities: in.capabilities, lastSeen: time.Now()}
 		g.devices[d.id] = d
 		g.order = append(g.order, d.id)
-		writeJSON(w, 201, d.public())
+		pub := d.public()
+		g.mu.Unlock()
+		writeJSON(w, 201, pub)
 		return nil
 	}
 
@@ -412,13 +528,15 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 			return herr
 		}
 		g.mu.Lock()
-		defer g.mu.Unlock()
 		d := g.devices[id]
 		if d == nil {
+			g.mu.Unlock()
 			return fail(404, "device_not_found", "Device is not registered.")
 		}
 		d.lastSeen = time.Now()
-		writeJSON(w, 200, heartbeatResponse{ID: d.id, LastSeenAt: isoTime(d.lastSeen)})
+		resp := heartbeatResponse{ID: d.id, LastSeenAt: isoTime(d.lastSeen)}
+		g.mu.Unlock()
+		writeJSON(w, 200, resp) // 锁外写响应，见 POST /devices 的 M4 说明
 		return nil
 	}
 
@@ -428,14 +546,15 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 			return herr
 		}
 		g.mu.Lock()
-		defer g.mu.Unlock()
 		d := g.devices[id]
 		if d == nil {
+			g.mu.Unlock()
 			return fail(404, "device_not_found", "Device is not registered.")
 		}
 		releasedSession := d.sessionID != ""
 		g.removeDeviceLocked(id)
-		writeJSON(w, 200, disconnectResponse{Disconnected: true, ReleasedSession: releasedSession})
+		g.mu.Unlock()
+		writeJSON(w, 200, disconnectResponse{Disconnected: true, ReleasedSession: releasedSession}) // 锁外写，见 M4
 		return nil
 	}
 
@@ -445,18 +564,21 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 			return herr
 		}
 		g.mu.Lock()
-		defer g.mu.Unlock()
 		d := g.devices[id]
 		if d == nil {
+			g.mu.Unlock()
 			return fail(404, "device_not_found", "Device is not registered.")
 		}
 		if d.sessionID != "" {
+			g.mu.Unlock()
 			return fail(409, "session_busy", "Device already has an active session.")
 		}
 		s := &session{id: newSessionID(), deviceID: id, createdAt: isoTime(time.Now())}
 		d.sessionID = s.id
 		g.sessions[s.id] = s
-		writeJSON(w, 201, sessionResponse{ID: s.id, DeviceID: s.deviceID, CreatedAt: s.createdAt})
+		resp := sessionResponse{ID: s.id, DeviceID: s.deviceID, CreatedAt: s.createdAt}
+		g.mu.Unlock()
+		writeJSON(w, 201, resp) // 锁外写，见 M4
 		return nil
 	}
 
@@ -475,7 +597,14 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 		if herr != nil {
 			return herr
 		}
-		data, ok := body.(map[string]any)["data"].(string)
+		// 两级断言必须分别用 comma-ok：body.(map[string]any)["data"].(string) 只保护
+		// 第二级，body 顶层不是对象（数组/null/字符串/数字/布尔）时会 panic，客户端
+		// 收到零字节响应而非 400（违反不变式 6）。
+		obj, ok := body.(map[string]any)
+		if !ok {
+			return fail(400, "invalid_data", "Data must be a string.")
+		}
+		data, ok := obj["data"].(string)
 		if !ok {
 			return fail(400, "invalid_data", "Data must be a string.")
 		}
@@ -492,16 +621,17 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 			return herr
 		}
 		g.mu.Lock()
-		defer g.mu.Unlock()
 		s := g.sessions[id]
 		if s == nil {
+			g.mu.Unlock()
 			return fail(404, "session_not_found", "Session is not active.")
 		}
 		delete(g.sessions, id)
 		if d := g.devices[s.deviceID]; d != nil && d.sessionID == id {
 			d.sessionID = ""
 		}
-		writeJSON(w, 200, releaseResponse{Released: true, ID: id})
+		g.mu.Unlock()
+		writeJSON(w, 200, releaseResponse{Released: true, ID: id}) // 锁外写，见 M4
 		return nil
 	}
 
@@ -588,6 +718,10 @@ func main() {
 	srv := &http.Server{
 		Handler:           g,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		// 对齐参考实现的 keepAliveTimeout（5s）：空闲 keep-alive 连接须回收，
+		// 否则本地进程可无界占用连接（每条一个 goroutine + 读写缓冲）。
+		IdleTimeout: 5 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -607,16 +741,22 @@ func main() {
 		}
 	}()
 
-	// Graceful shutdown: stop accepting, bounded wait for in-flight requests.
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdownCtx)
-	}()
-
 	fmt.Printf("TetherBench prototype: http://127.0.0.1:%d\n", port)
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+
+	// Shutdown 的第一个动作是关闭 listener，Serve 随即返回 ErrServerClosed；
+	// 若在 Serve 返回处直接退出，Shutdown 对在途请求的有界排空就被丢弃（违反
+	// 不变式 8）。故 Serve 放到 goroutine，主流程等待 Shutdown 返回（net/http
+	// 文档明确要求），再回收 Serve 的错误。
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "Graceful shutdown failed: %v\n", err)
+	}
+	if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(os.Stderr, "Gateway stopped: %v\n", err)
 		os.Exit(1)
 	}
