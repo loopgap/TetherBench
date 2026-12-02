@@ -221,9 +221,9 @@ const CORPUS = [
   }],
   ['oversize-body-unknown-path', 'POST', '/api/v1/nope', { raw: 'x'.repeat(20_480) }],
   ['oversize-body-wrong-method', 'DELETE', '/api/v1/devices', { raw: 'x'.repeat(20_480) }],
-  // 字节级：确定性响应（无时间戳/会话 ID）逐字节比对，抓尾随换行等解析后不可见的分歧。
-  ['health-bytes', 'GET', '/api/v1/health', {}],
-  ['empty-device-list-bytes', 'GET', '/api/v1/devices', {}],
+  // 字节级：仅对**状态无关**的错误信封做逐字节比对，抓尾随换行等解析后不可见的
+  // 分歧。health / devices 列表的字节会随前面语料的注册结果而变（而注册成功率本身
+  // 正是被测分歧之一），故不做字节比对——那两个端点的形状比对由各自专项用例覆盖。
   ['not-found-envelope-bytes', 'GET', '/api/v1/definitely-not-a-route', {}],
   ['method-not-allowed-envelope-bytes', 'DELETE', '/api/v1/devices', {}],
 ];

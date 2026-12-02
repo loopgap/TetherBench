@@ -35,9 +35,9 @@ npm run cli -- watch                           # 实时打印设备/会话变化
 ## 架构状态
 
 - **已实现原型：**本机 HTTP API（Node 参考实现）、浏览器控制台、CLI 客户端、独立模拟探针进程（多探针与故障注入）、有界请求体、会话所有权、断线清理及三层测试（单元、黑盒一致性、差分等价、稳定性）。
-- **等价实现：**Go 版 Gateway（`gateway-go/`，零第三方依赖）通过全部一致性测试；Rust 版（`gateway-rs/`）开发中。两者用于 ADR 0001 的生产语言等价实验，基准工具在 `bench/`。
+- **等价实现：**Go 版（`gateway-go/`）与 Rust 版（`gateway-rs/`）Gateway 均零第三方依赖，都通过全部等价性门禁（一致性、差分、稳定性、CLI 自检）。三者用于 ADR 0001 的生产语言等价实验，基准工具在 `bench/`，实测数据见 [ADR 0001](docs/adr/0001-gateway-runtime.md)。
 - **已配置但未构建：**最小 C/C++ 混合 ESP-IDF Probe C5 工程；检查时本机没有 ESP-IDF。
-- **待决事项：**正式 Gateway 语言（等价实验数据已产出，待硬件后端接入路径验证后锁定）、探针传输与分帧、设备认证、调试后端、板级引脚和 OTA 启动链，以及 GUI 框架。
+- **待决事项：**正式 Gateway 语言的最终锁定（等价实验数据已产出，方向倾向 Rust，但待调试后端接入路径验证）、探针传输与分帧、设备认证、调试后端、板级引脚和 OTA 启动链，以及 GUI 框架。
 - **不作出的声明：**USB High-Speed、Wi-Fi 吞吐、SWD/JTAG、烧录、OTA、硬件恢复或任何实体设备支持。
 
 ## 目录
@@ -48,7 +48,7 @@ apps/console/       本地浏览器控制台
 apps/cli/           命令行客户端（health/devices/register/acquire/exchange/watch/selftest）
 apps/simulator/     独立模拟探针客户端（多探针、故障注入、有界时长）
 gateway-go/         Go 等价 Gateway（ADR 0001 实验，仅标准库）
-gateway-rs/         Rust 等价 Gateway（ADR 0001 实验，开发中）
+gateway-rs/         Rust 等价 Gateway（ADR 0001 实验，仅 std）
 bench/              实现无关的负载与等价对比基准
 contracts/          API 契约、一致性规范和测试向量
 firmware/probe-c5/  ESP-IDF C/C++ 最小工程配置
