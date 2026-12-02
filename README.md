@@ -20,21 +20,37 @@ npm run dev
 
 ## 架构状态
 
-- **已实现原型：**本机 HTTP API、浏览器控制台、独立模拟探针进程、有界请求体、会话所有权、断线清理及测试。
+- **已实现原型：**本机 HTTP API（Node 参考实现）、浏览器控制台、CLI 客户端、独立模拟探针进程（多探针与故障注入）、有界请求体、会话所有权、断线清理及三层测试（单元、黑盒一致性、差分等价、稳定性）。
+- **等价实现：**Go 版 Gateway（`gateway-go/`，零第三方依赖）通过全部一致性测试；Rust 版（`gateway-rs/`）开发中。两者用于 ADR 0001 的生产语言等价实验，基准工具在 `bench/`。
 - **已配置但未构建：**最小 C/C++ 混合 ESP-IDF Probe C5 工程；检查时本机没有 ESP-IDF。
-- **待决事项：**正式 Gateway 语言、探针传输与分帧、设备认证、调试后端、板级引脚和 OTA 启动链，以及 GUI 框架。
+- **待决事项：**正式 Gateway 语言（等价实验数据已产出，待硬件后端接入路径验证后锁定）、探针传输与分帧、设备认证、调试后端、板级引脚和 OTA 启动链，以及 GUI 框架。
 - **不作出的声明：**USB High-Speed、Wi-Fi 吞吐、SWD/JTAG、烧录、OTA、硬件恢复或任何实体设备支持。
 
 ## 目录
 
 ```text
-apps/gateway/       仅监听本机回环的 API 原型
+apps/gateway/       仅监听本机回环的 API 原型（Node 参考实现）
 apps/console/       本地浏览器控制台
-apps/simulator/     独立模拟探针客户端
-contracts/          原型 API 契约和请求限制
+apps/cli/           命令行客户端（health/devices/register/acquire/exchange/watch/selftest）
+apps/simulator/     独立模拟探针客户端（多探针、故障注入、有界时长）
+gateway-go/         Go 等价 Gateway（ADR 0001 实验，仅标准库）
+gateway-rs/         Rust 等价 Gateway（ADR 0001 实验，开发中）
+bench/              实现无关的负载与等价对比基准
+contracts/          API 契约、一致性规范和测试向量
 firmware/probe-c5/  ESP-IDF C/C++ 最小工程配置
-docs/               架构、决策、研究证据和路线图
-test/               API 与生命周期测试
+docs/               架构、决策、研究证据、任务看板和路线图
+test/               一致性、差分、稳定性与生命周期测试
 ```
 
-参见[总体架构](docs/architecture/overview.md)、[本机开发环境](docs/development/environment.md)、[上游研究](docs/upstream/research.md)和[路线图](docs/roadmap.md)。
+## 对任意实现跑测试
+
+一致性/差分/稳定性套件都是黑盒的，可指向任意实现：
+
+```bash
+npm run check                                    # Node 参考实现全套
+node apps/gateway/server.mjs &                   # 或启动 gateway-go / gateway-rs 的二进制
+TETHERBENCH_TARGET_URL=http://127.0.0.1:4175 node --test test/conformance.test.mjs
+node bench/compare.mjs                           # ADR 0001 等价对比（构建/内存/延迟/吞吐）
+```
+
+参见[总体架构](docs/architecture/overview.md)、[一致性契约](contracts/gateway-conformance.md)、[任务看板](docs/TASK_BOARD.md)、[本机开发环境](docs/development/environment.md)、[上游研究](docs/upstream/research.md)和[路线图](docs/roadmap.md)。
