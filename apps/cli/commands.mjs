@@ -8,7 +8,7 @@ import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import {
-  CliError, EXIT_OK, EXIT_USAGE,
+  CliError, EXIT_OK, EXIT_USAGE, EXIT_GATEWAY,
   gatewayExpect, gatewayRequest, emitText, pad, relativeSeen,
   validateDeviceId, validateDeviceName, validateCapabilities, validateExchangeData,
   MAX_DATA_BYTES,
@@ -139,6 +139,11 @@ export async function cmdHeartbeat(ctx, parsed) {
       emitText(ctx, `[${new Date().toISOString()}] heartbeat ok (lastSeenAt ${lastSeenAt})`);
     } else if (result.status === 0) {
       failures += 1;
+      if (sent === 0) {
+        // Gateway was never reachable: fail fast instead of retrying forever
+        // (a typo'd port should not look like a hung command).
+        throw new CliError(`Gateway unreachable at ${ctx.baseUrl} while heartbeating ${id}. Start it with: npm run dev`, EXIT_GATEWAY);
+      }
       process.stderr.write(`tetherbench: heartbeat failed (unreachable): ${result.error}\n`);
     } else {
       failures += 1;
@@ -292,7 +297,12 @@ export async function cmdWatch(ctx, parsed) {
         pollErrors += 1;
         process.stderr.write(`tetherbench: watch poll failed (${result.code ?? `HTTP ${result.status}`})\n`);
       } else {
+        if (polls === 1) {
+          // Never reachable: fail fast instead of printing errors forever.
+          throw new CliError(`Gateway unreachable at ${ctx.baseUrl}. Start it with: npm run dev`, EXIT_GATEWAY);
+        }
         pollErrors += 1;
+        process.stderr.write(`tetherbench: watch poll failed (unreachable): ${result.error}\n`);
       }
     }
     if (await sleep(ctx, intervalMs)) break;

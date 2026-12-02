@@ -71,20 +71,26 @@ Examples:
 `;
 
 // Global flags may appear anywhere in argv; extract them first and pass the
-// rest to the command parser (parseArgs handles both layers).
+// rest to the command parser (parseArgs handles both layers). --help/-h only
+// counts as the global help BEFORE the command name; after it, it stays in
+// rest so the command prints its own help.
 function extractGlobals(argv) {
   const rest = [];
   const globals = {};
+  let commandSeen = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--json') globals.json = true;
     else if (arg === '--version') globals.version = true;
-    else if (arg === '--help' || arg === '-h') globals.help = true;
+    else if ((arg === '--help' || arg === '-h') && !commandSeen) globals.help = true;
     else if (arg === '--url') { globals.url = requireValue(argv, ++i, '--url'); }
     else if (arg.startsWith('--url=')) globals.url = arg.slice(6);
     else if (arg === '--timeout') { globals.timeout = requireValue(argv, ++i, '--timeout'); }
     else if (arg.startsWith('--timeout=')) globals.timeout = arg.slice(10);
-    else rest.push(arg);
+    else {
+      if (!arg.startsWith('-')) commandSeen = true;
+      rest.push(arg);
+    }
   }
   return { globals, rest };
 }
