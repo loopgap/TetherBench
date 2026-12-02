@@ -68,4 +68,4 @@ TETHERBENCH_TARGET_URL=http://127.0.0.1:4175 node --test test/conformance.test.m
 node bench/compare.mjs                           # ADR 0001 等价对比（构建/内存/延迟/吞吐）
 ```
 
-参见[总体架构](docs/architecture/overview.md)、[一致性契约](contracts/gateway-conformance.md)、[任务看板](docs/TASK_BOARD.md)、[本机开发环境](docs/development/environment.md)、[上游研究](docs/upstream/research.md)和[路线图](docs/roadmap.md)。
+参见[总体架构](docs/architecture/overview.md)、[一致性契约](contracts/gateway-conformance.md)、[任务看板](docs/TASK_BOARD.md)、[端口分配约定](docs/ports.md)、[本机开发环境](docs/development/environment.md)、[上游研究](docs/upstream/research.md)和[路线图](docs/roadmap.md)。
