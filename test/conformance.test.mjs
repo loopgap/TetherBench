@@ -51,6 +51,31 @@ function uniqueId(prefix) {
   return `${prefix}-${randomUUID().slice(0, 8)}`;
 }
 
+// 裸套接字请求：fetch/undici 禁止重复头、畸形请求行、手动 Transfer-Encoding，
+// 且会在客户端就把 %2e 归一化掉——契约的帧规则只能用原始字节验证。
+// error 不 reject：畸形输入下服务端写完响应常紧跟 RST，已收到的响应字节仍有效；
+// 以 close 为终止事件（它晚于 data），避免尾部 RST 先到导致拿到空串。
+function rawSend(requestText, { timeoutMs = 5000 } = {}) {
+  const { port } = new URL(baseUrl);
+  return new Promise((resolve) => {
+    const socket = net.connect(Number(port), '127.0.0.1', () => socket.write(requestText));
+    let data = '';
+    socket.setEncoding('latin1');
+    socket.on('data', (chunk) => { data += chunk; });
+    socket.on('error', () => {});
+    socket.on('close', () => resolve(data));
+    setTimeout(() => { socket.destroy(); resolve(data); }, timeoutMs);
+  });
+}
+
+function rawHost() {
+  return `Host: 127.0.0.1:${new URL(baseUrl).port}`;
+}
+
+function firstStatus(text) {
+  return Number((text.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1] ?? 0);
+}
+
 async function registerDevice(device = vectors.device) {
   const result = await api('/api/v1/devices', { method: 'POST', body: device });
   assert.equal(result.status, 201, `register ${device.id} failed: ${JSON.stringify(result.body)}`);
@@ -483,5 +508,183 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     } finally {
       await cleanupDevice(id);
     }
+  });
+
+  // --- 请求帧与边界（契约"请求帧与畸形输入"一节）---
+  // 这些不变式只能用裸套接字验证：fetch/undici 会拒绝重复头、拒绝手动
+  // Transfer-Encoding，并且**在客户端就把 %2e 归一化掉**，服务端根本收不到编码形式。
+  // 每条断言都按契约允许的实现集合写，不假设某一种具体处置。
+
+  it('rejects a duplicated Host header instead of trusting the first', async () => {
+    // RFC 9112 §3.2：HTTP/1.1 必须恰好一个 Host。取首个放行会让
+    // "Host: 127.0.0.1:<port>" 后跟 "Host: evil.invalid" 绕过白名单（DNS-rebinding）。
+    const response = await rawSend([
+      'GET /api/v1/health HTTP/1.1',
+      rawHost(),
+      'Host: evil.invalid',
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    assert.ok(response.length > 0, 'must answer, not close with zero bytes');
+    assert.equal(firstStatus(response), 400, `duplicate Host must yield 400, got ${firstStatus(response)}`);
+  });
+
+  it('rejects an HTTP/1.1 request with no Host header', async () => {
+    // 400（传输层）而非 421：421 只表示"Host 存在但不在允许集合"。
+    const response = await rawSend('GET /api/v1/health HTTP/1.1\r\nConnection: close\r\n\r\n');
+    assert.ok(response.length > 0, 'must answer, not close with zero bytes');
+    assert.equal(firstStatus(response), 400, `missing Host must yield 400, got ${firstStatus(response)}`);
+  });
+
+  it('answers oversized headers with 431 and never with zero bytes', async () => {
+    // 2 MiB 超过所有实现的上限（Node llhttp ~16 KiB、Go ~1 MiB、Rust 32 KiB）。
+    // 零字节响应会让客户端无法区分"服务拒绝"与"服务崩溃"，违反不变式 6。
+    const response = await rawSend([
+      'GET /api/v1/health HTTP/1.1',
+      rawHost(),
+      `X-Big: ${'b'.repeat(2 * 1024 * 1024)}`,
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    assert.ok(response.length > 0, 'oversized header must produce a response, not a zero-byte close');
+    assert.equal(firstStatus(response), 431, `oversized header must yield 431, got ${firstStatus(response)}`);
+  });
+
+  it('does not send a response body for HEAD', async () => {
+    // HEAD 发体会帧错乱：客户端不为 HEAD 读体，多发的字节被当成下一响应开头。
+    // 无需攻击者——一个守规矩的 keep-alive 客户端管道化 HEAD+GET 即可触发。
+    const response = await rawSend([
+      'HEAD /api/v1/health HTTP/1.1',
+      rawHost(),
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    const separator = response.indexOf('\r\n\r\n');
+    assert.ok(separator > 0, `HEAD must produce a header block, got ${JSON.stringify(response.slice(0, 60))}`);
+    assert.equal(
+      response.slice(separator + 4),
+      '',
+      'HEAD response must carry no body — Content-Length may be present, the bytes must not be',
+    );
+  });
+
+  it('answers Expect: 100-continue so a compliant client cannot deadlock', async () => {
+    // 守规矩的客户端发完请求头后阻塞等 100 Continue 才发体；服务端若同时阻塞在
+    // 读体上，双方互等到超时。这是死锁，不只是"少发一个中间响应"。
+    const id = uniqueId('expect');
+    const payload = JSON.stringify({ ...vectors.device, id });
+    try {
+      const response = await rawSend([
+        'POST /api/v1/devices HTTP/1.1',
+        rawHost(),
+        'Content-Type: application/json',
+        `Content-Length: ${Buffer.byteLength(payload)}`,
+        'Expect: 100-continue',
+        'Connection: close',
+        '',
+        payload,
+      ].join('\r\n'));
+      assert.match(response, /^HTTP\/1\.1 100 /, 'must send a 100 Continue interim response first');
+      // 按状态行切分响应块，取最终响应（100 之后那一个）来判定，
+      // 不用 indexOf('201') 之类会误匹配 Date 头的脆弱定位。
+      const blocks = response.split(/(?=HTTP\/1\.[01] \d{3})/).filter(Boolean);
+      assert.ok(blocks.length >= 2, `expected an interim plus a final response, got ${blocks.length}`);
+      const final = blocks[blocks.length - 1];
+      assert.equal(firstStatus(final), 201, `registration over 100-continue must still succeed, got ${firstStatus(final)}`);
+      // 最终响应可能是 chunked（Node 对动态长度响应如此），体前会带 chunk 长度前缀，
+      // 故不能直接 JSON.parse 头部之后的全部字节——从第一个 '{' 起截取。
+      const bodyStart = final.indexOf('{', final.indexOf('\r\n\r\n'));
+      assert.ok(bodyStart > 0, 'final response must carry a JSON device object');
+      const created = JSON.parse(final.slice(bodyStart, final.lastIndexOf('}') + 1));
+      assert.equal(created.id, id, 'the registered device must be the one we sent');
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+
+  it('never frames a CL+TE request so that trailing bytes become a second request', async () => {
+    // 两种合规处置（契约"请求帧与畸形输入"）：400 fail-closed，或 TE 优先并丢弃 CL。
+    // 禁止的是按 CL 分帧而把 TE 的字节留在流里——那是请求走私。
+    // 可观测判据：首个状态必须是 4xx（对不存在设备的 POST 不可能成功），
+    // 绝不能是 200，也不能因帧错位而只丢掉尾随请求。
+    const response = await rawSend([
+      'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
+      rawHost(),
+      'Content-Length: 30',
+      'Transfer-Encoding: chunked',
+      'Connection: keep-alive',
+      '',
+      '0',
+      '',
+      `GET /api/v1/health HTTP/1.1\r\n${rawHost()}\r\nConnection: close\r\n\r\n`,
+    ].join('\r\n'));
+    assert.ok(response.length > 0, 'must answer, not close with zero bytes');
+    const first = firstStatus(response);
+    assert.ok(
+      first === 400 || first === 404,
+      `CL+TE must be handled by one conformant disposition (400 fail-closed, or TE-precedence `
+      + `yielding 404 for the unknown device); got ${first}. A 200 or a missing response means `
+      + `the body-trailing bytes were mis-framed — request smuggling.`,
+    );
+  });
+
+  it('rejects duplicate conflicting Content-Length values', async () => {
+    // RFC 9112 §6.3：两个不同的 Content-Length 必须拒绝，否则帧边界不唯一。
+    const response = await rawSend([
+      'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
+      rawHost(),
+      'Content-Length: 5',
+      'Content-Length: 60',
+      'Connection: close',
+      '',
+      'AAAAA',
+    ].join('\r\n'));
+    assert.ok(response.length > 0, 'must answer, not close with zero bytes');
+    assert.equal(firstStatus(response), 400, `conflicting Content-Length must yield 400, got ${firstStatus(response)}`);
+  });
+
+  it('rejects a duplicated Origin header rather than checking only the first', async () => {
+    // 只查首个 Origin 是 CSRF 绕过：恶意值放第二个头即可。
+    const response = await rawSend([
+      'GET /api/v1/health HTTP/1.1',
+      rawHost(),
+      `Origin: ${baseUrl}`,
+      'Origin: https://evil.invalid',
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    assert.ok(response.length > 0, 'must answer, not close with zero bytes');
+    assert.equal(firstStatus(response), 403, `duplicate Origin must fail closed with 403, got ${firstStatus(response)}`);
+  });
+
+  it('normalizes encoded dot segments (%2e) before routing', async () => {
+    // URL Standard 把 "%2e" 当点段（ASCII 大小写不敏感）。手写路由若用
+    // `!contains('.')` 快路径跳过归一化，编码点段会逃过去直接 404。
+    const health = await rawSend([
+      'GET /api/v1/%2e/health HTTP/1.1',
+      rawHost(),
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    assert.equal(
+      firstStatus(health),
+      200,
+      '/api/v1/%2e/health must route like /api/v1/health (200), got '
+      + `${firstStatus(health)} — the encoded dot segment was not normalized`,
+    );
+    // 大写编码形式同样必须归一化。
+    const upper = await rawSend([
+      'GET /api/v1/%2E/health HTTP/1.1',
+      rawHost(),
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    assert.equal(firstStatus(upper), 200, 'uppercase %2E must normalize the same way');
   });
 });

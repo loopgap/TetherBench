@@ -382,6 +382,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	// Host/Origin 边界检查先于体积检查（契约"校验优先级"第 2、3 步在第 4 步之前）：
+	// 来自不允许的 Origin/Host 的请求，连它的请求体大小都不该被检视。放在 413 之后
+	// 会让"既超限又跨源"的请求返回 413 而非 403/421，与参考实现分歧。
+	if herr := g.boundary(r); herr != nil {
+		writeJSON(w, herr.status, errorEnvelope{Error: errorPayload{Code: herr.code, Message: herr.message}})
+		return
+	}
 	// 契约不变式 2：超限体在任何端点、路由之前一律 413，且不得断链。用声明的
 	// Content-Length 判定，无需读体。这让 413 优先于 readJSON 里的 415（媒体类型），
 	// 与参考实现逐字节一致。无 Content-Length（chunked）的请求落到 readJSON 的
@@ -418,7 +425,10 @@ func isDoubleDotSegment(seg string) bool {
 // "/api/v1//health" still 404s exactly as the reference does.
 func normalizePath(p string) string {
 	// 快路径：绝大多数字符串不含点段，避免每次请求都 split/join。
-	if !strings.Contains(p, ".") {
+	// 必须同时看编码形式 "%2e"（ASCII 大小写不敏感）：URL Standard 把它当作点段，
+	// 而它不含字面 '.'，故只判 Contains(".") 会让 "/api/v1/%2e/health" 逃过归一化
+	// 直接 404，与用 new URL() 解析的参考实现分歧。
+	if !strings.Contains(p, ".") && !strings.Contains(strings.ToLower(p), "%2e") {
 		return p
 	}
 	segments := strings.Split(p, "/")
@@ -445,7 +455,10 @@ func normalizePath(p string) string {
 	return strings.Join(out, "/")
 }
 
-func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
+// boundary 执行 Host/Origin 白名单检查（契约"校验优先级"第 2、3 步）。
+// 由 ServeHTTP 在体积检查之前调用，故跨源/错 Host 的请求连体大小都不被检视。
+// 重复 Host 与缺失 Host 由 net/http 在到达此处之前按 RFC 9112 §3.2 拒绝（400）。
+func (g *gateway) boundary(r *http.Request) *httpError {
 	if !slices.Contains(g.allowedHosts, r.Host) {
 		return fail(421, "invalid_host", "Use the loopback Gateway address.")
 	}
@@ -455,7 +468,10 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 	if origin := strings.Join(r.Header.Values("Origin"), ", "); origin != "" && !slices.Contains(g.allowedOrigins, origin) {
 		return fail(403, "origin_not_allowed", "Cross-origin requests are not allowed.")
 	}
+	return nil
+}
 
+func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 	// encoded form, like Node's new URL(...).pathname — but that constructor also
 	// performs dot-segment removal, which EscapedPath does not, so do it here.
 	pathname := normalizePath(r.URL.EscapedPath())

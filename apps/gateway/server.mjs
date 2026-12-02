@@ -33,6 +33,16 @@ function fail(status, code, message) {
   throw new HttpError(status, code, message);
 }
 
+// request.headers 把重复头折叠成首值（host）或逗号串（多数头），无法据此计数。
+// rawHeaders 是 [名, 值, 名, 值, ...] 的扁平数组，是拿到真实头个数的唯一途径。
+function countHeader(request, name) {
+  let count = 0;
+  for (let i = 0; i < request.rawHeaders.length; i += 2) {
+    if (request.rawHeaders[i].toLowerCase() === name) count += 1;
+  }
+  return count;
+}
+
 async function readJson(request) {
   // 先校验媒体类型，避免为注定 415 的请求缓冲最多 16 KiB。
   if (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
@@ -111,8 +121,32 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     return true;
   }
 
+  // close() 之后 server.address() 返回 null，`?.port` 会得到 undefined，于是白名单
+  // 变成 {"127.0.0.1:undefined", ...}，所有请求静默 421 且不留日志。当前不可达
+  // （Node 在 close() 后不再派发新请求，且 port 在任何 await 之前同步读取），但一次
+  // 把读取下移到 await 之后的重构就会把它变成无日志的全站 421。故在 listening 时
+  // 固化端口，并在使用点对 null 显式 fail closed。
+  let boundPort = null;
+
   async function handle(request, response) {
-    const port = server.address()?.port;
+    if (boundPort === null) {
+      console.error('Gateway received a request before the listening port was known.');
+      json(response, 500, { error: { code: 'internal_error', message: 'Gateway request failed.' } });
+      return;
+    }
+    const port = boundPort;
+
+    // RFC 9112 §3.2 的 MUST：HTTP/1.1 必须恰好一个 Host 头。request.headers.host 只取
+    // 首个，于是 "Host: 127.0.0.1:<port>" 后跟 "Host: evil.invalid" 能通过下面的白名单，
+    // 把 DNS-rebinding 防线整个绕掉。必须在白名单之前按原始头计数拒绝。
+    // 400（传输层拒绝）而非 421：421 只表示"Host 存在但不在允许集合"。
+    // 缺失 Host 的 HTTP/1.1 请求由 llhttp 在到达这里之前就 400 拒绝，故只需查重复。
+    if (countHeader(request, 'host') > 1) {
+      response.writeHead(400, { Connection: 'close' });
+      response.end();
+      return;
+    }
+
     const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
     if (!allowedHosts.has(request.headers.host)) {
       json(response, 421, { error: { code: 'invalid_host', message: 'Use the loopback Gateway address.' } });
@@ -269,6 +303,35 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       console.error(error);
       json(response, 500, { error: { code: 'internal_error', message: 'Gateway request failed.' } });
     });
+  });
+
+  // llhttp 在解析请求行/头部阶段失败时不会进入上面的 handler，而是触发 clientError。
+  // Node 的默认处置是 destroy(socket)——客户端收到零字节，无法区分"服务拒绝"与
+  // "服务崩溃"（违反契约不变式 6）。这里改为写出状态行再半关闭。
+  //
+  // 必须 end 而非 destroy：客户端此时可能仍在灌入超大头部，若关闭时接收缓冲仍有
+  // 未读字节，内核会发 RST，而 RST 会丢弃发送缓冲里刚写好的 431。resume() 读空
+  // 残留字节避免这一点；5 秒兜底防止对端永不关闭时挂住句柄。
+  server.once('listening', () => { boundPort = server.address()?.port ?? null; });
+
+  // 一个连接可能触发多次 clientError（llhttp 逐行解析，超限后继续解析下一行又报错）。
+  // 只有第一次能写响应；第二次 socket 已不可写，此时 destroy 会发 RST，把刚写好的
+  // 431 从发送缓冲里丢掉——客户端于是收到零字节。故对已响应过的 socket 直接返回。
+  const answered = new WeakSet();
+  server.on('clientError', (error, socket) => {
+    if (socket.destroyed || answered.has(socket)) return;
+    if (!socket.writable) {
+      // 从未写过响应且已不可写：对端已关，无法送达，只能回收句柄。
+      socket.destroy();
+      return;
+    }
+    answered.add(socket);
+    const status = error?.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400;
+    const reason = status === 431 ? 'Request Header Fields Too Large' : 'Bad Request';
+    socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
+    socket.resume();
+    const guard = setTimeout(() => socket.destroy(), 5_000);
+    socket.once('close', () => clearTimeout(guard));
   });
 
   const timer = setInterval(() => {

@@ -222,10 +222,12 @@ jobs:
       - name: Build (release, MSVC via vcvars wrapper)
         # Git Bash's GNU link.exe shadows the MSVC linker, so build inside the
         # vcvars wrapper. cmd shell: the wrapper is a batch file; `.\` prefix is
-        # required for cmd to resolve it from the working directory. If the
-        # wrapper's hardcoded VS path misses on the runner image, `call` fails
-        # non-fatally and cargo falls back to rustc's own MSVC detection (no
-        # GNU link.exe on PATH under cmd).
+        # required for cmd to resolve it from the working directory. The wrapper
+        # locates vcvars64.bat via vswhere first (this runner ships VS 2022,
+        # which vswhere reports), falling back to a hardcoded path, then to bare
+        # cargo. If all miss, `call` on a missing batch file is non-fatal and
+        # cargo falls back to rustc's own MSVC detection (no GNU link.exe on
+        # PATH under cmd) — so the build still succeeds on the runner image.
         shell: cmd
         run: .\cargo-vcvars.bat build --release
       - name: Conformance suite against the Rust gateway

@@ -71,74 +71,98 @@ impl<'a> P<'a> {
     }
 
     fn value(&mut self) -> Result<Json, ()> {
+        // 深度限制在这里判，容器分支各自把 body 委托给 object()/array()：
+        // 那两个函数负责 depth+1 与 -1，递减点唯一，故 value() 的 8 条返回路径
+        // 不可能漏掉递减。
         if self.depth >= MAX_DEPTH {
             return Err(());
         }
         match *self.b.get(self.i).ok_or(())? {
-            b'{' => {
-                self.i += 1;
-                self.depth += 1;
-                let mut obj: Vec<(String, Json)> = Vec::new();
-                self.ws();
-                if self.b.get(self.i) == Some(&b'}') {
-                    self.i += 1;
-                    return Ok(Json::Obj(obj));
-                }
-                loop {
-                    self.ws();
-                    let k = self.string()?;
-                    self.ws();
-                    if self.b.get(self.i) != Some(&b':') {
-                        return Err(());
-                    }
-                    self.i += 1;
-                    self.ws();
-                    let v = self.value()?;
-                    // 与 JSON.parse 一致：重复键后者覆盖前者。
-                    if let Some(pos) = obj.iter().position(|(ek, _)| *ek == k) {
-                        obj[pos].1 = v;
-                    } else {
-                        obj.push((k, v));
-                    }
-                    self.ws();
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b'}') => {
-                            self.i += 1;
-                            return Ok(Json::Obj(obj));
-                        }
-                        _ => return Err(()),
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                self.depth += 1;
-                let mut arr = Vec::new();
-                self.ws();
-                if self.b.get(self.i) == Some(&b']') {
-                    self.i += 1;
-                    return Ok(Json::Arr(arr));
-                }
-                loop {
-                    self.ws();
-                    arr.push(self.value()?);
-                    self.ws();
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b']') => {
-                            self.i += 1;
-                            return Ok(Json::Arr(arr));
-                        }
-                        _ => return Err(()),
-                    }
-                }
-            }
+            b'{' => self.object(),
+            b'[' => self.array(),
             b'"' => self.string().map(Json::Str),
             b't' => self.eat(b"true").map(|_| Json::Bool(true)),
             b'f' => self.eat(b"false").map(|_| Json::Bool(false)),
             b'n' => self.eat(b"null").map(|_| Json::Null),
             _ => self.number(),
+        }
+    }
+
+    /// 解析对象。曾有的缺陷是 depth 只增不减，于是它成了"文档中容器的累计总数"
+    /// 而非嵌套深度：一个只有 2 层嵌套、但含 64 个空数组的扁平 JSON 被误拒，
+    /// 而 V8 的 JSON.parse 对同样输入正常返回（实测 V8 到 100000 层都不拒）。
+    /// 这里用进入 +1 / 返回前 -1 的对称结构，让 depth 名副其实。
+    fn object(&mut self) -> Result<Json, ()> {
+        self.i += 1;
+        self.depth += 1;
+        let result = self.object_body();
+        self.depth -= 1;
+        result
+    }
+
+    fn object_body(&mut self) -> Result<Json, ()> {
+        let mut obj: Vec<(String, Json)> = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Ok(Json::Obj(obj));
+        }
+        loop {
+            self.ws();
+            let k = self.string()?;
+            self.ws();
+            if self.b.get(self.i) != Some(&b':') {
+                return Err(());
+            }
+            self.i += 1;
+            self.ws();
+            let v = self.value()?;
+            // 与 JSON.parse 一致：重复键后者覆盖前者。
+            if let Some(pos) = obj.iter().position(|(ek, _)| *ek == k) {
+                obj[pos].1 = v;
+            } else {
+                obj.push((k, v));
+            }
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(Json::Obj(obj));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    /// 解析数组，与 object() 同构：depth 在进入时 +1、返回前 -1。
+    fn array(&mut self) -> Result<Json, ()> {
+        self.i += 1;
+        self.depth += 1;
+        let result = self.array_body();
+        self.depth -= 1;
+        result
+    }
+
+    fn array_body(&mut self) -> Result<Json, ()> {
+        let mut arr = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Ok(Json::Arr(arr));
+        }
+        loop {
+            self.ws();
+            arr.push(self.value()?);
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(Json::Arr(arr));
+                }
+                _ => return Err(()),
+            }
         }
     }
 
@@ -185,7 +209,11 @@ impl<'a> P<'a> {
             let c = *self.b.get(self.i).ok_or(())?;
             self.i += 1;
             match c {
-                b'"' => return String::from_utf8(out).map_err(|_| ()),
+                // 有损解码，与 Node 的 Buffer.toString('utf8') 一致：字符串内的非法
+                // UTF-8 字节按序替换为 U+FFFD 后继续解析，而不是整体拒绝。Go 的
+                // encoding/json 同样接受并替换。三者曾在此分歧（Rust 400 / Node+Go 201），
+                // 按"2 对 1 向参考实现看齐"裁决修 Rust。
+                b'"' => return Ok(String::from_utf8_lossy(&out).into_owned()),
                 b'\\' => {
                     let e = *self.b.get(self.i).ok_or(())?;
                     self.i += 1;

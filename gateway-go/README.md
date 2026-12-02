@@ -38,9 +38,12 @@ TETHERBENCH_TARGET_URL='http://127.0.0.1:4175' node --test test/conformance.test
 
 ## Measured result (2026-12-02, Windows 11, Go 1.27.3, amd64)
 
-- Conformance: **pass 20 / fail 0** (heartbeat-timing test self-skips for
+- Conformance: **pass 29 / fail 0** (heartbeat-timing test self-skips for
   external targets, per the test itself; the 15 s sweep was verified manually —
-  a silent device and its session are removed together).
+  a silent device and its session are removed together). Suite grew from 20 to
+  29 in the 2026-12-03 framing/boundary round; the build figures below are from
+  the earlier 2026-12-02 run and use different flags, so they are not directly
+  comparable to `bench/compare.mjs` output.
 - Build wall-clock: ~10.7 s cold (empty build cache), ~0.65 s warm.
 - Binary size: 7,092,736 bytes (`-trimpath -ldflags "-s -w"`).
 - Peak working set during the full conformance run: ~19.7 MB.

@@ -94,14 +94,20 @@ function bytesComparable(shape) {
 }
 
 // 原始套接字请求：fetch/undici 禁止重复头与畸形请求行，只有裸 socket 能发。
+// error 时 resolve 已收到的数据而非 reject：畸形输入下服务端常在写完响应后紧跟
+// RST（对端还在灌超大头部时尤其如此），此时响应字节是完整有效的，测试要判定的
+// 正是"有没有状态行"，一个尾部 RST 不该让用例失败。
 function rawRequest(port, requestText) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     const socket = net.connect(port, '127.0.0.1', () => socket.write(requestText));
     let data = '';
     socket.setEncoding('latin1');
     socket.on('data', (chunk) => { data += chunk; });
-    socket.on('end', () => resolve(data));
-    socket.on('error', reject);
+    // error 必须有监听器（否则 Node 抛出未捕获异常），但不在其上 resolve：
+    // 畸形输入下服务端写完响应后常紧跟 RST，而 RST 可能先于响应数据到达。
+    // 以 close 为终止事件——它在 end/error 之后触发，此时字节已收齐。
+    socket.on('error', () => {});
+    socket.on('close', () => resolve(data));
     setTimeout(() => { socket.destroy(); resolve(data); }, 4000);
   });
 }
@@ -226,6 +232,19 @@ const CORPUS = [
   // 正是被测分歧之一），故不做字节比对——那两个端点的形状比对由各自专项用例覆盖。
   ['not-found-envelope-bytes', 'GET', '/api/v1/definitely-not-a-route', {}],
   ['method-not-allowed-envelope-bytes', 'DELETE', '/api/v1/devices', {}],
+
+  // --- 回归语料：JSON 解析边界（见契约"JSON 解析的边界语义"）---
+  // M1：扁平但含 64 个空数组的 JSON（累计容器数 66，嵌套深度仅 2）。曾有的 Rust
+  // 缺陷把深度计数器实现成"只增不减"，于是它数的是累计容器总数——这条会被误判
+  // invalid_json，而 Node/Go 正常 201。修复后三者一致 201。
+  ['json-flat-64-containers', 'POST', '/api/v1/devices', {
+    raw: `{"id":"diff-flat","name":"n","capabilities":["swd"],"pad":[${'[],'.repeat(63)}[]]}`,
+  }],
+  // M3：孤立代理项 \ud800。三实现都 201，但回显的 name 字节不同（Node 保留为
+  // "\ud800" 转义，Go/Rust 替换为 U+FFFD）——契约判为合规差异，故 statusOnly。
+  ['json-lone-surrogate', 'POST', '/api/v1/devices', {
+    raw: '{"id":"diff-surr","name":"\\ud800x","capabilities":[]}',
+  }, { statusOnly: true }],
 ];
 
 describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference self-check'})`, () => {
@@ -344,23 +363,333 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
   // - 重复 Origin 头（undici 禁止重复设置该头）
   // - 服务器 panic/崩溃导致的零字节响应（fetch 抛异常而非给出状态码）
 
+  // 裸套接字用例统一按 base 构造请求：绝不能用字符串 replace 把一个 base 的请求
+  // 改写到另一个 base——replace 只替换首个匹配（Host 行），Origin 头会残留参考端口，
+  // 于是两边都因"Origin 非法"而 403，假通过（这个假阴性曾让 H2 逃逸整轮审查）。
+  const rawRequestFor = (baseUrl, build) => {
+    const port = portOf(baseUrl);
+    const origin = new URL(baseUrl).origin;
+    return build({ port, origin }).join('\r\n');
+  };
+
   it('rejects a duplicated Origin header the same way (no fail-open)', async () => {
-    const good = new URL(referenceUrl).origin;
-    const request = [
+    // 恶意 Origin 放第二个头：只查第一个的实现会 fail-open 放行（CSRF 绕过）。
+    const build = ({ port, origin }) => [
       'GET /api/v1/health HTTP/1.1',
-      `Host: 127.0.0.1:${portOf(referenceUrl)}`,
-      `Origin: ${good}`,
+      `Host: 127.0.0.1:${port}`,
+      `Origin: ${origin}`,
       'Origin: https://evil.invalid',
       'Connection: close',
       '',
       '',
-    ].join('\r\n');
+    ];
 
-    const ref = rawStatusAndBody(await rawRequest(portOf(referenceUrl), request));
-    const target = rawStatusAndBody(await rawRequest(portOf(targetUrl), request.replace(`127.0.0.1:${portOf(referenceUrl)}`, `127.0.0.1:${portOf(targetUrl)}`)));
+    const ref = rawStatusAndBody(await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build)));
+    const target = rawStatusAndBody(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build)));
 
     assert.equal(ref.status, 403, 'reference must fail closed on a duplicated Origin');
     assert.equal(target.status, ref.status, `duplicate-Origin divergence: reference ${ref.status}, target ${target.status} (fail-open is a security defect)`);
+  });
+
+  it('rejects a duplicated Host header the same way (no DNS-rebinding bypass)', async () => {
+    // RFC 9112 §3.2：HTTP/1.1 必须恰好一个 Host。取首个放行会让
+    // "Host: 127.0.0.1:<port>" + "Host: evil.invalid" 绕过白名单。
+    const build = ({ port }) => [
+      'GET /api/v1/health HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'Host: evil.invalid',
+      'Connection: close',
+      '',
+      '',
+    ];
+    const ref = rawStatusAndBody(await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build)));
+    const target = rawStatusAndBody(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build)));
+    assert.equal(ref.status, 400, 'reference must reject a duplicated Host with 400');
+    assert.equal(target.status, ref.status, `duplicate-Host divergence: reference ${ref.status}, target ${target.status} (accepting the first Host is a DNS-rebinding bypass)`);
+  });
+
+  it('never smuggles a second request hidden after a CL+TE body', async () => {
+    // 契约"请求帧与畸形输入"：CL 与 TE 并存有两种合规处置，二者帧边界都唯一确定：
+    //   (a) 400 fail-closed（Node llhttp）→ 只发一个响应，连接关闭；
+    //   (b) TE 优先并丢弃 CL（Go net/http，RFC 9112 §6.3）→ chunked 体正确读空，
+    //       尾随的 GET 是合法的 keep-alive 第二请求，得到 [404, 200]。
+    // 禁止的是第三种：按 CL 分帧而让 TE 的字节留在流里（Rust 曾有此缺陷）。其可观测
+    // 特征是 CL=30 会吞掉 chunked 终止符之后的 25 字节——恰好是尾随 GET 请求行的
+    // 开头，于是只剩一个 404，第二个请求的残片被当成畸形请求丢弃。
+    const build = ({ port }) => [
+      'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'Content-Length: 30',
+      'Transfer-Encoding: chunked',
+      'Connection: keep-alive',
+      '',
+      '0',
+      '',
+      `GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
+    ];
+    const seq = (text) => [...text.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((m) => m[1]);
+
+    const ref = seq(await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build)));
+    const target = seq(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build)));
+
+    const CONFORMANT = [['400'], ['404', '200']];
+    const conforms = (s) => CONFORMANT.some((c) => c.length === s.length && c.every((v, i) => v === s[i]));
+    assert.ok(conforms(ref), `reference must be conformant, got [${ref}]`);
+    assert.ok(
+      conforms(target),
+      `CL+TE framing defect: target produced [${target}], but the only conformant sequences are `
+      + `[400] (fail-closed) or [404, 200] (TE-precedence with the trailing GET framed as a `
+      + `separate keep-alive request). Anything else means the body-trailing bytes were `
+      + `mis-framed — request smuggling.`,
+    );
+  });
+
+  it('answers oversized headers with a status line, never zero bytes', async () => {
+    // 2 MiB 头部超过所有实现的上限。不变式 6：必须回 431，绝不能零字节/RST 丢响应
+    // ——零字节让客户端无法区分"服务拒绝"与"服务崩溃"。
+    const build = ({ port }) => [
+      `GET /api/v1/health HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      `X-Big: ${'b'.repeat(2 * 1024 * 1024)}`,
+      'Connection: close',
+      '',
+      '',
+    ];
+    const refRaw = await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build));
+    const targetRaw = await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build));
+    const status = (text) => Number((text.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1]);
+    // 两端都必须回 431 且非零字节。此前这里豁免了 Node（"llhttp 在客户端仍灌入超大
+    // 头部时可能 RST 丢响应"）——那个豁免写于 Node 的 clientError handler 修复之前。
+    // 修复后 Node 稳定返回 431（半关闭 + 排空避免 RST），豁免已无必要；保留它会让
+    // Node 侧的 clientError 回归（例如重复 clientError 又走了 destroy 分支）逃过门禁。
+    assert.equal(status(refRaw), 431, `reference oversized header must yield 431, got ${status(refRaw)} (${refRaw.length} bytes) — zero bytes means the response was lost to an RST`);
+    assert.equal(status(targetRaw), 431, `target oversized header must yield 431, got ${status(targetRaw)} (${targetRaw.length} bytes) — zero bytes means the response was lost to an RST`);
+    assert.ok(refRaw.length > 0 && targetRaw.length > 0, 'both sides must send the 431, not close with zero bytes');
+  });
+
+  it('does not send a body for a HEAD request', async () => {
+    // HEAD 发体会帧错乱：客户端不为 HEAD 读体，多发的字节被当成下一响应开头。
+    // 无需攻击者，一个守规矩的 keep-alive 客户端管道化 HEAD+GET 即可触发。
+    const build = ({ port }) => [
+      `HEAD /api/v1/health HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      'Connection: keep-alive',
+      '',
+      `GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
+    ];
+    const ref = await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build));
+    const target = await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build));
+    const seq = (text) => [...text.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((m) => m[1]);
+    assert.deepEqual(seq(target), seq(ref), `HEAD framing divergence: reference [${seq(ref)}] vs target [${seq(target)}]`);
+    assert.deepEqual(seq(target), ['405', '200'], 'HEAD then GET must yield 405 then 200');
+    // 上面的状态序列断言**不足以**证明 HEAD 没发体：体 JSON 里不含 "HTTP/1.x ddd"，
+    // 所以一个对 HEAD 发体的实现照样产出 ['405','200'] —— 这是曾存在的假阴性，
+    // 用一个故意发 74 字节体的假服务器验证过（当前断言放行，下面的字节断言拦住）。
+    // 真正的判据：第一个响应头结束（\r\n\r\n）之后，必须**立刻**是第二个响应的状态行，
+    // 中间任何游离字节都是 HEAD 泄漏的体。
+    for (const [label, text] of [['reference', ref], ['target', target]]) {
+      const headerEnd = text.indexOf('\r\n\r\n');
+      assert.ok(headerEnd > 0, `${label}: HEAD response must have a header block`);
+      const stray = text.indexOf('HTTP/1.', headerEnd + 4) - (headerEnd + 4);
+      assert.equal(
+        stray,
+        0,
+        `${label}: HEAD response leaked ${stray} body byte(s) before the next response — `
+        + 'a conformant keep-alive client would not read them and would mis-frame the stream',
+      );
+    }
+  });
+
+  it('stays conformant on obs-fold headers and chunked bodies (both dispositions allowed)', async () => {
+    // 这两项契约允许多种合规处置，故不比对彼此一致，只断言各自落在允许集合内
+    // 且绝不返回零字节（零字节 = 帧边界丢失，是不变式 6 的违反）。
+
+    // obs-fold：(a) 400 拒绝（Node llhttp、Rust）；(b) 折行替换为空格后接受（Go，200）。
+    // 禁止的是静默丢弃折行字节——那会让后续请求的边界错位。
+    const foldBuild = ({ port }) => [
+      'GET /api/v1/health HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'X-Fold: a',
+      '\tb',
+      'Connection: close',
+      '',
+      '',
+    ];
+    // chunked 请求体：(a) 解码并接受（Node/Go，201）；(b) 501 not_implemented（Rust）。
+    // 本产品无任何客户端使用 chunked（CLI/模拟器/控制台都用 fetch 发定长 JSON）。
+    const payload = JSON.stringify({ ...vectors.device, id: 'diff-chunked' });
+    const half = Math.floor(payload.length / 2);
+    const chunk = (s) => `${s.length.toString(16)}\r\n${s}\r\n`;
+    const chunkedBuild = ({ port }) => [
+      'POST /api/v1/devices HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'Content-Type: application/json',
+      'Transfer-Encoding: chunked',
+      'Connection: close',
+      '',
+      // join 只在元素之间插 CRLF，故末尾必须自带完整的 chunked 终止符 "0\r\n\r\n"；
+      // 缺一个换行会让服务端一直等后续 chunk 数据，请求挂死到超时。
+      `${chunk(payload.slice(0, half))}${chunk(payload.slice(half))}0\r\n\r\n`,
+    ];
+
+    // 重复且**相同**的 Content-Length：(a) 去重后接受（Go/Rust，本例体被正常读取，
+    // 随后因设备不存在给 404）；(b) 对任何重复 CL 一律 400（Node llhttp）。
+    // 契约两种都判合规，参考实现恰好是拒绝方——故"可去重接受"不等于"必须接受"。
+    const dupSameClBuild = ({ port }) => [
+      'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'Content-Length: 5',
+      'Content-Length: 5',
+      'Connection: close',
+      '',
+      'AAAAA',
+    ];
+    // 其他 Transfer-Encoding 值（identity）与 CL 并存：Node/Rust 400，Go 501。
+    // 契约只强制 chunked 的处置，其余 TE 值同样实现自定。
+    const teIdentityBuild = ({ port }) => [
+      'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'Content-Length: 5',
+      'Transfer-Encoding: identity',
+      'Connection: close',
+      '',
+      'AAAAA',
+    ];
+
+    for (const [name, build, allowed] of [
+      ['obs-fold header', foldBuild, [400, 200]],
+      ['chunked request body', chunkedBuild, [201, 501]],
+      ['duplicate identical Content-Length', dupSameClBuild, [400, 404]],
+      ['Transfer-Encoding: identity with CL', teIdentityBuild, [400, 501]],
+    ]) {
+      for (const [label, base] of [['reference', referenceUrl], ['target', targetUrl]]) {
+        const raw = await rawRequest(portOf(base), rawRequestFor(base, build));
+        const status = Number((raw.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1]);
+        assert.ok(raw.length > 0, `${name}: ${label} returned zero bytes — the response was lost`);
+        assert.ok(
+          allowed.includes(status),
+          `${name}: ${label} returned ${status}, expected one of [${allowed}] per contract`,
+        );
+      }
+    }
+    // 清理 chunked 用例可能注册的设备。
+    for (const base of [referenceUrl, targetUrl]) {
+      await fetchJson(base, '/api/v1/devices/diff-chunked', { method: 'DELETE' });
+    }
+  });
+
+  it('answers Expect: 100-continue so a compliant client never deadlocks', async () => {
+    // 守规矩的客户端发完请求头后**阻塞等待** 100 Continue 才发体。服务端若忽略
+    // Expect 直接 read_exact(body)，双方互等到超时——这是死锁，不只是"少发一个
+    // 中间响应"。本用例真实地等 100 再发体，故能抓到忽略 Expect 的实现。
+    const payload = JSON.stringify({ ...vectors.device, id: 'diff-expect' });
+    const waitForContinue = (baseUrl, timeoutMs = 3000) => new Promise((resolve) => {
+      const socket = net.connect(portOf(baseUrl), '127.0.0.1');
+      let buf = '';
+      let got100 = false;
+      const timer = setTimeout(() => { socket.destroy(); resolve({ got100, finalStatus: null, timedOut: true }); }, timeoutMs);
+      socket.setEncoding('latin1');
+      socket.on('connect', () => {
+        socket.write([
+          'POST /api/v1/devices HTTP/1.1',
+          `Host: 127.0.0.1:${portOf(baseUrl)}`,
+          'Content-Type: application/json',
+          `Content-Length: ${Buffer.byteLength(payload)}`,
+          'Expect: 100-continue',
+          'Connection: close',
+          '',
+          '',
+        ].join('\r\n'));
+      });
+      socket.on('data', (chunk) => {
+        buf += chunk;
+        if (!got100 && buf.includes('100 Continue')) {
+          got100 = true;
+          socket.write(payload);
+        }
+      });
+      socket.on('error', () => {});
+      socket.on('close', () => {
+        clearTimeout(timer);
+        const all = [...buf.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((m) => m[1]);
+        resolve({ got100, finalStatus: all.length > 1 ? all[1] : null, timedOut: false });
+      });
+    });
+
+    const ref = await waitForContinue(referenceUrl);
+    const target = await waitForContinue(targetUrl);
+    assert.ok(ref.got100, 'reference must send 100 Continue');
+    assert.ok(target.got100, 'target must send 100 Continue — a compliant client waiting for it would otherwise deadlock');
+    assert.equal(target.finalStatus, ref.finalStatus, `Expect handling divergence: reference final ${ref.finalStatus}, target final ${target.finalStatus}`);
+    assert.equal(target.finalStatus, '201', 'a valid registration over Expect: 100-continue must still succeed');
+
+    for (const base of [referenceUrl, targetUrl]) {
+      await fetchJson(base, '/api/v1/devices/diff-expect', { method: 'DELETE' });
+    }
+  });
+
+  it('normalizes encoded dot segments (%2e) the same way', async () => {
+    // URL Standard 把编码形式 "%2e" 当作点段，故 "/api/v1/%2e/health" 等价于
+    // "/api/v1/health"。必须用裸套接字：fetch/new URL 会在**客户端**把 %2e 归一化掉，
+    // 服务端根本收不到编码形式——这正是 Go 的缺陷能逃逸固定向量与 fetch 语料的原因。
+    // 实现侧的 normalizePath 有个快路径 `!contains('.')`，而 %2e 不含字面点，
+    // 故只看字面点的实现会漏掉归一化直接 404。
+    const build = ({ port }, path) => [
+      `GET ${path} HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      'Connection: close',
+      '',
+      '',
+    ];
+    for (const [path, expected] of [
+      ['/api/v1/%2e/health', 200],
+      ['/%2e/app.js', 200],
+      ['/api/v1/%2E%2E/api/v1/health', 404],
+    ]) {
+      const ref = rawStatusAndBody(await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, (ctx) => build(ctx, path))));
+      const target = rawStatusAndBody(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, (ctx) => build(ctx, path))));
+      assert.equal(ref.status, expected, `reference: ${path} should normalize to ${expected}, got ${ref.status}`);
+      assert.equal(
+        target.status,
+        ref.status,
+        `encoded-dot-segment divergence on ${path}: reference ${ref.status}, target ${target.status} `
+        + `(target likely skipped normalization because %2e has no literal '.')`,
+      );
+    }
+  });
+
+  it('checks Host/Origin boundaries before the body-size limit', async () => {
+    // 校验优先级：边界（421/403）先于体积（413）。来自跨源/错 Host 的请求，
+    // 连体大小都不该被检视。若先判 413，"既超限又跨源"会返回 413 而非 403。
+    const big = 'x'.repeat(20 * 1024);
+    const buildOrigin = ({ port }) => [
+      `POST /api/v1/devices HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      'Origin: https://evil.invalid',
+      'Content-Type: application/json',
+      `Content-Length: ${big.length}`,
+      'Connection: close',
+      '',
+      big,
+    ];
+    const refOrigin = rawStatusAndBody(await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, buildOrigin)));
+    const targetOrigin = rawStatusAndBody(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, buildOrigin)));
+    assert.equal(refOrigin.status, 403, 'reference must reject the cross-origin oversize request with 403, not 413');
+    assert.equal(targetOrigin.status, refOrigin.status, `boundary-before-size divergence (Origin): reference ${refOrigin.status}, target ${targetOrigin.status}`);
+
+    const buildHost = ({ port }) => [
+      `POST /api/v1/devices HTTP/1.1`,
+      'Host: evil.invalid',
+      'Content-Type: application/json',
+      `Content-Length: ${big.length}`,
+      'Connection: close',
+      '',
+      big,
+    ];
+    const refHost = rawStatusAndBody(await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, buildHost)));
+    const targetHost = rawStatusAndBody(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, buildHost)));
+    assert.equal(refHost.status, 421, 'reference must reject the wrong-Host oversize request with 421, not 413');
+    assert.equal(targetHost.status, refHost.status, `boundary-before-size divergence (Host): reference ${refHost.status}, target ${targetHost.status}`);
   });
 
   it('answers a non-object exchange body on a live session with 400, not an empty response', async () => {
