@@ -15,7 +15,10 @@
 | 4175 | Go Gateway（CI 作业） | `gateway-go/main.go`、`.github/workflows/ci.yml` |
 | 4310 | 端到端集成套件（CI 作业） | `.github/workflows/ci.yml` |
 
-CI 用固定端口，因为每个作业是独立 runner，不存在竞争。
+CI 用固定端口，因为每个作业是独立 runner，不存在竞争。Windows 作业
+（`windows-node`、`windows-rust`）复用同一组固定端口：node 作业与其 soak 用
+4173，windows-rust 的一致性步骤用 `RUST_GATEWAY_PORT`（4174）。它们各自跑在
+独立 runner 上，与 Linux 作业不共存，故复用安全。
 
 ## 本地并发任务分段
 
