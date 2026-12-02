@@ -38,6 +38,18 @@ jobs:
           # day a package-lock.json is committed.
       - name: Syntax check + test suite
         run: npm run check
+      - name: CLI selftest smoke test against the Node gateway
+        run: |
+          node apps/gateway/server.mjs &
+          gateway=$!
+          trap 'kill $gateway 2>/dev/null' EXIT
+          for _ in $(seq 1 50); do
+            if node apps/cli/tetherbench.mjs --url http://127.0.0.1:4173 health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          node apps/cli/tetherbench.mjs --url http://127.0.0.1:4173 selftest
 
   go:
     name: Go gateway (vet, fmt, build, conformance)
@@ -77,6 +89,13 @@ jobs:
         run: |
           [ -d gateway-go ] || { echo "gateway-go not present; skipping"; exit 0; }
           sh .github/scripts/run-conformance.sh ./gateway-go/gateway-go-server
+      - name: Differential equivalence vs the Node reference
+        working-directory: .
+        run: |
+          [ -d gateway-go ] || { echo "gateway-go not present; skipping"; exit 0; }
+          TETHERBENCH_DIFF_COMMAND=./gateway-go/gateway-go-server \
+          TETHERBENCH_DIFF_PORT=${{ env.GO_GATEWAY_PORT }} \
+            node --test test/differential.test.mjs
 
   rust:
     name: Rust gateway (fmt, clippy, build, conformance)
@@ -130,6 +149,15 @@ jobs:
           fi
           echo "gateway binary: $binary"
           sh .github/scripts/run-conformance.sh "$binary"
+      - name: Differential equivalence vs the Node reference
+        working-directory: .
+        run: |
+          [ -d gateway-rs ] || { echo "gateway-rs not present; skipping"; exit 0; }
+          binary=$(find gateway-rs/target/release -maxdepth 1 -type f -perm -u+x ! -name '*.d' | head -n 1)
+          [ -n "$binary" ] || { echo "no release binary; skipping"; exit 0; }
+          TETHERBENCH_DIFF_COMMAND="$binary" \
+          TETHERBENCH_DIFF_PORT=${{ env.RUST_GATEWAY_PORT }} \
+            node --test test/differential.test.mjs
 
   security:
     name: Security + repo hygiene scan
