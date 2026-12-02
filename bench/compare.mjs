@@ -16,6 +16,8 @@ const onlyArg = process.argv.find((arg) => arg.startsWith('--only='))?.slice(7)
   ?? (process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null);
 const only = onlyArg ? onlyArg.split(',').map((item) => item.trim()) : null;
 const REPEATS = Number(process.env.TETHERBENCH_REPEATS ?? 3);
+// 空闲 CPU 采样窗口：须足够长以测出低占用，又不至于拖慢整体基准。
+const IDLE_SAMPLE_MS = Number(process.env.TETHERBENCH_IDLE_SAMPLE_MS ?? 3000);
 
 const IMPLEMENTATIONS = [
   {
@@ -133,20 +135,39 @@ async function measureRuntime(impl, port) {
       log(`${impl.key}: workload output was not JSON: ${workload.stdout.slice(0, 200)}`);
     }
 
-    // 空闲 RSS：健康检查后等待 1s，读取进程内存。
+    // 空闲资源：负载跑完后等待 1s 让启动开销结束，然后在零请求窗口内采样
+    // 内存工作集与 CPU 时间增量。空闲 CPU 对常驻本机工具与空闲内存同等重要。
     await new Promise((resolve) => setTimeout(resolve, 1000));
     let idleRssKb = null;
+    let idleCpuPercent = null;
     if (process.platform === 'win32') {
-      const wmic = await run('powershell', ['-NoProfile', '-Command',
-        `(Get-Process -Id ${child.pid} -ErrorAction SilentlyContinue).WorkingSet64`]);
-      const bytes = Number(wmic.stdout.trim());
-      if (Number.isFinite(bytes) && bytes > 0) idleRssKb = Math.round(bytes / 1024);
+      const sample = () => run('powershell', ['-NoProfile', '-Command',
+        `$p = Get-Process -Id ${child.pid} -ErrorAction SilentlyContinue; if ($p) { '{0} {1}' -f [int]$p.TotalProcessorTime.TotalMilliseconds, [int]$p.WorkingSet64 } else { 'gone' }`]);
+      const readSample = async () => {
+        const result = await sample();
+        const text = result.stdout.trim();
+        if (!text || text === 'gone') return null;
+        const [cpuMs, rssBytes] = text.split(/\s+/).map(Number);
+        return { cpuMs, rssKb: Math.round(rssBytes / 1024) };
+      };
+      const before = await readSample();
+      const windowStart = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, IDLE_SAMPLE_MS));
+      const after = await readSample();
+      const windowMs = Date.now() - windowStart;
+      if (before && after) {
+        idleRssKb = after.rssKb;
+        idleCpuPercent = Math.round(((after.cpuMs - before.cpuMs) / windowMs) * 10000) / 100;
+      } else if (after) {
+        idleRssKb = after.rssKb;
+      }
     }
 
     return {
       conformance: { pass: passMatch ? Number(passMatch[1]) : null, fail: failMatch ? Number(failMatch[1]) : null },
       workload: workloadJson,
       idleRssKb,
+      idleCpuPercent,
       serverLog: serverLog.slice(-2000),
     };
   } catch (error) {
@@ -234,6 +255,7 @@ process.stdout.write(JSON.stringify(report.implementations.map(({ key, skipped, 
   runtime,
   conformance: runs?.map((run) => run.conformance ?? run.error ?? run.buildFailure ?? null),
   idleRssKb: runs?.map((run) => run.idleRssKb),
+  idleCpuPercent: runs?.map((run) => run.idleCpuPercent),
   lifecycleP99Ms: runs?.map((run) => run.workload?.lifecycle?.p99Ms),
   throughputRps: runs?.map((run) => run.workload?.throughput?.map((entry) => entry.requestsPerSecond)),
 })), null, 2));
