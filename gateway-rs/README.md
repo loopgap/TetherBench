@@ -14,9 +14,11 @@ ADR 0001（生产运行时选型 Rust vs Go vs Node）的等价性实验。行�
   轮询标志、置位后自连接一次把主线程从 `accept` 中唤醒；随后 `drop(listener)` 让新连接
   在 TCP 层被拒，并轮询 `ACTIVE_CONNECTIONS` 给在途连接有界宽限（`SHUTDOWN_GRACE`，5 s）
   而非定长 sleep。每连接线程包 `catch_unwind`，panic 只终结该连接、不留零字节响应。
-- 控制台静态文件（`/`、`/app.js`、`/styles.css`）始终从仓库 `apps/console/`
-  按请求读盘，带 `Cache-Control: no-store`；启动时自动向上探测仓库根
-  （标志：`VERSION` + `apps/console/index.html`）。
+- 控制台静态文件按请求读盘，带 `Cache-Control: no-store`；启动时自动向上探测
+  仓库根（标志：`VERSION` + `apps/console/index.html`）。共 6 条固定路由：
+  `/`、`/styles.css` 来自 `apps/console/`，四个 `.js`（`/app.js`、`/wireless.js`、
+  `/control-model.js`、`/chain-dashboard.js`）来自 `build/console/`，故需先跑
+  `npm run build:web`。
 - 端口来自 `TETHERBENCH_PORT`（默认 4174，避开 Node 的 4173）；非 1–65535 整数
   时退出码 2 且不监听。
 
@@ -49,6 +51,7 @@ TB_PORT=18400 TB_LOG=/tmp/gwrs.log sh .github/scripts/run-conformance.sh \
   ./gateway-rs/target/release/tetherbench-gateway-rs.exe
 # 结果（2026-12-03，Windows 11 / Rust 1.99.1）: tests 29 / pass 29 / fail 0
 #（heartbeat 计时用例对外部目标自跳过，29 通过即全量外部通过）
+# 套件此后增至 30 项；上面是当时的带日期实测值，不改写。
 
 # 差分等价套件：与 Node 参考实现逐字段比对（含列表顺序、错误码顺序语义）
 TETHERBENCH_DIFF_COMMAND='./gateway-rs/target/release/tetherbench-gateway-rs.exe' \
@@ -75,6 +78,9 @@ TETHERBENCH_TARGET_URL='http://127.0.0.1:4184' node --test test/conformance.test
 | release 二进制大小 | 278,016 bytes |
 | cargo 编译耗时（冷，target 清空） | ~4.9 s |
 | 峰值内存（3× 全套件压力下） | ~12.7 MB working set（静息 ~6.4 MB，线程数无泄漏） |
+
+契约套件此后增至 30 项（2026-12-03 合并后实测 30/30 通过）；上表 29/29 是
+2026-12-02 的带日期实测值，保留不改写。
 
 ## 与 Node 参考实现的已知差异
 

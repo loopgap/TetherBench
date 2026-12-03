@@ -39,7 +39,7 @@ Gateway 需要管理本地设备、网络连接、调试工具适配、串口和
 
 ※ Rust 的构建计时包含 `cargo-vcvars.bat` 的 MSVC 环境启动开销（约 3–4 s），与 Go 的纯 `go build` 不完全同口径；热构建 3.9 s 是源码被 `cargo fmt` 触碰后的增量重建，不是"未改动即返回"的情形。
 
-§ **`compare.mjs` 对 Node 记的是 `apps/gateway/server.mjs` 的源码体积，不是交付体积。** Node 的真实交付还需运行时：本机 `node` 可执行文件实测 **87.1 MB**。这一格只能读作"Node 无需编译产物"，不能读作"Node 交付物只有 17 KB"——与 Go/Rust 的单文件二进制不是同一口径。
+§ **`compare.mjs` 对 Node 记的是 `apps/gateway/server.ts` 的源码体积，不是交付体积。** Node 的真实交付还需运行时：本机 `node` 可执行文件实测 **87.1 MB**。这一格只能读作"Node 无需编译产物"，不能读作"Node 交付物只有 17 KB"——与 Go/Rust 的单文件二进制不是同一口径。
 
 † 空闲 CPU 是零请求窗口内 `TotalProcessorTime` 增量的百分比，三次运行 × 三实现共 9 个采样**全部为 0.000%**。Rust 首轮（修复前代码）曾测得 1.1–2.5%，根因是 accept 循环用 `set_nonblocking(true)` + 1ms `sleep` 轮询，空闲时持续唤醒——**这是实现缺陷，不是语言成本**。已修复：改为阻塞 accept，由一个独立唤醒线程轮询 `SHUTDOWN` 标志、置位后自连接一次把主线程从 `accept` 中唤醒（`gateway-rs/src/main.rs` 的 `serve()`）。对一个需与调试后端共存于开发机的常驻进程，这项与内存同等重要，故列为确定性指标。
 

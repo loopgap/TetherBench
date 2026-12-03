@@ -21,6 +21,26 @@
 固件主机侧 Python 检查（CI 的 `firmware` 作业）用仓库固定的 `cryptography`、`pyocd`
 版本，见 `.github/workflows/ci.yml`；这些是 CI 安装的，不要求开发者本机预装。
 
+### 测试与基准的环境变量速查
+
+| 变量 | 消费者 | 作用（默认值） |
+|---|---|---|
+| `TETHERBENCH_PORT` | 三个 Gateway | 监听端口（Node 4173 / Rust 4174 / Go 4175） |
+| `TETHERBENCH_TARGET_URL` | conformance/stability、CLI、bench | 指向外部实现的基址；不设则用 Node 参考 |
+| `TETHERBENCH_DIFF_COMMAND` / `TETHERBENCH_DIFF_ARGS` | differential | 被测实现的启动命令与参数（参数按空格切分） |
+| `TETHERBENCH_DIFF_PORT` | differential | 被测实现端口（默认 4176，见 [`../ports.md`](../ports.md)） |
+| `TETHERBENCH_INTEGRATION=1` | integration | 不设则整个端到端套件跳过 |
+| `TETHERBENCH_INTEGRATION_PORT` / `_TARGET` | integration | 集成端口（默认 18900）；外部实现启动命令，如 Go/Rust 二进制 |
+| `TETHERBENCH_SOAK=high` | stability | 加深负载档（worker 24→60，轮 5→12） |
+| `TETHERBENCH_CONCURRENCY` | stability、workload | 并发池宽度（默认 32） |
+| `TETHERBENCH_URL` / `_DEVICE_ID` / `_DURATION_MS` | simulator | 探针连的 Gateway、设备 id、有界自停毫秒 |
+| `TETHERBENCH_C5_CONFIG` | Gateway | C5 设备列表 JSON 路径（默认 `firmware/probe-c5/.local/gateway.json`） |
+| `TETHERBENCH_DEBUG=1` | CLI selftest | 非预期失败时把堆栈打到 stderr |
+| `TETHERBENCH_BENCH_OUT` | bench/compare | 结果 JSON 输出路径（默认 `bench/results/latest.json`，不入库） |
+| `TETHERBENCH_LABEL` | bench/workload | 结果里标识被测实现（compare.mjs 内部自动设置） |
+| `TETHERBENCH_REPEATS` / `_IDLE_SAMPLE_MS` | bench | 重复次数与空闲采样窗，见 [`../adr/0001-gateway-runtime.md`](../adr/0001-gateway-runtime.md) |
+| `TETHERBENCH_ALLOW_REMOTE=1` | CLI | 放行非回环目标（默认拒绝并提示该 API 无认证，见 [`../../SECURITY.md`](../../SECURITY.md)） |
+
 ## 固件构建（Probe C5 / Bridge P4）
 
 `firmware/*/tools/build.ps1` **不写死任何安装路径**：默认值取自 ESP-IDF 自己的环境

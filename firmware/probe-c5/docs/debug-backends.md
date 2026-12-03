@@ -26,12 +26,12 @@ For the pinned OpenOCD `v0.12.0-esp32-20260831`, ordinary CMSIS-DAP response rea
 
 For read-only target memory checks, use a `mem_ap` target with GDB disabled and no target startup script. Its halt, step, reset and CPU-register handlers only emulate software state. Successful `mem_ap` memory reads therefore do not establish CPU control or GDB debugging. Target-specific startup scripts can write target registers and need a separate review before use.
 
-Run the portable parser and transport checks with the host compiler and the Python environment already used for ESP-IDF:
+Run the portable parser and transport checks with a host C compiler and the Python environment already used for ESP-IDF. `<host gcc>`, `<IDF Python>` and `<openocd.exe>` are per-machine locations — point them at your own installs (see [`docs/development/environment.md`](../../../docs/development/environment.md)); the repo records no machine paths:
 
 ```powershell
-$env:CC='D:/mingw64/bin/gcc.exe'
-& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/test_core.py
-$env:OPENOCD='C:/Espressif/tools/openocd-esp32/v0.12.0-esp32-20260831/openocd-esp32/bin/openocd.exe'
+$env:CC='<host gcc>'
+& '<IDF Python>/Scripts/python.exe' firmware/probe-c5/tools/test_core.py
+$env:OPENOCD='<openocd.exe>'   # pinned v0.12.0-esp32-20260831
 node firmware/probe-c5/tools/test_debug_backend.ts
 ```
 

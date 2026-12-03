@@ -21,9 +21,9 @@
 
 ## 当前未解决的阻塞
 
-- ESP-IDF v6.1.1、配套 OpenOCD 和本地 pyOCD 0.46.1 可用；真实 STM32 目标接入、目标工具链与 GDB 调试仍待验证。无测量依据时不为更换语言预装 Go/Rust 工具链。
+- **本机没有 ESP-IDF / OpenOCD / pyOCD**（2026-12-04 核实：`idf.py`、`openocd`、`pyocd` 均不在 PATH，`IDF_PATH` 未设）。Probe C5 固件因此只能做宿主语法检查，`idf.py build` **未验证**；真实 STM32 目标接入、目标工具链与 GDB 调试同样待验证。CI 的 `firmware` 作业会 `pip install cryptography==48.0.1 pyocd==0.46.1` 以跑宿主 Python 检查，但那不提供 ESP-IDF 工具链，**不构成固件已构建的证据**。无测量依据时不为更换语言预装 Go/Rust 工具链。
 - Wireless-Tag TINY profile 的 P4 GPIO16–20 与 AP C5 GPIO0/1/8/9/24 已承载实际 RPC；GPIO21/EN 不连接。已确认 P4 revision 3.2 和 USB High-Speed，但连续性测量、SWD 波形、SPI 误帧率和有效带宽仍无仪器证据。
-- 仓库权限、分支保护、Draft PR 和 CODEOWNERS 责任人仍未验证；`gh` 已认证为 `loopgap`，但 main 仍等待硬件验收，因此不推送远端。
+- 仓库治理仍未就位（2026-12-04 经 `gh api` 核实）：`main` **没有分支保护**（`branches/main/protection` 返回 404），仓库**没有 CODEOWNERS**。`gh` 已认证为 `loopgap`，main 已推送远端、PR #1 已合并——硬件验收不再是推送的前置条件。启用分支保护与 CODEOWNERS 需仓库所有者授权。
 - **GitHub 私有漏洞上报未启用**（2026-12-02 经 `gh api` 核实为 `enabled: false`），因此当前不存在私密上报通道；`SECURITY.md` 已据此写明替代上报方式。启用需仓库所有者授权。secret scanning 与 push protection 已启用，Dependabot 安全更新未启用。
 - C5 采用本机预置证书 pin、token 和更新密钥；Gateway 浏览器 API 仍是仅回环访问的无用户认证原型。正式配对、密钥轮换、真实 STM32 Bootloader 与生产权限模型仍待验收。
 - 探针管理协议与数据面（[ADR 0002](adr/0002-device-protocol.md)）的管理编码选型仍未做：比较 MCUmgr SMP/CBOR、有限帧加 CBOR、Protobuf/nanopb，按设备端代码体积/RAM/解析耗时/跨语言生成产出决策。

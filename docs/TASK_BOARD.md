@@ -68,10 +68,10 @@
 ## 共享契约
 
 所有 Gateway 实现以 [`contracts/gateway-conformance.md`](../contracts/gateway-conformance.md) 为行为真源，
-输入向量来自 [`contracts/test-vectors/conformance.json`](../contracts/test-vectors/conformance.json)。验证机制见 [`adr/0003`](adr/0010-conformance-and-differential-testing.md)。
+输入向量来自 [`contracts/test-vectors/conformance.json`](../contracts/test-vectors/conformance.json)。验证机制见 [`adr/0010`](adr/0010-conformance-and-differential-testing.md)。
 
 ```powershell
-npm run check                                    # Node 全套件（65 测试）
+npm run check                                    # Node 全套件（535 测试）
 node bench/compare.mjs                           # 三实现等价对比
 node apps/cli/tetherbench.mjs selftest --url ... # 任意实现的 32 步冒烟
 ```
