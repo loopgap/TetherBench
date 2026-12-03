@@ -1,0 +1,5 @@
+# CI runs on ubuntu; sh scripts must never be committed with CRLF endings.
+*.sh text eol=lf
+*.mjs text eol=lf
+*.yml text eol=lf
+*.txt text eol=lf

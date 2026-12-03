@@ -26,6 +26,11 @@
 # Fortran module files
 *.mod
 *.smod
+# ...but Go module manifests are source, not build output
+!go.mod
+!*/go.mod
+!go.sum
+!*/go.sum
 
 # Compiled Static libraries
 *.lai
@@ -79,3 +84,16 @@ managed_components/
 .env
 .env.*
 !.env.example
+
+# Benchmark artifacts (ADR 0001 等价实验输出；不入库)
+bench/results/
+
+# 本地工具配置（Claude Code 等），非项目产物，不入库
+.claude/
+
+# 语言实现的本地产物目录（*.exe 只兜住 Windows，Linux 构建无扩展名）
+gateway-go/bin/
+gateway-rs/bin/
+# CI 的 go/rust 作业把二进制建到工程根（无扩展名），显式忽略，避免误入库。
+gateway-go/gateway-go-server
+gateway-rs/target/

@@ -1,12 +1,53 @@
 # Probe C5
 
-This is a minimal ESP-IDF C/C++ build skeleton, not a probe implementation. It has no board pin map, Wi-Fi configuration, CMSIS-DAP engine, target power control, or OTA code.
+共享 ESP32-C5 N4 固件使用 ESP-IDF 6.1.1 组件构建，版本读取根目录 `VERSION`。已实现 TLS 二进制 RPC、UDP 发现、独占租约、可配置 SWD/UART/SPI/I2C、官方 Arm CMSIS-DAP 核心、签名双槽 OTA，以及外部 MCU 的 UART/SPI OTA 转发与恢复锁。Gateway 已实现双 STA 共同信道测量与协调；C5 AP+STA 协商、目标 MCU bootloader 闭环和真实 USB 枚举尚未完成。
 
-Activate an ESP-IDF v6.1.1 environment with ESP32-C5 support, then run:
+跨工程入口：[C5 契约](../../contracts/probe-c5.md)。详细字段和恢复行为：[协议](docs/protocol.md)。Wireless-Tag TINY 排针与 P4/SWD 接线：[板级引脚配置](../../contracts/wt-tiny-pin-profile.md)。编程及格式规范：[C5 编程规范](docs/coding-standards.md)。验证结果：[验收记录](docs/validation.md)。第三方版本及补丁：[CMSIS-DAP 来源](third_party/CMSIS-DAP/UPSTREAM.md)。
+
+`main/` 仅保留 ESP-IDF 应用入口；`components/` 按核心协议、Wi-Fi、总线、CMSIS-DAP、C5 OTA 和 RPC 装配分层，每个组件自行声明依赖；`third_party/` 保存固定上游源码；`tools/`、`tests/` 和 `docs/` 分别保存工程工具、回归和契约记录。`.local/` 的凭据、私钥、Flash 备份和本机配置，以及 `build/` 的编译输出均不提交。当前板卡按 `WT9932C5-TINY` N4 profile 管理，默认仍不映射目标引脚；实际排针位置和互斥的 P4/SWD profile 以[板级引脚配置](../../contracts/wt-tiny-pin-profile.md)为准，实机连续性和波形仍待验收。
+
+STA 模式先读取并启动 Windows 已配置的热点，再生成本机凭据和构建。AP 模式直接运行 `provision.py --ap`，不要求热点配置。WinRT 热点脚本需要 Windows PowerShell 5；路径是 2026-11-26 本机确认值，其他机器通过脚本参数指定环境：
 
 ```powershell
-idf.py set-target esp32c5
-idf.py build
+powershell.exe -NoProfile -File firmware/probe-c5/tools/windows_hotspot.ps1 -Start
+& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/provision.py
+& firmware/probe-c5/tools/build.ps1
 ```
 
-The project intentionally keeps C `probe.c` separate from the C++ `app_main.cpp`; the public C function has explicit C linkage. No SDK was installed for this initialization, so compilation remains unverified. Add board pins and components only after the actual probe board is identified.
+`provision.py --ap` 配置此 C5 为独立 Wi-Fi 6 AP；默认 STA。STA 从 `.local/wifi.json` 读取热点凭据。AP 模式无需上行热点，首次配置时生成独立网络凭据，保存在忽略提交的 `.local/ap-network.json` 并在重配时复用；连接设备时从该本机文件读取，工具不会打印密码。C5 单射频一次只工作在一个信道，AP 可按协商结果经 CSA 通知客户端切频，不是同时运行 2.4 GHz 和 5 GHz。STA 必须实际协商 HE20，否则断开并退避重连。热点已经启动不代表它支持 Wi-Fi 6。客户端在发送令牌前核对预置的完整 DER 证书，发现报文不能建立信任。每台板卡应使用独立密钥和配置。
+
+AP 向 STA 发起 TLS RPC 时，可在被忽略的 `.local/peer.json` 配置对端身份，并把 STA 的 `server.crt` 复制为 AP 工程的 `.local/peer.crt`；不要覆盖 AP 自己的 `server.crt`。证书 PEM 必须与配置的 SHA-256 指纹一致。无 `peer.json` 时 `TB_PEER_ENABLED` 为 0。文件字段如下：
+
+```json
+{
+  "TB_PEER_HOST": "auto",
+  "TB_PEER_TOKEN": "<STA 的 device.json 中 token 字段>",
+  "TB_PEER_CERT_SHA256": "<STA 的 device.json 中 certificate_sha256 字段>",
+  "TB_PEER_PORT": 443
+}
+```
+
+`TB_PEER_HOST` 支持 `auto`（由 AP 根据关联设备地址发现）、IP 地址或 DNS 主机名；端口可省略，默认 443。令牌和 64 位十六进制证书指纹必须成对提供，工具验证后写入本地生成的 `device_config.h`，不会输出其值。STA 不需要该对端文件。设备身份文件应从各自隔离的本机配置目录安全转移；不要提交 `.local/` 内容。
+
+首次烧录前确认芯片身份并备份完整 Flash。`build.ps1 -Flash` 会先用 esptool 读取芯片身份；默认 `-Port auto` 仅在当前唯一枚举到一个 ESP32-C5 时选择端口，检测到多个 C5 会停止。当前已确认的从机端口是 `COM8`，因此本机覆盖更新使用 `& firmware/probe-c5/tools/build.ps1 -Flash -Port COM8`。COM7 是历史 AP 记录，不能作为当前默认端口。本机已备份 4194304 字节至 `.local/original-flash.bin`。分区表保留原 NVS 的 `0x9000/0x6000` 边界。
+
+芯片身份探测不能区分两块都为 ESP32-C5 的 AP 与 STA；同时接入 AP C5 和从机 C5 时必须按板卡角色显式传入 `-Port COMx`，并先用对应角色的 `provision.py --ap` 或 STA 配置生成 `.local/device_config.h`。P4 会被 chip-id 检查拒绝，不会被 C5 刷写入口覆盖。
+
+主机回归需要 C 编译器和包含 `cryptography` 的 Python 环境；本机已有的 IDF Python 满足此条件。`test_core.py` 编译可移植 C 用例、运行 pyOCD 传输测试，并自动收集 `tests/` 的全部 Python 回归。此入口不访问真实串口或 C5，CI 也运行同一入口。
+
+本轮跨工程检查、固件构建及硬件复验的结果与边界见[分支验证记录](../../docs/development/branch-validation-2026-11-29.md)。
+
+```powershell
+$env:CC='D:/mingw64/bin/gcc.exe'
+& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/test_core.py
+npm run check
+```
+
+以下命令单独用于实际设备发现和验收：
+
+```powershell
+& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/client.py discover
+& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/hil.py --host <设备地址>
+```
+
+真机检查工具不分配目标脚。SWD 实际波形、总线电气质量、OTA 掉电和双 C5 切频仍需对应实验。其他芯片的 QEMU 结果不能证明 C5 硬件行为。当前没有启用不可逆 eFuse 配置；应用层签名更新不替代量产安全启动、防物理读出和防降级。

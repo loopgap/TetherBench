@@ -1,0 +1,16 @@
+[package]
+name = "tetherbench-gateway-rs"
+# 运行时版本以仓库根 VERSION 文件为唯一来源，此处仅为包元数据占位。
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "tetherbench-gateway-rs"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

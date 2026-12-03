@@ -1,0 +1,82 @@
+# 目标板人工接入与验收
+
+日期：2026-11-29。状态：**接入流程暂定；尚未确认目标 STM32 板卡、目标电压或实体 SWD 结果**。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)，不能把 INFO 或主机模型当作目标调试通过。
+
+## 先确认人工条件
+
+开始前记录实际目标开发板型号、MCU 完整料号、板卡版本、调试连接器针序、目标 I/O 电压、独立供电方法，以及是否允许暂停正在运行的程序。只有“STM32”这个系列名不足以选择 OpenOCD target 配置、Flash 算法、复位策略或可写 RAM。
+
+人工需准备目标板对应原理图或厂商针脚说明、短 SWD 线、受控目标电源和万用表。移除其他会驱动同组 SWD/NRST 的调试器，或按目标板说明隔离板载 ST-LINK。涉及电机、继电器等负载时，先按目标设备要求停机并隔离执行器；调试暂停会改变应用时序。
+
+本轮不自动接线、改变电脑网络、配置 GPIO、烧录、复位或切断电源。目标身份及电气条件确认前，只执行下述无目标预检。
+
+## 不碰目标引脚的链路预检
+
+先协调串口所有权：关闭另一对话、串口终端或 Gateway 对同一 P4 应用 CDC 的占用，不关闭他人的进程。实际端口从当前系统枚举中核实；历史 COM10 不是永久身份，FS USB Serial/JTAG 口只用于烧录与板级调试。
+
+已有隔离凭据和 AP/STA profile 时，使用当前工程根目录运行（尖括号项必须替换为本机已核实值）：
+
+```powershell
+node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <本机Gateway配置.json> --ap <AP配置ID> --sta <STA配置ID> --preflight-only
+```
+
+这个入口会开一个临时 loopback Gateway，验证 P4 PING，经 `p4-local` / `p4-peer` 读取两块 C5 的 INFO、CONFIG 和 C5 OTA 状态，检查固定硬件 ID、AP/STA 角色、STA HE20、空闲租约、无切频/待启动 OTA、OTA 服务可用及四条未配置的目标引脚记录。成功输出 `mode=preflight-only`、两路快照和 `targetIo=false`。它不获取租约、不发送 DAP/PINS、不上传/激活 OTA；链路离线时直接失败，不自动重连或重放。结束时关闭本次 Gateway 与串口。`--preflight-only` 不能与 OTA 参数、`--pyocd-python` 或 `--reboot-sta` 同用，混用在打开串口前拒绝。
+
+如果预检失败，先检查本次错误记录。仅在请求已完整结束且结果明确时，再核实拥有者/更新状态；超时、网络失败、无法解析响应或报告结果未知时，不继续发 RPC，按下述停止要求处理。不为了让预检通过而清除配置、终止别人的租约或 ABORT 未知更新。TARGET OTA 的持久锁不由此入口完整核实；后续 PINS 仍由固件作最终资源校验，拒绝时停止并按对应更新记录恢复。
+
+预检通过后，可另行运行原有 HIL（去掉 `--preflight-only`），验收租约、DAP INFO、同步/异步 INFO 字节比对、保留引脚拒绝和断开重连；这是主动测试，仍不证明目标 SWD。原有 HIL 不用于已经配置目标引脚或有其他拥有者的设备。
+
+## 可选 STA 重启恢复验收
+
+只有显式添加 `--reboot-sta` 才会重启 STA C5；它不重启目标 MCU，仍要求目标引脚全部未配置。使用已核实的端口和配置运行：
+
+```powershell
+node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <本机Gateway配置.json> --ap <AP配置ID> --sta <STA配置ID> --cycles 20 --reboot-sta
+```
+
+工具先释放自身持有的 AP/STA 租约，再重新检查两端身份、角色、STA HE20、空闲租约/切频/OTA 和空 CONFIG，取得 STA 重启会话后只发送一次 REBOOT。**90 秒预算从 REBOOT 请求开始**，包含确认响应及响应体、串行读取 AP/STA 恢复状态、新 STA 会话、DAP INFO、释放和最终空闲 refresh；重启前释放租约、预检和取得重启会话不计入这 90 秒。
+
+恢复时直接使用 refresh 返回的详情，每个 HTTP 请求最多使用 `min(32000 毫秒, 剩余预算)`，消费响应体后再次核对总期限。只有完整、明确的暂态 HTTP 错误才允许有界、顺序的只读观察重试。超时、网络失败、无法解析响应或报告结果未知时立即结束本轮，不再查询、续租、重绑、断连或发送清理 RPC，也不重放 REBOOT；工具只关闭本地资源，等待设备租约到期后再人工检查。预算到期也不再开始新请求。此入口的软件回归不能证明实体 STA 已通过 90 秒恢复，须保留本次最终结果和实机证据。
+
+## 断电接线
+
+当前完整路径是电脑 → P4 HS USB → AP C5 的 SPI link → STA C5 → 目标板。目标 SWD 线接 **STA C5**；AP C5 的 GPIO8/9 已由 P4 SPI 使用。同一块 C5 不能同时使用 P4 互连和 `wt-c5-swd-target-v1`。
+
+先断开各板电源，按实板丝印和原理图逐根确认，而不是只看 COM 号。C5 排针位置从板顶端向 USB-C 排列：
+
+| STA C5 | 目标板 | 本阶段要求 |
+|---|---|---|
+| GPIO8，右8 | SWCLK/TCK | 核对目标连接器实际针号 |
+| GPIO9，右7 | SWDIO/TMS | 不和另一调试器并接驱动 |
+| GND，左12 或右15 | GND | 断电检查连续性、无电源短接 |
+| GPIO10，右6 | NRST | 首次可不接；接入前另行确认开漏、有效电平和目标复位要求 |
+| C5 3V3、目标 VTREF | 不互连 | 本 profile 没有专用 VTREF 检测或电平转换输入；分别供电、分别测量 |
+
+两板分别用受控电源供电，先测各自电源相对 GND 的电压，核对目标 SWD 引脚支持 3.3 V I/O，再继续。不要并联两块板的 3V3 稳压输出，不接 5 V；1.8 V 等其他 I/O 电压需要另行确认适配硬件。无目标供电控制，不做自动电源时序。
+
+## 分阶段接入
+
+在已有本机 Gateway/控制台中选择已核对的 STA profile 与 `p4-peer` 路由，再读 INFO、CONFIG 和 OTA 状态。获取该 STA 的独占会话，确认 `allowedPins` 包含 GPIO8/9，四条 CONFIG 均空；状态必须与刚才记录一致。PINS 本身会改变 GPIO 电气状态，须在人工完成接线和电压核验后才提交。
+
+调试期间保持控制台的会话续约有效并确认续约成功；不用控制台时，由当前拥有者每二十秒显式调用 `POST /api/v1/c5/{id}/session/{sessionId}/renew`，携带 `X-TetherBench-Transport: p4-peer`，无请求体。本地会话为六十秒，后台设备维护或持续 DAP 命令不会延长它；不要关闭页面后假定拥有权仍在。续约失败时停止后续目标操作，按下述断链流程确认状态和释放结果。
+
+首次仅配置 SWD 两线、1 MHz，不带 NRST。API 为 `PUT /api/v1/c5/{id}/pins`，JSON 为 `{ "sessionId": "<当前会话>", "transport": "p4-peer", "protocol": 1, "pins": [8, 9], "hz": 1000000 }`。成功后重新 GET 设备状态，确认 CONFIG 与请求一致、其他协议仍空；如超时或断连，先读回状态，不重发原配置。路径和会话不要照抄历史记录。
+
+| 阶段 | 执行内容 | 可接受的证据与停止条件 |
+|---|---|---|
+| DAP INFO | 启动 `openocd` TCP 适配器，用现有 `hil_pyocd.py` 读取 INFO | 包大小/能力/身份与预检一致；仅证明适配器链路，未访问目标 |
+| 目标识别 | 根据已确认目标的工具配置建立 SWD，先读 DP IDCODE，再按厂商说明读取目标身份/CPUID | 记录真实值、工具版本和目标配置；DP IDCODE 是调试端口类型，不是 MCU 唯一身份。全 0、全 1、WAIT、FAULT 或超时均停止，不循环复位 |
+| 无复位的运行控制 | 目标板负责人允许中断应用后，依次验收 halt/resume、单步、硬件断点和 GDB | 单独记录每项结果；工具初始化也可能写调试寄存器或暂停目标，不能仅凭命令名声称只读 |
+| 写入或恢复 | 指定可破坏 RAM 区域、Flash 镜像/摘要、备份、复位与恢复方案后再验收 | 不猜地址、不把模型 RAM 范围用于真机；不执行未知目标的 `program`、`erase`、解锁或保护位修改 |
+
+目标识别也会驱动 SWD，并可能写 DP/AP 配置寄存器；这里只承诺不主动写应用内存、不执行 Flash 或复位，实际工具脚本须逐项核对。当前没有可直接对任意 STM32 执行的通用 GDB 验收命令。OpenOCD 的接口片段和 pyOCD INFO 入口见 [调试后端文档](../../firmware/probe-c5/docs/debug-backends.md)；`hil_pyocd.py --identity` 使用启动适配器的 profile ID，`--port` 使用本次返回的临时端口。
+
+UART/SPI/I2C 接入必须另行确定目标针脚、电压、波特率/时钟、数据帧与可执行命令，不能使用 SWD 接线代替。目标 OTA 还要求目标端实现 [Target MCU OTA 契约](../../contracts/target-mcu-ota.md) 的 HELLO、验签、检查点、试启动和回滚；C5 转发代码存在不代表 bootloader 已实现。
+
+## 收尾与记录
+
+先正常退出调试工具，再停止该设备的适配器。保持会话有效时释放 SWD：同一 pins 端点提交 `protocol=1, pins=[], hz=0` 并读回四条 CONFIG 均空；之后 DELETE 当前 session，重新读 INFO 确认 `leaseActive=false`。释放租约会将目标脚置为输入；关闭 TCP/浏览器不是释放证明。最后断电再拆线。
+
+若链路中断，不能凭前端错误推断 GPIO 已释放。记录最后一次成功操作，重新验证身份与租约状态；确认设备端租约到期并读回未配置状态，或按目标板受控断电流程处理，才继续拆线或换 profile。不要自动重放 PINS、SWD 写入或 OTA 激活。
+
+验收记录至少包含：Git 提交与未提交范围、目标板/MCU 型号及板卡版本、人工核验人及时间、实测 I/O 电压、逐线接法、三块板身份与路由、初始/结束 INFO/CONFIG/OTA、工具版本与配置、每项原始输出、通过/失败/未执行及原因。日志放忽略的本机 `build/`，凭据留在 `.local/`，公开记录不含令牌或私钥。
