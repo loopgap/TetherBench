@@ -1,6 +1,6 @@
 // TetherBench local Gateway — Go equivalence experiment (ADR 0001).
 // Behavior source of truth: contracts/gateway-conformance.md, mirrored from
-// apps/gateway/server.mjs (Node reference). Standard library only.
+// apps/gateway/server.ts (the reference implementation). Standard library only.
 package main
 
 import (

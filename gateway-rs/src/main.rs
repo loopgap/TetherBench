@@ -1,5 +1,5 @@
 //! TetherBench 本地 Gateway 的 Rust 实验实现（ADR 0001 运行时选型等价性实验）。
-//! 行为真源：contracts/gateway-conformance.md；对照 Node 参考实现 apps/gateway/server.mjs。
+//! 行为真源：contracts/gateway-conformance.md；对照参考实现 apps/gateway/server.ts。
 //! 仅依赖 std：手写最小 HTTP/1.1 + JSON（json.rs）。仅监听 127.0.0.1。
 
 use std::cell::Cell;
