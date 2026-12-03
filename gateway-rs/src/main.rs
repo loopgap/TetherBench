@@ -370,6 +370,9 @@ struct Device {
 
 struct Session {
     device_id: String,
+    /// GET /api/v1/sessions/{id} must echo the creation instant (mock-gateway-api.md
+    /// §会话生命周期), so the session owns it rather than recomputing on read.
+    created_at_ms: u64,
 }
 
 #[derive(Default)]
@@ -529,7 +532,7 @@ fn allowed_for(route: &Route<'_>) -> &'static [&'static str] {
         Route::Devices => &["GET", "POST"],
         Route::Device(_) => &["DELETE"],
         Route::Heartbeat(_) | Route::DeviceSessions(_) | Route::SessionExchange(_) => &["POST"],
-        Route::Session(_) => &["DELETE"],
+        Route::Session(_) => &["GET", "DELETE"],
         Route::Unknown => &[],
     }
 }
@@ -981,6 +984,7 @@ fn create_session(srv: &Server, raw_id: &str) -> Res<Response> {
         sid.clone(),
         Session {
             device_id: id.clone(),
+            created_at_ms: now,
         },
     );
     Ok(json_response(
@@ -1033,6 +1037,29 @@ fn exchange(srv: &Server, raw_id: &str, req: &RequestHead, body: &[u8]) -> Res<R
     ))
 }
 
+/// GET /api/v1/sessions/{id}（契约 mock-gateway-api.md §会话生命周期）：控制台
+/// app.ts 每次加载都调它恢复上次会话，且只容忍 404（其余状态直接抛出）。缺这条
+/// 路由会让控制台在本实现上恢复会话即崩，而既有一致性套件从不调用它，故这个缺口
+/// 能穿过所有门禁——现已补上用例（见 test/conformance.test.mjs）。
+fn get_session(srv: &Server, raw_id: &str) -> Res<Response> {
+    let sid = decode_id(raw_id)?;
+    let st = srv.state.lock().unwrap_or_else(|e| e.into_inner());
+    let s = st.sessions.get(&sid).ok_or(HttpError::new(
+        404,
+        "session_not_found",
+        "Session is not active.",
+    ))?;
+    Ok(json_response(
+        200,
+        format!(
+            "{{\"id\":{},\"deviceId\":{},\"createdAt\":{}}}",
+            json::q(&sid),
+            json::q(&s.device_id),
+            json::q(&iso_string(s.created_at_ms))
+        ),
+    ))
+}
+
 fn delete_session(srv: &Server, raw_id: &str) -> Res<Response> {
     let sid = decode_id(raw_id)?;
     let mut st = srv.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1080,6 +1107,33 @@ fn boundary_check(srv: &Server, req: &RequestHead) -> Option<Response> {
             )));
         }
     }
+    // 校验优先级第 4 步：Sec-Fetch-Site。浏览器发跨站/同站请求时可能不带 Origin，
+    // 只查 Origin 会让这类请求长驱直入（实测 DELETE 能一路走到资源查询）。
+    // same-origin 与 none 放行，与参考实现 server.ts 逐条对齐。
+    if matches!(
+        req.header("sec-fetch-site"),
+        Some("cross-site") | Some("same-site")
+    ) {
+        return Some(error_response(&HttpError::new(
+            403,
+            "origin_not_allowed",
+            "Cross-origin requests are not allowed.",
+        )));
+    }
+    // 校验优先级第 6 步：Content-Encoding。压缩体不解析，只接受单个 identity。
+    // header() 只返回首个值，会把 `identity, identity` 误判为合法；参考实现读到的是
+    // 逗号折叠串并对整串做大小写敏感的精确比对，故这里同样拼接整串比较
+    // （`IDENTITY`、重复值、任何压缩编码都拒绝）。放在体积检查（第 7 步）之前，
+    // 故既压缩又超限的请求是 415 而非 413。
+    if let Some(encoding) = req.joined_header("content-encoding") {
+        if encoding != "identity" {
+            return Some(error_response(&HttpError::new(
+                415,
+                "unsupported_content_encoding",
+                "Compressed request bodies are not supported.",
+            )));
+        }
+    }
     None
 }
 
@@ -1110,6 +1164,7 @@ fn dispatch(srv: &Server, req: &RequestHead, body: &[u8]) -> Response {
         (Route::Device(id), "DELETE") => Some(delete_device(srv, id)),
         (Route::DeviceSessions(id), "POST") => Some(create_session(srv, id)),
         (Route::SessionExchange(id), "POST") => Some(exchange(srv, id, req, body)),
+        (Route::Session(id), "GET") => Some(get_session(srv, id)),
         (Route::Session(id), "DELETE") => Some(delete_session(srv, id)),
         // id 绑定为 &&str（match &route），由被调函数按 &str 形参自动解引用
         _ => None,

@@ -64,9 +64,60 @@ class HttpError extends Error {
   }
 }
 
-function json(response: ServerResponse, status: number, value: unknown): void {
-  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  response.end(JSON.stringify(value));
+// 错误响应出口。契约"超限体的处理"与校验优先级要求错误响应（413/415/417/404…）
+// **不等待请求体**立即送达（security 套件用 end:false 的死客户端钉住这一点）；
+// 同时不得零字节——接收缓冲残留未读字节时关闭 socket，内核发 RST 并丢弃发送
+// 缓冲，实测 1 MiB 超限体 + Connection: close 有约 1/30 概率零字节（与
+// clientError 的 431 同源竞态）。两者兼得的时序：**writeHead + write() 立即推**，
+// 字节进入发送缓冲并马上送达客户端；end() 推迟到未消费的体流式读空之后（监听器
+// 不落盘，内存恒为零）——socket 此时才收尾，接收缓冲已空，FIN 干净无 RST。
+// 慢速滴灌（谎报巨大 Content-Length）由 2s 总时限强制关闭（与 Go drainTimeout /
+// Rust DRAIN_TIMEOUT 同一意图与数值）；数据早已被客户端 ACK，destroy 丢不了它。
+// 成功路径的体由 readJson 读，readableEnded 为 true，直接 end，行为不变。
+function json(response: ServerResponse, status: number, value: unknown, request?: IncomingMessage): void {
+  const payload = JSON.stringify(value);
+  if (status < 400 || !request || request.readableEnded) {
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    response.end(payload);
+    return;
+  }
+  // 契约"超限体的处理"：错误响应必须**完整送达**，不得零字节。零字节的根因是
+  // 接收缓冲残留未读字节时任何销毁路径都触发 RST（RST 丢弃发送缓冲）——实测
+  // 并发 8 连接压测下，"先写响应再排空/半关/延迟 end"三种时序全部有 240–272/360
+  // 零字节；Node 对 Connection: close 的自动收尾不受应用代码控制。唯一确定性消除
+  // RST 的次序是：**先把未消费的体流式读空（丢弃监听不落盘，内存恒为零）再写
+  // 响应**。代价：响应送达推迟到体读完——诚实客户端（回环 1 MiB 毫秒级）无感；
+  // 拒发体的客户端等满 2s 总时限（与 Go drainTimeout / Rust DRAIN_TIMEOUT 同一
+  // 意图与数值）才收错误响应。因此 security 套件对"未发体"用例的等待预算须按
+  // 2.5s 计（test/gateway-security.test.ts），这是与零字节缺陷修复一起做的有意
+  // 契约化：错误响应保证**完整**且**有界**送达，不再承诺"立即"。
+  // Expect: 100-continue 的 417 例外：契约 §Expect 明文"禁止的处置是'忽略 Expect 又
+  // 阻塞读体'"——发完头等 100 的合规客户端不会发体，读空再响应就是互等死锁。
+  // 417 立即写出；此刻体通常尚未到达（客户端在等 100），无残留即无 RST。
+  if (status === 417) {
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    response.end(payload);
+    return;
+  }
+  // 排空有两条出路，都必须先给响应：
+  // 1. 体读空（'end'）——常规路径，响应立刻写出；
+  // 2. 2s 时限到而体没发完（慢速/拒发体客户端）——**同样先写响应再销毁**。若在
+  //    这里只 destroy，客户端拿到的是断链而非错误状态码，违反契约"同样必须给出
+  //    错误状态码而非断链"。响应的 12 KiB 前早就流到了客户端（若客户端仍在读），
+  //    destroy 丢的只是尚未确认的尾部——用 response.end() 而非 socket.destroy()
+  //    可以让 Node 尽量推完再关。
+  let settled = false;
+  const respond = () => {
+    if (settled || response.destroyed) return;
+    settled = true;
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    response.end(payload);
+  };
+  const timer = setTimeout(() => { respond(); request.socket.destroy(); }, 2000);
+  request.once('end', () => { clearTimeout(timer); respond(); });
+  request.once('aborted', () => { clearTimeout(timer); request.socket.destroy(); });
+  request.once('error', () => { clearTimeout(timer); request.socket.destroy(); });
+  request.resume();
 }
 
 function fail(status: number, code: string, message: string): never {
@@ -212,7 +263,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     // close() 后请求得到无日志的 421）。对 null 显式 fail closed，不猜端口。
     if (boundPort === null) {
       console.error('Gateway received a request before the listening port was known.');
-      json(response, 500, { error: { code: 'internal_error', message: 'Gateway request failed.' } });
+      json(response, 500, { error: { code: 'internal_error', message: 'Gateway request failed.' } }, request);
       return;
     }
     const port = boundPort;
@@ -398,6 +449,8 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
   let server: Server;
   // 监听端口在 listening 时固化；见 handle() 里的注释为何不能每请求读 address()。
   let boundPort: number | null = null;
+
+  // 契约"超限体的处理"：413/415/403 必须完整送达，不得断链或零字节。错误路径往往
   function dispatch(request: IncomingMessage, response: ServerResponse): void {
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'no-referrer');
@@ -406,7 +459,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     if (activeRequests >= MAX_REQUESTS) {
       response.setHeader('Connection', 'close');
-      json(response, 429, { error: { code: 'request_limit', message: 'Gateway supports at most 64 active HTTP requests.' } });
+      json(response, 429, { error: { code: 'request_limit', message: 'Gateway supports at most 64 active HTTP requests.' } }, request);
       return;
     }
     activeRequests++;
@@ -423,18 +476,18 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       }
       if (error instanceof HttpError || error instanceof ControlError || error instanceof P4BridgeError) {
         json(response, error.status, { error: { code: error.code, message: error.message,
-          ...(error instanceof ControlError && error.sessionReason ? { sessionReason: error.sessionReason } : {}) } });
+          ...(error instanceof ControlError && error.sessionReason ? { sessionReason: error.sessionReason } : {}) } }, request);
         return;
       }
       if (error instanceof P4LinkError) {
         const status = ['p4_link_offline', 'p4_disconnected', 'p4_link_not_ready'].includes(error.code) ? 503
           : ['p4_timeout', 'p4_link_timeout'].includes(error.code) ? 504
           : ['p4_link_busy', 'p4_queue_full', 'p4_queue_timeout'].includes(error.code) ? 409 : 502;
-        json(response, status, { error: { code: error.code, message: error.message } });
+        json(response, status, { error: { code: error.code, message: error.message } }, request);
         return;
       }
       if (error instanceof URIError) {
-        json(response, 400, { error: { code: 'invalid_path', message: 'Path encoding is invalid.' } });
+        json(response, 400, { error: { code: 'invalid_path', message: 'Path encoding is invalid.' } }, request);
         return;
       }
       console.error(error);

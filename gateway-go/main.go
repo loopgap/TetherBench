@@ -37,6 +37,10 @@ const (
 	maxNameLen       = 64
 	heartbeatTimeout = 15 * time.Second
 	sweepInterval    = 1 * time.Second
+	// drainTimeout bounds the post-response body drain: a client that declares a
+	// huge Content-Length and dribbles bytes can otherwise pin the connection for
+	// Server.ReadTimeout (measured 30s). Mirrors Rust's DRAIN_TIMEOUT.
+	drainTimeout = 2 * time.Second
 )
 
 var (
@@ -260,6 +264,13 @@ func readJSON(r *http.Request) (any, *httpError) {
 	if len(body) == 0 {
 		return nil, fail(400, "empty_body", "A JSON request body is required.")
 	}
+	// 契约 §JSON 解析的边界语义：非法 UTF-8 一律拒绝。json.Unmarshal 对字符串内
+	// 的非法字节是**静默有损接受**（替换 U+FFFD，实测 {"n":"a\xff"} 解析成功），
+	// 故必须像参考实现的 isUtf8 前置门禁一样显式校验。有损解码会改写 JSON 文本
+	// 语义——信任边界上的输入校验，fail-closed 优先。
+	if !utf8.Valid(body) {
+		return nil, fail(400, "invalid_json", "Request body must contain valid UTF-8 JSON.")
+	}
 	var v any
 	if json.Unmarshal(body, &v) != nil {
 		return nil, fail(400, "invalid_json", "Request body is not valid JSON.")
@@ -361,7 +372,9 @@ func allowedMethodsFor(pathname string) []string {
 	switch {
 	case reHeartbeat.MatchString(pathname), reDeviceSessions.MatchString(pathname), reExchange.MatchString(pathname):
 		return []string{"POST"}
-	case reDevicePath.MatchString(pathname), reSessionPath.MatchString(pathname):
+	case reSessionPath.MatchString(pathname):
+		return []string{"GET", "DELETE"}
+	case reDevicePath.MatchString(pathname):
 		return []string{"DELETE"}
 	}
 	return nil
@@ -401,6 +414,37 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	// 排空必须在**任何**提前返回之前注册，包括下面的 boundary 与体积检查：契约
+	// "超限体的处理"要求 413/415/403 完整送达，且不得断链或零字节。接收缓冲里残留
+	// 未读字节时关闭连接，TCP 会发 RST 并丢弃发送缓冲——实测症状正是
+	// `Connection: close` + 未读体得到零字节响应（keep-alive 下 net/http 自行排空，
+	// 故既有套件用 fetch 测超限体时完全不复现）。
+	//
+	// 上限必须是**全部已声明字节**，不能是一个与体积无关的常数：排空不足等于没排空，
+	// 剩余字节照样触发 RST（实测 1 MiB 体配 32 KiB 上限仍有 1–2/6 次零字节，而
+	// Node/Rust 6/6 干净）。io.Copy 到 Discard 是流式的，内存恒为 8 KiB 缓冲；
+	// 慢速客户端由下面的 SetReadDeadline 总时限兜住，与 Rust 的 DRAIN_TIMEOUT 同法。
+	if r.Body != nil {
+		defer func() {
+			rc := http.NewResponseController(w)
+			// 先把已写好的响应推出去，再排空。net/http 在 ServeHTTP 返回后才 flush，
+			// 而 defer 跑在返回之前——不显式 Flush 的话排空会**推迟**响应送达：
+			// 实测停滞客户端（声明超限 CL 后一个字节都不发）不 Flush 时要等满排空
+			// 时限 2003ms 才收到 413，Flush 后是 1ms。
+			_ = rc.Flush()
+			// SetReadDeadline 是排空的**总时限**：谎报巨大 Content-Length 再无限滴灌
+			// 的客户端只能钉住这条连接 2s，而不是 Server.ReadTimeout 的 30s（实测值）。
+			// deadline 只影响本请求剩余读取，响应已经送达，不丢数据。
+			_ = rc.SetReadDeadline(time.Now().Add(drainTimeout))
+			// chunked（ContentLength < 0）边界不可预知，只排到契约上限即止；
+			// net/http 已把定长 Body 的读取封顶在 ContentLength，故无需再限一次。
+			if r.ContentLength >= 0 {
+				io.Copy(io.Discard, r.Body) //nolint:errcheck // 排空失败即断开，无需处置
+			} else {
+				io.Copy(io.Discard, io.LimitReader(r.Body, maxBodyBytes+1)) //nolint:errcheck
+			}
+		}()
+	}
 	// Host/Origin 边界检查先于体积检查（契约"校验优先级"第 2、3 步在第 4 步之前）：
 	// 来自不允许的 Origin/Host 的请求，连它的请求体大小都不该被检视。放在 413 之后
 	// 会让"既超限又跨源"的请求返回 413 而非 403/421，与参考实现分歧。
@@ -419,9 +463,6 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Spec invariant 1: bodies ignored by an endpoint must still be consumed
 	// (bounded) so the keep-alive connection stays reusable. Drain happens after
 	// the response is written, so it never delays the reply.
-	if r.Body != nil {
-		defer io.Copy(io.Discard, io.LimitReader(r.Body, maxBodyBytes+1))
-	}
 	if herr := g.route(w, r); herr != nil {
 		writeJSON(w, herr.status, errorEnvelope{Error: errorPayload{Code: herr.code, Message: herr.message}})
 	}
@@ -486,6 +527,21 @@ func (g *gateway) boundary(r *http.Request) *httpError {
 	// 403 fail-closed），这里用 Values+Join 逐字节对齐。
 	if origin := strings.Join(r.Header.Values("Origin"), ", "); origin != "" && !slices.Contains(g.allowedOrigins, origin) {
 		return fail(403, "origin_not_allowed", "Cross-origin requests are not allowed.")
+	}
+	// 校验优先级第 4 步：Sec-Fetch-Site。浏览器对跨站/同站请求可能不带 Origin，
+	// 只查 Origin 会让这类请求长驱直入（实测 DELETE 能一路走到资源查询）。
+	// same-origin 与 none 放行，与参考实现 server.ts 逐条对齐。
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "cross-site", "same-site":
+		return fail(403, "origin_not_allowed", "Cross-origin requests are not allowed.")
+	}
+	// 校验优先级第 6 步：Content-Encoding。压缩体不解析，只接受单个 identity。
+	// Header.Get 只返回首个值，会把 `identity, identity` 误判为合法；参考实现读到
+	// 的是逗号折叠串并对整串做大小写敏感的精确比对，故这里用 Values+Join 逐字节
+	// 对齐（`IDENTITY`、重复值、任何压缩编码都拒绝）。放在体积检查（第 7 步）之前，
+	// 故既压缩又超限的请求是 415 而非 413。
+	if values := r.Header.Values("Content-Encoding"); len(values) > 0 && strings.Join(values, ", ") != "identity" {
+		return fail(415, "unsupported_content_encoding", "Compressed request bodies are not supported.")
 	}
 	return nil
 }
@@ -662,6 +718,25 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 			return fail(413, "data_too_large", "Simulated data exceeds 4096 bytes.")
 		}
 		writeJSON(w, 200, exchangeResponse{Data: data, ByteLength: len(data)})
+		return nil
+	}
+
+	// GET /api/v1/sessions/{id}（契约 mock-gateway-api.md §会话生命周期）：控制台
+	// app.ts 每次加载都调它恢复上次会话，且只容忍 404（其余状态直接抛出）。缺这条
+	// 路由会让控制台在 Go/Rust 后端上恢复会话即崩，而既有一致性套件从不调用它，
+	// 故这个缺口能穿过所有门禁——现已补上用例（见 test/conformance.test.mjs）。
+	if m := reSessionPath.FindStringSubmatch(pathname); method == "GET" && m != nil {
+		id, herr := decodeSegment(m[1])
+		if herr != nil {
+			return herr
+		}
+		g.mu.Lock()
+		s := g.sessions[id]
+		g.mu.Unlock()
+		if s == nil {
+			return fail(404, "session_not_found", "Session is not active.")
+		}
+		writeJSON(w, 200, sessionResponse{ID: s.id, DeviceID: s.deviceID, CreatedAt: s.createdAt})
 		return nil
 	}
 

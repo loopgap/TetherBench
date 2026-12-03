@@ -209,11 +209,15 @@ impl<'a> P<'a> {
             let c = *self.b.get(self.i).ok_or(())?;
             self.i += 1;
             match c {
-                // 有损解码，与 Node 的 Buffer.toString('utf8') 一致：字符串内的非法
-                // UTF-8 字节按序替换为 U+FFFD 后继续解析，而不是整体拒绝。Go 的
-                // encoding/json 同样接受并替换。三者曾在此分歧（Rust 400 / Node+Go 201），
-                // 按"2 对 1 向参考实现看齐"裁决修 Rust。
-                b'"' => return Ok(String::from_utf8_lossy(&out).into_owned()),
+                // 严格 UTF-8（契约 §JSON 解析的边界语义，2026-12-04 裁决反转）：字符串
+                // 内的非法 UTF-8 字节整体拒绝（400 invalid_json），不再有损替换。旧注释
+                // 说"Node/Go 有损接受，2 对 1 修 Rust"——裁决依据过期：Node 的 isUtf8
+                // 前置门禁落地后三实现里 Node 是拒绝方，本轮把 Go 也补上校验，三方统一
+                // fail-closed。有损解码会改写 JSON 文本语义（同一份原始字节可能被解读
+                // 成不同字符串），信任边界上的输入校验拒绝优先于宽容。
+                // 孤立代理项（\uD800 转义）仍替换为 U+FFFD——那是**合法 UTF-8** 的
+                // 合规差异（见 ADR 0010），与本条的字节级非法不同层。
+                b'"' => return Ok(String::from_utf8(out).map_err(|_| ())?),
                 b'\\' => {
                     let e = *self.b.get(self.i).ok_or(())?;
                     self.i += 1;

@@ -58,7 +58,7 @@
 9. 路由（`404 not_found` / `405 method_not_allowed`）与静态文件服务。
 10. **无体的 `POST` 端点**（heartbeat、sessions 创建、P4 ping/disconnect）收到体即 `400 unexpected_body`，且在该路由的资源查询之前——故向不存在的设备发带体心跳是 `400 unexpected_body`，空体心跳才是 `404 device_not_found`。
 11. 媒体类型（`415 unsupported_media_type`，无需读体即可判定）。
-12. 空体（`400 empty_body`）→ JSON 解析（`400 invalid_json` / `400 invalid_utf8`）→ 字段校验（对象性 → id → name → capabilities → 去重）。
+12. 空体（`400 empty_body`）→ JSON 解析（`400 invalid_json`，含非法 UTF-8 字节，见"JSON 解析的边界语义"）→ 字段校验（对象性 → id → name → capabilities → 去重）。
 
 `unexpected_body`（无体端点收到了体）与 `empty_body`（带体端点收到空体）是两个不同的错误码，不可互换。
 
@@ -70,7 +70,9 @@
 
 ## JSON 解析的边界语义
 
-- **非法 UTF-8 字节（有损解码，必须接受）。** 请求体字符串内的非法 UTF-8 字节按序替换为 U+FFFD 后继续解析，**不得**因单个非法字节整体拒绝（`400 invalid_json`）。Node 的 `Buffer.toString('utf8')`、Go 的 `encoding/json`、Rust 的 `String::from_utf8_lossy` 均为此行为。三者曾在此分歧（Rust 一度严格拒绝），按"向参考实现看齐"裁决统一。故 `{"name":"<0xff>"}` 应 `201` 并把 `name` 存为 U+FFFD，而非 `400`。
+- **非法 UTF-8 字节（必须拒绝，`400 invalid_json`）。** 请求体含非法 UTF-8 字节时一律拒绝，**不得**有损解码（替换为 U+FFFD）后继续接受。理由是有损解码会**改写 JSON 文本的语义**：同一份原始字节在不同层可能被解读成不同字符串，两个不同的非法序列还可能塌缩成同一个 `name`，于是客户端发出的与服务端存储的不再是同一个值。这是信任边界上的输入校验，fail-closed 优先于宽容——参见 `gateway-http.md` §输入与资源限制的"严格 UTF-8"，以及 `test/gateway-security.test.ts` 的用例 `Gateway rejects invalid UTF-8 instead of changing JSON text during decoding`。故 `{"name":"<0xff>"}` 是 `400 invalid_json`，不是 `201`。
+
+  > **本节曾写反，已更正。** 旧文本要求"有损解码后接受"（`201` 存 U+FFFD）。更正时的实际分歧是 Node `400`（`isUtf8()` 前置门禁）对 Go/Rust `201`（`json.Unmarshal` 对字符串内非法字节**静默有损接受**；Rust 曾按"2 对 1 向参考看齐"裁决被改坏成有损解码）。裁决反转的依据不是多数票，而是 fail-closed 原则 + 同仓 `gateway-http.md` 的"严格 UTF-8" + 参考实现自带的安全测试三方一致。Go 补 `utf8.Valid` 门禁、Rust 恢复 `String::from_utf8` 严格拒绝后，三实现统一为 `400`。教训记入 [ADR 0010](../docs/adr/0010-conformance-and-differential-testing.md)：**"向参考实现看齐"只在参考行为无争议时可用；参考实现后来补上门禁，旧裁决就成了把它改坏的依据。**
 - **孤立代理项（lone surrogate，实现自定）。** 对 `\ud800x` 这类无法配对成合法标量的转义，有两种合规处置：（a）保留该码元并在序列化时转义回 `"\ud800"`（Node/V8 的宽松行为）；（b）替换为 U+FFFD（Go/Rust，符合 RFC 8259 对字符串必须是合法 Unicode 的要求）。两者均合规；差分测试对该用例只比对状态码（都 `201`），不比对回显的 `name` 字节。合法设备名不含孤立代理项，故此差异不影响任何真实客户端。
 - **嵌套深度（实现自定，但必须计"嵌套"而非"累计"）。** 递归下降解析器需限制嵌套深度以防栈溢出；上限值由实现自定（Rust 取 64，Node/V8 实测到 10 万层不拒）。关键约束：深度必须按**当前嵌套层数**计（进入容器 +1、离开 -1），**不得**按文档中容器的累计总数计——后者会让一个只有 2 层嵌套但含 64 个空数组的扁平 JSON 被误拒，而参考实现正常接受。合法设备 JSON 的嵌套 ≤4 层（对象 → capabilities 数组 → 字符串），永不触及任何合理上限。因上限值实现自定，**深度超限时返回的 `error.code` 也实现自定**：Rust（上限 64）在解析阶段拒绝，返回 `400 invalid_json`；Node/Go（无实际上限）解析成功、由字段校验拒绝，返回 `400 invalid_capabilities`。状态码同为 `400`，合法客户端（嵌套 ≤4 层）永不触及，故此差异不可观测于任何真实请求。
 
@@ -103,6 +105,7 @@
 | `DELETE /api/v1/devices/{id}` | 必须为空 | `200` `{ "disconnected": true, "releasedSession": bool }` |
 | `POST /api/v1/devices/{id}/sessions` | 必须为空 | `201` `{ "id", "deviceId", "createdAt" }` |
 | `POST /api/v1/sessions/{id}/exchange` | `{ "data": string }` | `200` `{ "data", "byteLength" }` |
+| `GET /api/v1/sessions/{id}` | 无 | `200` `{ "id", "deviceId", "createdAt" }`；会话不存在或已释放 `404 session_not_found` |
 | `DELETE /api/v1/sessions/{id}` | 必须为空 | `200` `{ "released": true, "id" }` |
 | `GET /` | 无 | `200` `apps/console/index.html`（源文件） |
 | `GET /styles.css` | 无 | `200` `apps/console/styles.css`（源文件） |
