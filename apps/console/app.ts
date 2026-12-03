@@ -13,13 +13,14 @@ interface RequestOptions { method?: string; body?: unknown }
 type ElementId = 'project-version' | 'refresh-button' | 'connect-button'
   | 'device-count' | 'device-list' | 'selected-name' | 'selected-id' | 'session-state' | 'acquire-button'
   | 'release-button' | 'disconnect-button' | 'exchange-form' | 'exchange-data' | 'exchange-button'
-  | 'exchange-result' | 'announcer';
+  | 'exchange-result' | 'announcer' | 'prototype-error';
 
 const api = '/api/v1';
 const elementIds: ElementId[] = [
   'project-version', 'refresh-button', 'connect-button', 'device-count', 'device-list',
   'selected-name', 'selected-id', 'session-state', 'acquire-button', 'release-button', 'disconnect-button',
   'exchange-form', 'exchange-data', 'exchange-button', 'exchange-result', 'announcer',
+  'prototype-error',
 ];
 const elements = Object.fromEntries(elementIds.map((id) => {
   const element = document.getElementById(id);
@@ -174,18 +175,41 @@ async function loadDevices(): Promise<void> {
   render();
 }
 function refresh(): Promise<void> {
-  refreshPromise ??= loadDevices().finally(() => { refreshPromise = null; });
+  refreshPromise ??= loadDevices()
+    .then(() => { clearPrototypeError(); }) // 网关恢复后清陈旧错误
+    .finally(() => { refreshPromise = null; });
   return refreshPromise;
 }
 function unavailable(error: unknown): void {
-  announce(errorMessage(error));
+  // 双写：#announcer 供屏幕阅读器，但视觉上被裁剪成 1x1——视力正常的用户在
+  // Gateway 停止等失败下原先看不到任何提示（MEDIUM 审计项）。可见节点复用
+  // .inline-message.error 样式。
+  const message = errorMessage(error);
+  const node = elements['prototype-error'];
+  node.textContent = message;
+  node.hidden = false;
+  announce(message);
+}
+
+function clearPrototypeError(): void {
+  const node = elements['prototype-error'];
+  node.textContent = '';
+  node.hidden = true;
 }
 async function mutate(action: () => Promise<void>): Promise<void> {
   if (busy) return;
   busy = true;
   render();
-  try { await action(); } catch (error) { announce(errorMessage(error)); }
-  finally { busy = false; render(); }
+  try {
+    await action();
+    clearPrototypeError(); // 成功后清掉上一次的可见错误，避免陈旧提示滞留
+  } catch (error) {
+    const message = errorMessage(error);
+    const node = elements['prototype-error'];
+    node.textContent = message;
+    node.hidden = false;
+    announce(message);
+  } finally { busy = false; render(); }
 }
 elements['refresh-button'].addEventListener('click', () => refresh()
   .then(() => announce('设备列表已刷新。')).catch(unavailable));

@@ -8,7 +8,9 @@
   -webkit-font-smoothing: antialiased;
   scroll-padding-top: 90px;
   --ink: #232839;
-  --muted: #687186;
+  /* WCAG AA：--muted 家族渲染在渐变面（#eef1ff/#f1f3f9）上，原 #687186 实测 4.35-4.41
+     低于 4.5。加深到 4.82+；消费方包括 .subheading/.facts dt/.probe-meta/.nav-caption。 */
+  --muted: #616a7e;
   --line: #e4e7ef;
   --surface: #fff;
   --accent: #3659d9;
@@ -57,7 +59,7 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
 .service-pill { display: flex; align-items: center; gap: 8px; }
 .state-dot { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: #b97c27; box-shadow: 0 0 0 4px #b97c270d; transition: background-color 180ms; }
 .state-dot.online { background: #5272dc; box-shadow: 0 0 0 4px #5272dc0d; animation: status-pulse 2.8s ease-in-out infinite; }
-.version { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; color: #71798b; font: 10px var(--mono); }
+.version { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font: 10px var(--mono); }
 .workspace-shell { display: flex; min-height: calc(100dvh - 76px); }
 .sidebar { position: sticky; top: 76px; display: flex; flex-direction: column; flex: 0 0 224px; align-self: flex-start; min-height: calc(100dvh - 76px); padding: 30px 18px 20px; border-right: 1px solid var(--line); background: linear-gradient(180deg, #fafbfe, #f1f3f9); }
 .nav-group + .nav-group { margin-top: 30px; }
@@ -110,7 +112,7 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
 .metric span { display: block; color: var(--muted); font-size: 12px; }
 .metric strong { display: block; margin-top: 3px; font-size: clamp(25px, 3vw, 32px); font-weight: 650; letter-spacing: -.04em; line-height: 1.2; font-variant-numeric: tabular-nums; }
 .metric .icon { position: absolute; top: 2px; right: 16px; width: 16px; height: 16px; color: #7483ac; }
-.metric small { margin-left: 8px; color: #707b95; font-size: 10px; font-weight: 400; letter-spacing: 0; }
+.metric small { margin-left: 8px; color: var(--muted); font-size: 10px; font-weight: 400; letter-spacing: 0; }
 .section-heading { min-height: 40px; margin-bottom: 15px; }
 .section-heading h3 { font-size: 14px; }
 .section-heading p { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
@@ -155,7 +157,7 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
 .connection-steps li { position: relative; display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 12px; padding: 0 0 20px; }
 .connection-steps li:last-child { padding-bottom: 0; }
 .connection-steps li:not(:last-child)::after { content: ''; position: absolute; left: 12px; top: 30px; bottom: 4px; border-left: 1px solid #e0e5f2; }
-.step-number { display: grid; place-items: center; width: 26px; height: 26px; border: 1px solid #dfe5f5; border-radius: 9px; color: #6a78aa; background: #f3f5fe; font: 10px var(--mono); }
+.step-number { display: grid; place-items: center; width: 26px; height: 26px; border: 1px solid #dfe5f5; border-radius: 9px; color: #606e9c; background: #f3f5fe; font: 10px var(--mono); }
 .connection-steps strong { font-size: 11px; font-weight: 550; color: #505c7d; }
 .connection-steps p { margin: 3px 0 0; color: var(--muted); font-size: 10px; line-height: 1.7; }
 
@@ -262,7 +264,7 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
 @keyframes scan-turn { to { transform: rotate(360deg); } }
 @keyframes status-pulse { 0%, 100% { box-shadow: 0 0 0 3px #5272dc0d; } 50% { box-shadow: 0 0 0 6px #5272dc18; } }
 [aria-busy="true"] [data-action="discover"] .icon { animation: scan-turn 1.4s linear infinite; }
-@media (max-width: 1000px) { .sidebar { flex-basis: 198px; padding-inline: 12px; } .topbar { gap: 18px; padding-inline: 24px; } .brand { min-width: 162px; } .workspace-location { gap: 10px; } .nav-caption span { display: none; } .service-state { gap: 10px; } .metric { padding-inline: 21px; } .metric .icon { right: 18px; } }
+@media (max-width: 1000px) { .sidebar { flex-basis: 198px; padding-inline: 12px; } .topbar { gap: 18px; padding-inline: 24px; } .brand { min-width: 162px; } .workspace-location { gap: 10px; } .service-state { gap: 10px; } .metric { padding-inline: 21px; } .metric .icon { right: 18px; } }
 @media (max-width: 800px) { .workspace-location { display: none; } .sidebar { flex-basis: 180px; } .console-main, #prototype-view { padding-inline: 24px; } .page-heading { flex-wrap: wrap; gap: 18px; } .metric .icon { display: none; } .workspace-tabs a { padding-inline: 12px; } .workspace-footer { margin-inline: 24px; } .session-content { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 680px) {
   :root { scroll-padding-top: 82px; scroll-padding-bottom: calc(82px + env(safe-area-inset-bottom)); }

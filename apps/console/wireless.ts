@@ -82,7 +82,7 @@ const actionIcons: Record<string, string> = {
   discover: 'radar', reconnect: 'refresh', 'retry-gateway': 'refresh', 'p4-jump': 'link', acquire: 'link', release: 'link', status: 'refresh', disable: 'stop', reboot: 'power',
   'ota/activate': 'upload', 'ota/abort': 'stop', 'boot-confirm': 'shield', 'wifi/scan': 'wifi',
   'target-ota/info': 'refresh', 'target-ota/status': 'refresh', 'target-ota/activate': 'upload', 'target-ota/abort': 'stop',
-  'adapter-start': 'play', 'adapter-stop': 'stop', 'band/commit': 'swap', clear: 'stop',
+  'adapter-start': 'play', 'adapter-stop': 'stop', clear: 'stop',
 };
 const TARGET_OTA_PHASES = ['空闲', '接收中', '已校验，待激活', '目标试启动中', '已确认', '已中止', '已回滚', '失败'] as const;
 const TARGET_BOOT_RESULTS = ['无', '待试启动', '已确认', '已回滚'] as const;
