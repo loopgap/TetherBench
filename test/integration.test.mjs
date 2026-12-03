@@ -123,9 +123,18 @@ describe('end-to-end closed loop', { skip: enabled ? false : 'set TETHERBENCH_IN
   });
 
   it('enforces session exclusivity across separate CLI invocations', async () => {
-    const listed = parseJson((await cli('devices', '--json')).out);
-    const target = listed.devices.find((device) => device.id.startsWith('it-sim') && !device.sessionActive);
-    if (!target) return; // 所有探针都被占用时跳过，仍验证了互斥语义
+    // 轮询而非单次快照：上一个用例刚 release，设备状态回落有短暂延迟。
+    // 但拿不到空闲探针必须是失败——原写法是 `if (!target) return;` 并注释"仍验证了
+    // 互斥语义"，那是假的：提前 return 让 it() 直接判绿，这个用例唯一的职责
+    // （验证互斥）一条断言都没跑。测试静默变空壳比实现缺陷更难发现。
+    let target = null;
+    for (let attempt = 0; attempt < 5 && !target; attempt += 1) {
+      const listed = parseJson((await cli('devices', '--json')).out);
+      assert.ok(listed, 'devices --json must emit valid JSON');
+      target = listed.devices.find((device) => device.id.startsWith('it-sim') && !device.sessionActive);
+      if (!target) await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    assert.ok(target, 'a simulated probe must become free, otherwise exclusivity is unverified');
     const first = parseJson((await cli('acquire', '--id', target.id, '--json')).out);
     assert.ok(first?.id);
     const second = await cli('acquire', '--id', target.id, '--json');

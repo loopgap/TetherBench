@@ -73,6 +73,31 @@ function rawHost() {
   return `Host: 127.0.0.1:${new URL(baseUrl).port}`;
 }
 
+// 按响应自己的分帧方式取出体字节。三个实现合法地选不同分帧（Node 对 413 走
+// chunked，Go/Rust 给 Content-Length），契约"超限体的处理"只要求错误体完整可达。
+// 直接 JSON.parse 头后的原始字节会把 chunked 的长度前缀当成 JSON，故必须先解码。
+function rawBodyOf(text) {
+  const headerEnd = text.indexOf('\r\n\r\n');
+  if (headerEnd < 0) return '';
+  const head = text.slice(0, headerEnd);
+  const rest = text.slice(headerEnd + 4);
+  if (/transfer-encoding:\s*chunked/i.test(head)) {
+    let out = '';
+    let cursor = 0;
+    for (;;) {
+      const lineEnd = rest.indexOf('\r\n', cursor);
+      if (lineEnd < 0) break;
+      const size = Number.parseInt(rest.slice(cursor, lineEnd).trim(), 16);
+      if (!Number.isFinite(size) || size === 0) break;
+      out += rest.slice(lineEnd + 2, lineEnd + 2 + size);
+      cursor = lineEnd + 2 + size + 2;
+    }
+    return out;
+  }
+  const declared = Number((head.match(/content-length:\s*(\d+)/i) ?? [])[1] ?? NaN);
+  return Number.isFinite(declared) ? rest.slice(0, declared) : rest;
+}
+
 function firstStatus(text) {
   return Number((text.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1] ?? 0);
 }
@@ -316,16 +341,22 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       Buffer.from(deep),
       Buffer.alloc(0),
     ];
-    for (const raw of hostile) {
+    // 不吞 fetch 异常。原写法是 `.catch(() => null)` 加 `if (result)`：网关若对每个
+    // 敌意连接直接 RST 而一个字节都不回，三个 fetch 全抛，断言一条不跑，测试照样绿。
+    // 而"连接被关掉却没收到响应"恰恰是本套件要抓的缺陷（见 gateway-security.test.ts
+    // 的 zero-byte 断言）。契约对每种敌意体都要求给出终态响应。
+    // await fetch() 本身不抛即证明每个敌意体都得到了响应而非断链，无需计数。
+    for (const [index, raw] of hostile.entries()) {
       const result = await fetch(new URL('/api/v1/devices', baseUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: raw.length === 0 ? undefined : raw,
-      }).catch(() => null);
-      if (result) {
-        assert.ok(result.status >= 400 && result.status < 600, `expected 4xx/5xx, got ${result.status}`);
-        await result.text().catch(() => {});
-      }
+      });
+      assert.ok(result.status >= 400 && result.status < 600,
+        `hostile body ${index} expected 4xx/5xx, got ${result.status}`);
+      // 体读取失败 = 响应被截断（半关连接 / RST 丢弃发送缓冲），同样是缺陷。
+      const text = await result.text();
+      assert.ok(text.length > 0, `hostile body ${index} got a status but a truncated body`);
     }
     assert.equal((await api('/api/v1/health')).status, 200);
   });
@@ -507,7 +538,9 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
 
     const traversal = await fetch(new URL('/../VERSION', baseUrl));
     assert.ok([400, 404].includes(traversal.status), `path traversal must not serve VERSION, got ${traversal.status}`);
-    const text = await traversal.text().catch(() => '');
+    // 不吞体读取异常：`.catch(() => '')` 会让"连接被截断"与"干净的 404"不可区分，
+    // 于是空字符串永远不含 'alpha'，这行断言在响应被截断时静默通过。
+    const text = await traversal.text();
     assert.ok(!text.includes('alpha'), 'VERSION content must not leak');
   });
 
@@ -515,6 +548,224 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     const result = await api('/api/v1/devices', { method: 'DELETE' });
     assert.equal(result.status, 405);
     assert.ok(result.headers.get('allow')?.includes('POST'), 'Allow header must list POST');
+  });
+
+  it('rejects cross-site and same-site requests by Sec-Fetch-Site even without Origin', async () => {
+    // 校验优先级第 4 步。浏览器发跨站请求时可以不带 Origin（也允许带匹配的 Origin），
+    // 只查 Origin 等于没有这道 CSRF 防线。Go/Rust 曾完全缺失这一步：cross-site 的
+    // DELETE 能一路走到资源查询，拿到 404 device_not_found 而不是 403。
+    for (const site of ['cross-site', 'same-site']) {
+      const response = await fetch(new URL('/api/v1/health', baseUrl), { headers: { 'Sec-Fetch-Site': site } });
+      assert.equal(response.status, 403, `Sec-Fetch-Site: ${site} must be rejected`);
+      assert.equal((await response.json()).error.code, 'origin_not_allowed');
+    }
+    for (const site of ['same-origin', 'none']) {
+      const response = await fetch(new URL('/api/v1/health', baseUrl), { headers: { 'Sec-Fetch-Site': site } });
+      assert.equal(response.status, 200, `Sec-Fetch-Site: ${site} must be allowed`);
+      await response.arrayBuffer();
+    }
+    // 缺失 Sec-Fetch-Site（非浏览器客户端）不得被拒。
+    assert.equal((await api('/api/v1/health')).status, 200);
+
+    // 状态变更路径同样受保护：被拒必须发生在资源查询之前，故是 403 而非 404。
+    const response = await rawSend([
+      `DELETE /api/v1/devices/${uniqueId('csrf')} HTTP/1.1`,
+      rawHost(),
+      'Sec-Fetch-Site: cross-site',
+      'Content-Length: 0',
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    assert.equal(firstStatus(response), 403, 'a cross-site state-changing request must be refused, not routed');
+    assert.match(response, /origin_not_allowed/);
+  });
+
+  it('refuses a body the client declared compressed, before checking its size', async () => {
+    // 校验优先级第 6 步。Go/Rust 曾把客户端声明为 gzip 的体当原始 JSON 解析。
+    // 缺失这一步还会静默重排第 6/7 与第 6/10 的优先级，故三种叠加都钉住。
+    const payload = JSON.stringify({ ...vectors.device, id: uniqueId('ce') });
+    const withEncoding = (encoding) => rawSend([
+      'POST /api/v1/devices HTTP/1.1',
+      rawHost(),
+      'Content-Type: application/json',
+      `Content-Encoding: ${encoding}`,
+      `Content-Length: ${Buffer.byteLength(payload)}`,
+      'Connection: close',
+      '',
+      payload,
+    ].join('\r\n'));
+
+    for (const encoding of ['gzip', 'deflate', 'br', 'IDENTITY']) {
+      const response = await withEncoding(encoding);
+      assert.equal(firstStatus(response), 415, `Content-Encoding: ${encoding} must be refused`);
+      assert.match(response, /unsupported_content_encoding/);
+    }
+    // 单个小写 identity 是唯一被接受的值。
+    const identity = await withEncoding('identity');
+    assert.equal(firstStatus(identity), 201, 'a single identity encoding must be accepted');
+
+    // 重复值必须拒绝：只查首个头会把 `identity, identity` 误判为合法。
+    const duplicate = await rawSend([
+      'POST /api/v1/devices HTTP/1.1',
+      rawHost(),
+      'Content-Type: application/json',
+      `Content-Length: ${Buffer.byteLength(payload)}`,
+      'Content-Encoding: identity',
+      'Content-Encoding: identity',
+      'Connection: close',
+      '',
+      payload,
+    ].join('\r\n'));
+    assert.equal(firstStatus(duplicate), 415, 'a repeated Content-Encoding must be refused, not folded to identity');
+
+    // 第 6 步先于第 7 步：既压缩又超限是 415，不是 413。
+    const oversize = await rawSend([
+      'POST /api/v1/devices HTTP/1.1',
+      rawHost(),
+      'Content-Type: application/json',
+      'Content-Encoding: gzip',
+      'Content-Length: 20480',
+      'Connection: close',
+      '',
+      'x'.repeat(20480),
+    ].join('\r\n'));
+    assert.equal(firstStatus(oversize), 415, 'Content-Encoding must be checked before the size limit');
+
+    await cleanupDevice(JSON.parse(payload).id);
+  });
+
+  it('serves GET /api/v1/sessions/{id} with the full session lifecycle', async () => {
+    // 契约端点表曾漏列这条路由，Go/Rust 因而只实现 DELETE——缺口穿过全部门禁，
+    // 因为既有用例从不 GET 它。这不是理论问题：控制台 app.ts 每次加载都调它恢复
+    // 上次会话，且只容忍 404，收到 405 会直接抛出。
+    const id = uniqueId('session-get');
+    await registerDevice({ ...vectors.device, id });
+    try {
+      const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      assert.equal(acquired.status, 201);
+      const sessionId = acquired.body.id;
+
+      const live = await api(`/api/v1/sessions/${sessionId}`);
+      assert.equal(live.status, 200, 'a live session must be readable, not 405');
+      assert.deepEqual(live.body, {
+        id: sessionId,
+        deviceId: id,
+        createdAt: acquired.body.createdAt,
+      }, 'GET must return the same shape as the 201 that created it');
+
+      // 错误方法必须给出与真实路由一致的 Allow。
+      const wrong = await api(`/api/v1/sessions/${sessionId}`, { method: 'PUT' });
+      assert.equal(wrong.status, 405);
+      const allow = (wrong.headers.get('allow') ?? '').split(',').map((method) => method.trim());
+      assert.deepEqual(allow.sort(), ['DELETE', 'GET'], `Allow must list exactly GET and DELETE, got ${allow}`);
+
+      const released = await api(`/api/v1/sessions/${sessionId}`, { method: 'DELETE' });
+      assert.equal(released.status, 200);
+      assert.equal((await api(`/api/v1/sessions/${sessionId}`)).status, 404, 'a released session must 404');
+      assert.equal((await api(`/api/v1/sessions/${randomUUID()}`)).status, 404, 'an unknown session must 404');
+
+      // 设备被删时其会话必须一并消失（不变式 3）。
+      const second = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+      assert.equal(second.status, 201);
+      await api(`/api/v1/devices/${id}`, { method: 'DELETE' });
+      assert.equal((await api(`/api/v1/sessions/${second.body.id}`)).status, 404,
+        'deleting a device must cascade to its session');
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+
+  it('rejects invalid UTF-8 inside a JSON string rather than decoding it lossily', async () => {
+    // 契约 §JSON 解析的边界语义要求拒绝：有损解码会改写 JSON 文本语义（同一份原始
+    // 字节可能被解读成不同字符串，两个不同的非法序列还可能塌缩成同一个 name）。
+    // 非法字节必须放在字符串**值**里且 id 合法——放进 id 会先被 id 正则拒绝，
+    // 于是测的是 id 校验而不是 UTF-8 校验。
+    for (const bytes of [[0xff], [0xff, 0xfe], [0xc3, 0x28]]) {
+      const id = uniqueId('utf8');
+      const body = Buffer.concat([
+        Buffer.from(`{"id":"${id}","name":"a`), Buffer.from(bytes), Buffer.from('","capabilities":[]}'),
+      ]);
+      const result = await api('/api/v1/devices', { method: 'POST', raw: body });
+      assert.equal(result.status, 400,
+        `invalid UTF-8 ${JSON.stringify(bytes)} must be rejected, got ${result.status}`);
+      assert.equal(result.body?.error?.code, 'invalid_json');
+      // 不得留下任何设备：拒绝必须发生在状态变更之前。
+      const listed = await api('/api/v1/devices');
+      assert.equal(listed.body.devices.some((device) => device.id === id), false,
+        'a rejected registration must not create a device');
+    }
+    // 对照：合法 UTF-8（含多字节字符）必须照常接受，否则上面的断言是空跑。
+    const good = uniqueId('utf8-ok');
+    const accepted = await api('/api/v1/devices', {
+      method: 'POST', body: { ...vectors.device, id: good, name: '探针-✓' },
+    });
+    assert.equal(accepted.status, 201);
+    assert.equal(accepted.body.name, '探针-✓');
+    await cleanupDevice(good);
+  });
+
+  it('delivers a complete 413 to a closing connection instead of zero bytes', async () => {
+    // 不变式 6 + "超限体的处理"。接收缓冲里残留未读字节时关闭连接，TCP 会发 RST 并
+    // 丢弃发送缓冲，客户端收零字节。Go 曾把排空 defer 注册在体积检查之后，四条路径
+    // 全部可能零字节；keep-alive 下 net/http 自行排空故不复现——既有用例只用 fetch 测
+    // 超限体，所以这个缺陷穿过了全部门禁。
+    //
+    // 这是**竞态**而非必然：RST 与响应写入的先后取决于调度。实测未修复的 Go 对
+    // 20 KiB 超限体 40 次采样中 7 次零字节（约 17%），单次采样对已损坏实现有约 83%
+    // 概率通过——那正是本套件要消灭的假阴性。未读积压足够大时 RST 必然先于响应：
+    // 1 MiB 体实测把未修复 Go 变成 12/12 确定性零字节。故用 1 MiB 体 + 3 次采样，
+    // 漏检概率（3 次全过）约 0.03%，而合规实现每次都是确定的 413。
+    const id = uniqueId('zero');
+    const oversize = JSON.stringify({ ...vectors.device, id, name: 'x'.repeat(1024 * 1024) });
+    const SAMPLES = 3;
+    for (const path of ['/api/v1/devices', `/api/v1/devices/${id}/heartbeat`, '/api/v1/nope']) {
+      const script = [
+        `POST ${path} HTTP/1.1`,
+        rawHost(),
+        'Content-Type: application/json',
+        `Content-Length: ${Buffer.byteLength(oversize)}`,
+        'Connection: close',
+        '',
+        oversize,
+      ].join('\r\n');
+
+      const statuses = [];
+      for (let sample = 0; sample < SAMPLES; sample += 1) {
+        const response = await rawSend(script);
+        assert.ok(response.length > 0,
+          `${path}: oversize body on a closing connection must not yield zero bytes `
+          + `(sample ${sample + 1}/${SAMPLES} — this is a race, so it fails intermittently)`);
+        assert.equal(firstStatus(response), 413, `${path}: the size limit precedes routing and body checks`);
+        statuses.push(response);
+      }
+
+      // 错误体必须完整可达且可解析，而不是被 RST 截断。三个实现合法地选不同分帧
+      // （Node 对 413 走 chunked，Go/Rust 给 Content-Length），故按响应自己的分帧解码。
+      for (const response of statuses) {
+        const body = rawBodyOf(response);
+        let parsed = null;
+        try {
+          parsed = JSON.parse(body);
+        } catch (error) {
+          assert.fail(`${path}: error body is not complete JSON — ${error.message}; got ${JSON.stringify(body)}`);
+        }
+        assert.deepEqual(parsed.error.code, 'body_too_large');
+
+        // 分帧必须无歧义：定长响应的声明值要等于实际体字节数，chunked 响应要有终止块。
+        // 两者都满足不了就是帧错位——下一个复用请求会把尾字节读成响应的开头。
+        const head = response.slice(0, response.indexOf('\r\n\r\n'));
+        if (/transfer-encoding:\s*chunked/i.test(head)) {
+          assert.match(response, /\r\n0\r\n\r\n$/, `${path}: chunked 413 must end with a terminator chunk`);
+        } else {
+          const declared = Number((head.match(/content-length:\s*(\d+)/i) ?? [])[1] ?? NaN);
+          const actual = Buffer.byteLength(response.slice(response.indexOf('\r\n\r\n') + 4));
+          assert.equal(declared, actual,
+            `${path}: declared ${declared} but sent ${actual} body bytes — ambiguous framing`);
+        }
+      }
+    }
+    await cleanupDevice(id);
   });
 
   it('sustains 300 sequential lifecycle rounds without leaking state', async () => {

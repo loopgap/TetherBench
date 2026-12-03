@@ -25,7 +25,11 @@ function send(base: string, path: string, { headers = {}, body, end = true, meth
   const response = new Promise<IncomingMessage>((resolve, reject) => {
     request = httpRequest(new URL(path, base), { method, headers, agent: false }, resolve);
     request.on('error', reject);
-    request.setTimeout(2000, () => request.destroy(new Error('HTTP boundary did not reject promptly.')));
+    // 等待预算有界：错误响应"完整送达"要求网关先排空未消费的请求体再写响应（否则
+    // 接收缓冲残留字节触发 RST，实测大体积体 + Connection: close 会零字节），体
+    // 永不发完的客户端要等满网关的 2s 排空时限才收到响应。4s = 2s 排空 + CI 抖动
+    // 与调度余量；断言的本质从"立即"收紧为"有界且完整"。
+    request.setTimeout(4000, () => request.destroy(new Error('HTTP boundary did not reject within the bounded window.')));
     if (body !== undefined) request.write(body);
     if (end) request.end(); else request.flushHeaders();
   });
