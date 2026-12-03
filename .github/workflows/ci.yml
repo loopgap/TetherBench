@@ -93,8 +93,6 @@ jobs:
     name: Go gateway (vet, fmt, build, conformance)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Skips cleanly while gateway-go/ does not exist yet.
-    if: hashFiles('gateway-go/**') != ''
     defaults:
       run:
         working-directory: gateway-go
@@ -155,8 +153,6 @@ jobs:
     name: Rust gateway (fmt, clippy, build, conformance)
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # Skips cleanly while gateway-rs/ does not exist yet.
-    if: hashFiles('gateway-rs/**') != ''
     defaults:
       run:
         working-directory: gateway-rs
@@ -239,8 +235,6 @@ jobs:
     # Windows runners are slower and a cold cargo build without a cache hit
     # costs extra; Linux rust job is 25, keep the same headroom ratio.
     timeout-minutes: 30
-    # Skips cleanly while gateway-rs/ does not exist yet.
-    if: hashFiles('gateway-rs/**') != ''
     defaults:
       run:
         working-directory: gateway-rs
