@@ -124,8 +124,11 @@ jobs:
       # the Go binary: differential.test.mjs self-hosts the TypeScript reference
       # (which imports serialport) and every implementation serves the console's
       # .js build products. So this job needs Node deps + build:web too.
+      # No working-directory on uses-steps: GitHub rejects a step that carries both
+      # `uses` and `working-directory`, and it fails the whole workflow at load time
+      # (0 jobs created, the run is named after the file). defaults.run only applies
+      # to `run` steps, so these actions need nothing here.
       - name: Set up Node 24 (for the conformance/differential harness)
-        working-directory: .
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -190,8 +193,8 @@ jobs:
       # Same as the go job: the black-box harness is Node-driven and self-hosts the
       # TypeScript reference (serialport) + serves build/console, so install deps
       # and build the console before running the suites against the Rust binary.
+      # No working-directory on the uses-step (GitHub rejects it; see the go job).
       - name: Set up Node 24 (for the conformance/differential harness)
-        working-directory: .
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -277,8 +280,8 @@ jobs:
       # step); the harness itself lazy-imports the TS reference only when
       # self-hosting, and here the target is the external Rust binary, so serialport
       # is never loaded on this job.
+      # No working-directory on the uses-step (GitHub rejects it; see the go job).
       - name: Set up Node 24 (for the conformance harness + console build)
-        working-directory: .
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
