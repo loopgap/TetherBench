@@ -31,11 +31,25 @@ echo "== 2/4 forbidden DOM sinks in apps/console =="
 # Match real usage (assignment/call/attribute), not prose: require `=`, `(` or
 # `+=` after the sink, and drop whole-line comments to keep false positives low.
 DOM_SINK_RE='(innerHTML|outerHTML)[[:space:]]*[+]?=|insertAdjacentHTML[[:space:]]*\(|document\.write[[:space:]]*\(|onclick[[:space:]]*='
+# 豁免：apps/console/wireless.ts 用 innerHTML 组合 HTML，但在每个叶子处 escape，并由
+# test/console-xss.test.ts 提供转义回归证据——该测试含"移除 escape 必须变红"的牙齿
+# 检查（已实测：把 escape 降级为恒等函数后用例立即失败），并断言设备可控字段渲染后
+# 无未转义载荷。故门禁豁免它，但豁免与该证据文件的存在性绑定：删掉测试，wireless.ts
+# 的 innerHTML 立即重新被判违规。新增用 innerHTML 的 console 文件默认不豁免——要么改用
+# textContent/createElement，要么在 console-xss.test.ts 补转义覆盖并在此登记。
+SINK_EVIDENCE='test/console-xss.test.ts'
+SINK_EXEMPT_RE='^apps/console/wireless\.ts:'
 if [ -d apps/console ]; then
-  if git ls-files -z -- apps/console | xargs -0 -r grep -nHE "$DOM_SINK_RE" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*|/\*|<!--)'; then
-    fail 'forbidden DOM sinks in apps/console (matches printed above); use textContent / createElement'
+  findings=$(git ls-files -z -- apps/console | xargs -0 -r grep -nHE "$DOM_SINK_RE" \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*|/\*|<!--)')
+  if [ -f "$SINK_EVIDENCE" ]; then
+    findings=$(printf '%s\n' "$findings" | grep -vE "$SINK_EXEMPT_RE")
+  fi
+  if [ -n "$findings" ]; then
+    printf '%s\n' "$findings"
+    fail 'forbidden DOM sinks in apps/console (matches printed above); use textContent / createElement, or add escape coverage to test/console-xss.test.ts and register the file in SINK_EXEMPT_RE'
   else
-    echo 'ok: no forbidden DOM sinks'
+    echo 'ok: no un-escape-tested DOM sinks (wireless.ts covered by test/console-xss.test.ts)'
   fi
 else
   echo 'note: apps/console not present; skipping'

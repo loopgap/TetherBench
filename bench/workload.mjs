@@ -8,7 +8,7 @@
 // 结果 JSON 写 stdout；进度写 stderr，便于管道分离。
 import { readFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
-import { createGatewayServer } from '../apps/gateway/server.mjs';
+import { createGatewayServer } from '../apps/gateway/server.ts';
 
 const externalUrl = process.env.TETHERBENCH_TARGET_URL;
 const label = process.env.TETHERBENCH_LABEL ?? (externalUrl ? 'external' : 'node-reference');

@@ -33,11 +33,31 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; conn
 const JSON_CT: &str = "application/json; charset=utf-8";
 
 /// (挂载路径, 相对仓库根的文件, Content-Type)。文件始终从磁盘读取（no-store）。
-const STATIC_FILES: [(&str, &str, &str); 3] = [
+/// 顺序与参考实现 apps/gateway/server.ts 的 STATIC_FILES 逐条对齐。
+///
+/// 控制台已迁移到 TypeScript：HTML 与 CSS 仍是源码（apps/console/），而 .js 是
+/// `npm run build:web` 的构建产物（build/console/）。从产物目录读取源码里已不存在的
+/// app.js 只会得到 500。产物目录不入库，运行时读取。
+const STATIC_FILES: [(&str, &str, &str); 6] = [
     ("/", "apps/console/index.html", "text/html; charset=utf-8"),
     (
         "/app.js",
-        "apps/console/app.js",
+        "build/console/app.js",
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "/wireless.js",
+        "build/console/wireless.js",
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "/control-model.js",
+        "build/console/control-model.js",
+        "text/javascript; charset=utf-8",
+    ),
+    (
+        "/chain-dashboard.js",
+        "build/console/chain-dashboard.js",
         "text/javascript; charset=utf-8",
     ),
     (
@@ -1063,6 +1083,21 @@ fn boundary_check(srv: &Server, req: &RequestHead) -> Option<Response> {
     None
 }
 
+/// 契约"无请求体"端点（contracts/gateway-http.md §输入与资源限制、不变式 1）：
+/// GET/HEAD/DELETE 一律无体；POST 中只有心跳与设备会话创建无体。与参考实现
+/// apps/gateway/server.ts 的 emptyBody 调用点一一对应——它对 DELETE 是统一在路由前
+/// 拒绝的，故这里同样按方法判定，而不是逐条路由各写一遍。
+fn bodyless(req: &RequestHead) -> bool {
+    match req.method.as_str() {
+        "GET" | "HEAD" | "DELETE" => true,
+        "POST" => matches!(
+            route_of(&req.path),
+            Route::Heartbeat(_) | Route::DeviceSessions(_)
+        ),
+        _ => false,
+    }
+}
+
 fn dispatch(srv: &Server, req: &RequestHead, body: &[u8]) -> Response {
     let route = route_of(&req.path);
     let method = req.method.as_str();
@@ -1241,37 +1276,55 @@ fn handle_connection(stream: TcpStream, srv: Arc<Server>) {
                     "Content-Length and Transfer-Encoding must not both be present.",
                 ),
             )
-        } else if let Some(cl) = head.content_length {
-            if cl > MAX_BODY_BYTES {
-                // 契约不变式 2：立即 413，且不缓冲整个请求体。响应后仍消费剩余字节
-                // 并丢弃，使 keep-alive 连接可安全复用。排空有 DRAIN_TIMEOUT 总时限
-                // （见 discard 的注释）：慢速滴灌客户端无法靠"每次 read 都在超时前
-                // 返回"把线程钉死，到点即关连接（413 已送达）。内存恒为 8 KiB 缓冲。
-                discard_after = cl;
-                error_response(&HttpError::new(
-                    413,
-                    "body_too_large",
-                    "Request body exceeds 16 KiB.",
-                ))
+        } else if let Some(cl) = head.content_length.filter(|cl| *cl > MAX_BODY_BYTES) {
+            // 契约"超限体的处理"：16 KiB 上限适用于**所有**端点，包括忽略请求体的那些
+            // （heartbeat、DELETE、sessions 创建）与 404/405。故体积检查（校验优先级第 4 步）
+            // 必须先于无体 400（第 7 步）与路由（第 5 步）——超限体一律 413。
+            // 契约不变式 2：立即 413，且不缓冲整个请求体。响应后仍消费剩余字节
+            // 并丢弃，使 keep-alive 连接可安全复用。排空有 DRAIN_TIMEOUT 总时限
+            // （见 discard 的注释）：慢速滴灌客户端无法靠"每次 read 都在超时前
+            // 返回"把线程钉死，到点即关连接（413 已送达）。内存恒为 8 KiB 缓冲。
+            discard_after = cl;
+            error_response(&HttpError::new(
+                413,
+                "body_too_large",
+                "Request body exceeds 16 KiB.",
+            ))
+        } else if bodyless(&head)
+            && (head.content_length.unwrap_or(0) != 0 || head.has_transfer_encoding)
+        {
+            // 无体端点收到**未超限**的带体请求 → 400 unexpected_body，且在任何状态变更
+            // 之前（超限体已在上面的 413 分支拦下）。响应后仍排空已声明的体，keep-alive
+            // 才可复用（排空受 DRAIN_TIMEOUT 约束，慢速滴灌钉不住线程）。
+            if head.has_transfer_encoding {
+                // chunked 体边界不可预知：关连接，不冒帧错位风险。
+                keep_alive = false;
             } else {
-                // Expect: 100-continue：守规矩的客户端发出请求头后会**阻塞等待**
-                // 100 Continue 才开始发体。不回这个中间响应，此类客户端会一直挂到
-                // 超时——契约虽未强制，但忽略它等于对一类合法客户端不可用。
-                // 100 不带安全响应头（它不是最终响应），且必须在读体之前 flush。
-                if head
-                    .header("expect")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
-                {
-                    if writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
-                        break;
-                    }
-                    let _ = writer.flush();
+                discard_after = head.content_length.unwrap_or(0);
+            }
+            error_response(&HttpError::new(
+                400,
+                "unexpected_body",
+                "This operation has no request body.",
+            ))
+        } else if let Some(cl) = head.content_length {
+            // Expect: 100-continue：守规矩的客户端发出请求头后会**阻塞等待**
+            // 100 Continue 才开始发体。不回这个中间响应，此类客户端会一直挂到
+            // 超时——契约虽未强制，但忽略它等于对一类合法客户端不可用。
+            // 100 不带安全响应头（它不是最终响应），且必须在读体之前 flush。
+            if head
+                .header("expect")
+                .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+            {
+                if writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+                    break;
                 }
-                let mut buf = vec![0u8; cl as usize];
-                match reader.read_exact(&mut buf) {
-                    Ok(()) => dispatch(&srv, &head, &buf),
-                    Err(_) => break, // 客户端中止：直接关闭
-                }
+                let _ = writer.flush();
+            }
+            let mut buf = vec![0u8; cl as usize];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => dispatch(&srv, &head, &buf),
+                Err(_) => break, // 客户端中止：直接关闭
             }
         } else if head.has_transfer_encoding {
             // 契约允许 chunked 请求体返回 501（本产品无任何客户端使用 chunked）。
@@ -1577,7 +1630,10 @@ mod tests {
     fn routes_match_reference_regexes() {
         assert!(matches!(route_of("/"), Route::Static(0)));
         assert!(matches!(route_of("/app.js"), Route::Static(1)));
-        assert!(matches!(route_of("/styles.css"), Route::Static(2)));
+        assert!(matches!(route_of("/wireless.js"), Route::Static(2)));
+        assert!(matches!(route_of("/control-model.js"), Route::Static(3)));
+        assert!(matches!(route_of("/chain-dashboard.js"), Route::Static(4)));
+        assert!(matches!(route_of("/styles.css"), Route::Static(5)));
         assert!(matches!(route_of("/api/v1/health"), Route::Health));
         assert!(matches!(route_of("/api/v1/devices"), Route::Devices));
         assert!(matches!(route_of("/api/v1/devices/x"), Route::Device("x")));

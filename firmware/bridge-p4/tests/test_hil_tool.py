@@ -1,0 +1,77 @@
+import pathlib
+import struct
+import sys
+import unittest
+import zlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hil
+
+
+class HilToolTests(unittest.TestCase):
+    def test_info_releases_cached_result_before_the_next_rpc(self):
+        class FakeBridge(hil.Bridge):
+            def __init__(self):
+                self.cached = None
+                self.cancellations = 0
+
+            def exchange(self, op, sequence, total=0, offset=0, data=b""):
+                if op == 2:
+                    self.assert_no_cached_result()
+                    magic, version, rpc_op, _, request_id, _, lease = hil.TBC5_HEADER.unpack(data)
+                    body = b'{"id":"c5-test"}'
+                    self.cached = hil.TBC5_HEADER.pack(magic, version, rpc_op, hil.RESPONSE, request_id, len(body), lease) + body
+                    return {"total": total, "offset": offset + len(data), "data": b""}
+                if op == 4:
+                    return {"total": len(self.cached), "offset": offset, "data": self.cached[offset:]}
+                if op == 5:
+                    self.cached = None
+                    self.cancellations += 1
+                    return {"total": 0, "offset": 0, "data": b""}
+                raise AssertionError(op)
+
+            def assert_no_cached_result(self):
+                if self.cached is not None:
+                    raise AssertionError("Previous RPC response was not released")
+
+        bridge = FakeBridge()
+        self.assertEqual(bridge.local_info(), {"id": "c5-test"})
+        self.assertEqual(bridge.local_info(), {"id": "c5-test"})
+        self.assertEqual(bridge.cancellations, 2)
+
+    def test_tblk_ping_frame_round_trip_and_fixed_size(self):
+        wire = hil.encode_frame(1, 17)
+        self.assertEqual(len(wire), hil.FRAME_SIZE)
+        self.assertEqual(hil.decode_frame(wire), {
+            "op": 1, "flags": 0, "sequence": 17, "total": 0, "offset": 0, "data": b"",
+        })
+
+    def test_tblk_decoder_rejects_crc_and_padding_corruption(self):
+        wire = bytearray(hil.encode_frame(1, 17))
+        wire[30] = 1
+        with self.assertRaisesRegex(ValueError, "CRC"):
+            hil.decode_frame(bytes(wire))
+        wire = bytearray(hil.encode_frame(1, 17))
+        wire[20] = 1
+        struct.pack_into("<I", wire, 1020, zlib.crc32(wire[:1020]))
+        with self.assertRaisesRegex(ValueError, "fields"):
+            hil.decode_frame(bytes(wire))
+
+    def test_tblk_rejects_fragment_overflow(self):
+        with self.assertRaisesRegex(ValueError, "bounds"):
+            hil.encode_frame(2, 17, total=24, offset=23, data=b"xx")
+
+    def test_read_requests_allow_bounded_offset_with_zero_total(self):
+        wire = hil.encode_frame(4, 17, total=0, offset=1000)
+        self.assertEqual(hil.decode_frame(wire), {
+            "op": 4, "flags": 0, "sequence": 17, "total": 0, "offset": 1000, "data": b"",
+        })
+        with self.assertRaisesRegex(ValueError, "bounds"):
+            hil.encode_frame(4, 17, total=0, offset=hil.MESSAGE_MAX + 1)
+        with self.assertRaisesRegex(ValueError, "bounds"):
+            hil.encode_frame(3, 17, total=0, offset=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

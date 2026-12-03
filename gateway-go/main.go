@@ -50,11 +50,18 @@ var (
 	reSessionPath    = regexp.MustCompile(`^/api/v1/sessions/([^/]+)$`)
 )
 
-// staticFiles mirrors the Node STATIC_FILES map: URL path -> console file + type.
+// staticFiles mirrors the reference STATIC_FILES map: URL path -> file (relative
+// to the repository root) + content type. The console migrated to TypeScript, so
+// index.html/styles.css are still source under apps/console/ while the .js files
+// are build products under build/console/ (npm run build:web). The map is a fixed
+// allowlist of constant paths, so nothing user-controlled reaches the join below.
 var staticFiles = map[string]struct{ file, contentType string }{
-	"/":           {"index.html", "text/html; charset=utf-8"},
-	"/app.js":     {"app.js", "text/javascript; charset=utf-8"},
-	"/styles.css": {"styles.css", "text/css; charset=utf-8"},
+	"/":                   {"apps/console/index.html", "text/html; charset=utf-8"},
+	"/styles.css":         {"apps/console/styles.css", "text/css; charset=utf-8"},
+	"/app.js":             {"build/console/app.js", "text/javascript; charset=utf-8"},
+	"/wireless.js":        {"build/console/wireless.js", "text/javascript; charset=utf-8"},
+	"/control-model.js":   {"build/console/control-model.js", "text/javascript; charset=utf-8"},
+	"/chain-dashboard.js": {"build/console/chain-dashboard.js", "text/javascript; charset=utf-8"},
 }
 
 // httpError mirrors the Node HttpError class.
@@ -85,7 +92,7 @@ type session struct {
 type gateway struct {
 	port           int
 	version        string
-	consoleDir     string
+	rootDir        string // repository root; staticFiles are relative to it
 	allowedHosts   []string
 	allowedOrigins []string
 
@@ -258,6 +265,18 @@ func readJSON(r *http.Request) (any, *httpError) {
 		return nil, fail(400, "invalid_json", "Request body is not valid JSON.")
 	}
 	return v, nil
+}
+
+// emptyBody mirrors the reference emptyBody(): endpoints with no request body must
+// reject one, fail-closed, before any state change. ContentLength is 0 when the
+// client declared no body and -1 when the framing is unknown (chunked or
+// close-delimited), so != 0 covers both "declared non-empty" and "unknown".
+// net/http moves Transfer-Encoding into r.TransferEncoding and deletes the header.
+func emptyBody(r *http.Request) *httpError {
+	if len(r.TransferEncoding) > 0 || r.ContentLength != 0 {
+		return fail(400, "unexpected_body", "This operation has no request body.")
+	}
+	return nil
 }
 
 // decodeSegment mirrors decodeURIComponent, including the URIError -> 400 mapping.
@@ -477,8 +496,17 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 	pathname := normalizePath(r.URL.EscapedPath())
 	method := r.Method
 
+	// 无体方法一律要求空请求体（契约 gateway-http.md §输入与资源限制），与参考实现
+	// 同在路由之前判定：连 404/405 路径也先给 400 unexpected_body。体积检查已在
+	// ServeHTTP 里先跑过，故超限体仍是 413（契约"校验优先级"第 4 步先于第 7 步）。
+	if method == "GET" || method == "HEAD" || method == "DELETE" {
+		if herr := emptyBody(r); herr != nil {
+			return herr
+		}
+	}
+
 	if st, ok := staticFiles[pathname]; ok && method == "GET" {
-		data, err := os.ReadFile(filepath.Join(g.consoleDir, st.file))
+		data, err := os.ReadFile(filepath.Join(g.rootDir, st.file))
 		if err != nil {
 			return fail(500, "internal_error", "Gateway request failed.")
 		}
@@ -539,6 +567,9 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 	}
 
 	if m := reHeartbeat.FindStringSubmatch(pathname); method == "POST" && m != nil {
+		if herr := emptyBody(r); herr != nil {
+			return herr
+		}
 		id, herr := decodeSegment(m[1])
 		if herr != nil {
 			return herr
@@ -575,6 +606,9 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 	}
 
 	if m := reDeviceSessions.FindStringSubmatch(pathname); method == "POST" && m != nil {
+		if herr := emptyBody(r); herr != nil {
+			return herr
+		}
 		id, herr := decodeSegment(m[1])
 		if herr != nil {
 			return herr
@@ -717,7 +751,7 @@ func main() {
 	g := &gateway{
 		port:           port,
 		version:        strings.TrimSpace(string(raw)),
-		consoleDir:     filepath.Join(root, "apps", "console"),
+		rootDir:        root,
 		allowedHosts:   []string{"127.0.0.1:" + strconv.Itoa(port), "localhost:" + strconv.Itoa(port)},
 		allowedOrigins: []string{"http://127.0.0.1:" + strconv.Itoa(port), "http://localhost:" + strconv.Itoa(port)},
 		devices:        make(map[string]*device),

@@ -34,7 +34,7 @@ A divergence is a decision point, not automatically a bug. Decide which it is:
 - **A defect** → fix the implementation.
 - **A conformant difference** (e.g. Go rejects a malformed percent-escape at the transport layer, Node rejects it in the handler; both return 400 and fail closed) → refine the contract to say both are allowed, and mark that corpus case `statusOnly` rather than weakening the whole comparison.
 
-Record the reasoning in an ADR. See [ADR 0003](docs/adr/0003-conformance-and-differential-testing.md).
+Record the reasoning in an ADR. See [ADR 0010](docs/adr/0010-conformance-and-differential-testing.md).
 
 - Do not expose the unauthenticated prototype API beyond loopback. Real device authentication and authorization are not implemented; the loopback binding *is* the access control, and the session lock is courtesy between cooperating clients, not a security boundary.
 - Do not change `VERSION`, create tags/releases, rewrite history, force-push, or change protected GitHub settings without explicit authorization.

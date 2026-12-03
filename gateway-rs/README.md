@@ -2,7 +2,7 @@
 
 ADR 0001（生产运行时选型 Rust vs Go vs Node）的等价性实验。行为真源为
 [`contracts/gateway-conformance.md`](../contracts/gateway-conformance.md)，
-Node 参考实现为 [`apps/gateway/server.mjs`](../apps/gateway/server.mjs)。
+参考实现为 [`apps/gateway/server.ts`](../apps/gateway/server.ts)。
 
 - 仅依赖 Rust std（无 crates.io 依赖）：手写最小 HTTP/1.1 keep-alive 服务器 + JSON
   解析/序列化（`src/json.rs`，解析深度上限 64，深层嵌套返回 400 而非栈溢出）。

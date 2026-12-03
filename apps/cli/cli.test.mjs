@@ -130,7 +130,7 @@ describe('CLI regressions (adversarial review fixes)', () => {
   });
 
   it('M-4: declared-but-empty TETHERBENCH_URL falls back to the default URL', () => {
-    // 与 apps/gateway/server.mjs 对 TETHERBENCH_PORT 的约定一致：空串（compose/
+    // 与 apps/gateway/server.ts 对 TETHERBENCH_PORT 的约定一致：空串（compose/
     // CI/.env 中常见）回落默认值，而不是退化成 Invalid gateway URL ""（exit 2）。
     const saved = process.env.TETHERBENCH_URL;
     try {

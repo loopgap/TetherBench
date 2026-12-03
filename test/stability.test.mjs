@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { after, before, describe, it } from 'node:test';
-import { createGatewayServer } from '../apps/gateway/server.mjs';
+import { createGatewayServer } from '../apps/gateway/server.ts';
 
 // 稳定性/压力测试：契约套件验证单点行为，本套件验证持续并发混合负载下
 // 不漏状态、不崩、不挂连接。对任意实现生效（设 TETHERBENCH_TARGET_URL）。
@@ -99,11 +99,13 @@ describe(`Gateway stability (${externalUrl ?? 'node reference'})`, () => {
           }
           okOps += 1;
 
-          // 心跳：正常 + 一次带体（契约要求被排空）。
+          // 心跳：正常（空体）+ 一次带体。无体端点要求空请求体（契约 §端点 +
+          // 不变式 1）：空体走 200，带体一律 400 unexpected_body。带体被拒后
+          // 连接被干净关闭或排空——下一轮的注册仍能成功即证明无残留字节污染。
           const hb1 = await api(`/api/v1/devices/${deviceId}/heartbeat`, { method: 'POST' });
           if (hb1.status !== 200) errors.push(`heartbeat ${deviceId} -> ${hb1.status}`);
           const hb2 = await api(`/api/v1/devices/${deviceId}/heartbeat`, { method: 'POST', raw: '{"ignored":1}' });
-          if (hb2.status !== 200) errors.push(`heartbeat-with-body ${deviceId} -> ${hb2.status}`);
+          if (hb2.status !== 400) errors.push(`heartbeat-with-body ${deviceId} -> ${hb2.status} (want 400 unexpected_body)`);
           okOps += 2;
 
           const acquired = await api(`/api/v1/devices/${deviceId}/sessions`, { method: 'POST' });

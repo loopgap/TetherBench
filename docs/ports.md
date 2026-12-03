@@ -10,7 +10,7 @@
 
 | 端口 | 用途 | 来源 |
 |---|---|---|
-| 4173 | Node 参考 Gateway 默认端口 | `apps/gateway/server.mjs`、`apps/cli/lib.mjs`、`apps/simulator/probe.mjs` 默认值 |
+| 4173 | Node 参考 Gateway 默认端口 | `apps/gateway/server.ts`、`apps/cli/lib.mjs`、`apps/simulator/probe.ts` 默认值 |
 | 4174 | Rust Gateway（CI 作业） | `gateway-rs/src/main.rs`、`.github/workflows/ci.yml` |
 | 4175 | Go Gateway（CI 作业） | `gateway-go/main.go`、`.github/workflows/ci.yml` |
 | 4310 | 端到端集成套件（CI 作业） | `.github/workflows/ci.yml` |

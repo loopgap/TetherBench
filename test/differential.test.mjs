@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { createGatewayServer } from '../apps/gateway/server.mjs';
+import { createGatewayServer } from '../apps/gateway/server.ts';
 
 // 差分测试：把同一批输入分别喂给 Node 参考实现与一个移植实现，逐一比对
 // 状态码、error.code、规范化响应体与安全头。固定向量（conformance.test.mjs）
@@ -410,12 +410,16 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
 
   it('never smuggles a second request hidden after a CL+TE body', async () => {
     // 契约"请求帧与畸形输入"：CL 与 TE 并存有两种合规处置，二者帧边界都唯一确定：
-    //   (a) 400 fail-closed（Node llhttp）→ 只发一个响应，连接关闭；
+    //   (a) 400 fail-closed（Node llhttp 的传输层拒绝、Rust 的 bad_request）→ 只发一个
+    //       响应且必须带 Connection: close（否则尾随字节会被同连接的下一请求误读）；
     //   (b) TE 优先并丢弃 CL（Go net/http，RFC 9112 §6.3）→ chunked 体正确读空，
-    //       尾随的 GET 是合法的 keep-alive 第二请求，得到 [404, 200]。
-    // 禁止的是第三种：按 CL 分帧而让 TE 的字节留在流里（Rust 曾有此缺陷）。其可观测
-    // 特征是 CL=30 会吞掉 chunked 终止符之后的 25 字节——恰好是尾随 GET 请求行的
-    // 开头，于是只剩一个 404，第二个请求的残片被当成畸形请求丢弃。
+    //       尾随的 GET 被分帧为合法的 keep-alive 第二请求，得到 [400, 200]：第一个 400
+    //       是 heartbeat 这个无体端点收到 chunked 体的 unexpected_body，第二个 200 是 GET。
+    //       两块的 Content-Length 都必须等于实际体字节数。
+    // 禁止的是第三种：按 CL 分帧而让 TE 的字节留在流里（Rust 曾有此缺陷）。其确切线级
+    // 特征已实测推导：CL=30 吞掉 "0\r\n\r\nGET /api/v1/health HTTP/1"（30 字节），残片
+    // 以 ".1\r\nHost: ..." 开头——不是合法请求行，传输层必判 400，于是序列为 [400, 400]。
+    // 故 [400, 400] 是走私的判据，与两种合规序列都可区分。
     const build = ({ port }) => [
       'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
       `Host: 127.0.0.1:${port}`,
@@ -428,20 +432,50 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
       `GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
     ];
     const seq = (text) => [...text.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((m) => m[1]);
+    // 每块的头/体分界与声明长度：用于证明帧边界唯一确定（无走私）。
+    const frames = (text) => text.split(/(?=HTTP\/1\.[01] \d{3})/).filter(Boolean).map((block) => {
+      const separator = block.indexOf('\r\n\r\n');
+      const head = block.slice(0, separator);
+      const body = block.slice(separator + 4);
+      const declared = Number((head.match(/content-length: *(\d+)/i) ?? [])[1] ?? NaN);
+      return {
+        status: (head.match(/HTTP\/1\.[01] (\d{3})/) ?? [])[1],
+        closesConnection: /connection: *close/i.test(head),
+        declaredLength: Number.isFinite(declared) ? declared : null,
+        actualLength: body.length,
+      };
+    });
+    const checkConformant = (raw, label) => {
+      const sequence = seq(raw);
+      const blocks = frames(raw);
+      assert.ok(
+        sequence.join(',') === '400' || sequence.join(',') === '400,200',
+        `${label}: CL+TE framing defect — produced [${sequence}], but the only conformant `
+        + `sequences are [400] (fail-closed) or [400, 200] (TE-precedence framing the `
+        + `trailing GET as a separate keep-alive request). [400, 400] specifically means the `
+        + `CL was honoured and the chunked tail bytes were mis-framed — request smuggling.`,
+      );
+      if (sequence.length === 1) {
+        // 单响应必须关连接，否则残留在接收缓冲里的 TE 字节会污染下一请求。
+        assert.ok(blocks[0].closesConnection,
+          `${label}: a fail-closed CL+TE response must carry Connection: close, else the `
+          + `unread TE bytes stay on the connection and can be mis-framed by the next request`);
+      }
+      // 帧边界必须唯一确定：每个声明的 Content-Length 都要等于实际体字节数。
+      for (const [index, block] of blocks.entries()) {
+        assert.ok(
+          block.declaredLength === null || block.declaredLength === block.actualLength,
+          `${label}: block ${index} declared Content-Length ${block.declaredLength} but sent `
+          + `${block.actualLength} body bytes — ambiguous framing, a smuggling precondition`,
+        );
+      }
+      return sequence;
+    };
 
-    const ref = seq(await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build)));
-    const target = seq(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build)));
-
-    const CONFORMANT = [['400'], ['404', '200']];
-    const conforms = (s) => CONFORMANT.some((c) => c.length === s.length && c.every((v, i) => v === s[i]));
-    assert.ok(conforms(ref), `reference must be conformant, got [${ref}]`);
-    assert.ok(
-      conforms(target),
-      `CL+TE framing defect: target produced [${target}], but the only conformant sequences are `
-      + `[400] (fail-closed) or [404, 200] (TE-precedence with the trailing GET framed as a `
-      + `separate keep-alive request). Anything else means the body-trailing bytes were `
-      + `mis-framed — request smuggling.`,
-    );
+    const refRaw = await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build));
+    const targetRaw = await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build));
+    checkConformant(refRaw, 'reference');
+    checkConformant(targetRaw, 'target');
   });
 
   it('answers oversized headers with a status line, never zero bytes', async () => {
@@ -470,6 +504,12 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
   it('does not send a body for a HEAD request', async () => {
     // HEAD 发体会帧错乱：客户端不为 HEAD 读体，多发的字节被当成下一响应开头。
     // 无需攻击者，一个守规矩的 keep-alive 客户端管道化 HEAD+GET 即可触发。
+    //
+    // HEAD 不被路由，故一律 405。405 时请求体尚未读完（HEAD 无体，但流未 'end'），
+    // 实现有两种合规处置防止残留字节污染 keep-alive（契约不变式 1）：
+    //   (a) 排空后复用连接 → 管道化的 GET 得到干净的 200，序列 ['405','200']；
+    //   (b) 干净地关连接（Connection: close）→ GET 不被服务，序列 ['405']。
+    // codex 的 server.ts 取 (b)。两者都不发 HEAD 体，都不帧错位。
     const build = ({ port }) => [
       `HEAD /api/v1/health HTTP/1.1`,
       `Host: 127.0.0.1:${port}`,
@@ -480,21 +520,34 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     const ref = await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build));
     const target = await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build));
     const seq = (text) => [...text.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((m) => m[1]);
-    assert.deepEqual(seq(target), seq(ref), `HEAD framing divergence: reference [${seq(ref)}] vs target [${seq(target)}]`);
-    assert.deepEqual(seq(target), ['405', '200'], 'HEAD then GET must yield 405 then 200');
-    // 上面的状态序列断言**不足以**证明 HEAD 没发体：体 JSON 里不含 "HTTP/1.x ddd"，
-    // 所以一个对 HEAD 发体的实现照样产出 ['405','200'] —— 这是曾存在的假阴性，
-    // 用一个故意发 74 字节体的假服务器验证过（当前断言放行，下面的字节断言拦住）。
-    // 真正的判据：第一个响应头结束（\r\n\r\n）之后，必须**立刻**是第二个响应的状态行，
-    // 中间任何游离字节都是 HEAD 泄漏的体。
+    // 契约允许 (a) 与 (b) 两种处置，故**不比对两端是否同处置**（参考实现选关连接、
+    // Rust 选排空复用，两者都合规），只断言各自落在允许集合内且不发 HEAD 体。
+    // 强行要求一致会把一个合规实现判为缺陷——见 ADR 0010 判定原则 3。
     for (const [label, text] of [['reference', ref], ['target', target]]) {
+      const sequence = seq(text);
+      assert.ok(
+        sequence.join(',') === '405,200' || sequence.join(',') === '405',
+        `${label}: HEAD must yield 405, optionally followed by a reused-connection 200, got [${sequence}]`,
+      );
+      if (sequence.length === 1) {
+        assert.ok(/connection:\s*close/i.test(text.split('\r\n\r\n')[0]),
+          `${label}: a non-reused connection must be closed cleanly (Connection: close), not left framing-corrupt`);
+      }
+      // 真正的判据：第一个响应头结束（\r\n\r\n）之后，必须**立刻**是下一个响应的状态行
+      // 或 EOF——中间任何游离字节都是 HEAD 泄漏的体。
+      // 上面的状态序列断言**不足以**证明 HEAD 没发体：体 JSON 里不含 "HTTP/1.x ddd"，
+      // 所以一个对 HEAD 发体的实现照样产出 ['405','200'] —— 这是曾存在的假阴性，
+      // 用一个故意发 74 字节体的假服务器验证过（当前断言放行，下面的字节断言拦住）。
       const headerEnd = text.indexOf('\r\n\r\n');
       assert.ok(headerEnd > 0, `${label}: HEAD response must have a header block`);
-      const stray = text.indexOf('HTTP/1.', headerEnd + 4) - (headerEnd + 4);
+      const nextResponse = text.indexOf('HTTP/1.', headerEnd + 4);
+      const stray = nextResponse < 0
+        ? text.length - (headerEnd + 4)              // 无后续响应：到 EOF 的字节数必须为 0
+        : nextResponse - (headerEnd + 4);            // 有后续响应：两者之间必须为 0
       assert.equal(
         stray,
         0,
-        `${label}: HEAD response leaked ${stray} body byte(s) before the next response — `
+        `${label}: HEAD response leaked ${stray} body byte(s) after the header block — `
         + 'a conformant keep-alive client would not read them and would mis-frame the stream',
       );
     }
@@ -582,6 +635,13 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     // 守规矩的客户端发完请求头后**阻塞等待** 100 Continue 才发体。服务端若忽略
     // Expect 直接 read_exact(body)，双方互等到超时——这是死锁，不只是"少发一个
     // 中间响应"。本用例真实地等 100 再发体，故能抓到忽略 Expect 的实现。
+    //
+    // 唯一的不变式是"不能死锁"。两种处置都不死锁，均合规（契约"Expect"条 +
+    // gateway-http.md §Expect）：
+    //   (a) 接受路径：先发 100 Continue，再读体、再回 201（Node llhttp、Go、Rust）。
+    //   (b) 拒绝路径：直接回 417 且不读体——客户端拿到终态后不再等 100，无死锁。
+    //       codex 的 server.ts 取 (b)：`if (headers.expect !== undefined) fail(417, ...)`。
+    // 禁止的是"忽略 Expect 又阻塞读体"。
     const payload = JSON.stringify({ ...vectors.device, id: 'diff-expect' });
     const waitForContinue = (baseUrl, timeoutMs = 3000) => new Promise((resolve) => {
       const socket = net.connect(portOf(baseUrl), '127.0.0.1');
@@ -612,16 +672,30 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
       socket.on('close', () => {
         clearTimeout(timer);
         const all = [...buf.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((m) => m[1]);
-        resolve({ got100, finalStatus: all.length > 1 ? all[1] : null, timedOut: false });
+        // 处置 (a)：[100, 201]，finalStatus 取第二个；处置 (b)：[417]，取第一个。
+        const finalStatus = got100 ? (all[1] ?? null) : (all[0] ?? null);
+        resolve({ got100, finalStatus, timedOut: false });
       });
     });
 
     const ref = await waitForContinue(referenceUrl);
     const target = await waitForContinue(targetUrl);
-    assert.ok(ref.got100, 'reference must send 100 Continue');
-    assert.ok(target.got100, 'target must send 100 Continue — a compliant client waiting for it would otherwise deadlock');
-    assert.equal(target.finalStatus, ref.finalStatus, `Expect handling divergence: reference final ${ref.finalStatus}, target final ${target.finalStatus}`);
-    assert.equal(target.finalStatus, '201', 'a valid registration over Expect: 100-continue must still succeed');
+    // 契约允许 (a) 与 (b) 两种处置，故**不比对两端是否同处置**（参考实现走 417 拒绝路径、
+    // Rust 走 100+201 接受路径，两者都合规），只钉死"不得死锁"这一条真正的不变式，
+    // 再各自验证所选处置内部自洽。强行要求一致会把一个合规实现判为缺陷——见 ADR 0010 原则 3。
+    assert.ok(!ref.timedOut && !target.timedOut, 'a server that ignores Expect and blocks reading the body deadlocks the client');
+    for (const [label, result] of [['reference', ref], ['target', target]]) {
+      if (result.got100) {
+        // 处置 (a)：发了 100，最终必须完成注册。
+        assert.equal(result.finalStatus, '201',
+          `${label}: after a 100 Continue, a valid registration must succeed, got ${result.finalStatus}`);
+      } else {
+        // 处置 (b)：未发 100，必须直接给一个 4xx 拒绝（417 或其它），绝不能是 2xx
+        // （没读体就声称成功会留下未消费字节）。
+        assert.ok(result.finalStatus >= '400' && result.finalStatus < '500',
+          `${label}: without a 100 Continue the final status must be a 4xx rejection, got ${result.finalStatus}`);
+      }
+    }
 
     for (const base of [referenceUrl, targetUrl]) {
       await fetchJson(base, '/api/v1/devices/diff-expect', { method: 'DELETE' });

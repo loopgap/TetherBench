@@ -39,7 +39,9 @@ function parseJson(text) {
 
 describe('end-to-end closed loop', { skip: enabled ? false : 'set TETHERBENCH_INTEGRATION=1 to run' }, () => {
   let gateway;
-  let simulator;
+  // 模拟器已简化为单探针（fleet 模式移除）。用 3 个独立单探针进程复现"多探针"
+  // 闭环：每个进程一个 device id，共享同一 Gateway。
+  let simulators = [];
   let gatewayLog = '';
 
   before(async () => {
@@ -51,7 +53,7 @@ describe('end-to-end closed loop', { skip: enabled ? false : 'set TETHERBENCH_IN
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } else {
-      gateway = spawn(process.execPath, ['apps/gateway/server.mjs'], {
+      gateway = spawn(process.execPath, ['apps/gateway/server.ts'], {
         cwd: process.cwd(),
         env: { ...process.env, TETHERBENCH_PORT: String(PORT) },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -68,20 +70,26 @@ describe('end-to-end closed loop', { skip: enabled ? false : 'set TETHERBENCH_IN
     }
     assert.ok(ready, `gateway never became ready: ${gatewayLog.slice(0, 300)}`);
 
-    // 模拟探针以有界 --duration 自行优雅关闭：Windows 上 child.kill('SIGTERM')
-    // 是无条件终止，handler 不运行，无法验证清理逻辑。
-    simulator = spawn(process.execPath, [
-      'apps/simulator/probe.mjs', '--url', URL_BASE, '--id', 'it-sim', '--probes', '3', '--duration', '14', '--quiet',
-    ], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+    // 3 个单探针进程，各自有界自停（TETHERBENCH_DURATION_MS）并优雅注销：
+    // Windows 上 child.kill('SIGTERM') 是无条件终止，注销 handler 不运行，唯有
+    // 进程自行到期退出才能验证"停机清理"。
+    simulators = ['it-sim-0', 'it-sim-1', 'it-sim-2'].map((deviceId) => spawn(
+      process.execPath, ['apps/simulator/probe.ts'],
+      { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, TETHERBENCH_URL: URL_BASE, TETHERBENCH_DEVICE_ID: deviceId,
+          TETHERBENCH_DURATION_MS: '14000' } },
+    ));
     await new Promise((resolve) => setTimeout(resolve, 3500));
   });
 
   after(async () => {
-    if (simulator && simulator.exitCode === null) {
-      await new Promise((resolve) => {
-        const deadline = setTimeout(() => { simulator.kill('SIGKILL'); resolve(); }, 25_000);
-        simulator.once('close', () => { clearTimeout(deadline); resolve(); });
-      });
+    for (const simulator of simulators) {
+      if (simulator.exitCode === null) {
+        await new Promise((resolve) => {
+          const deadline = setTimeout(() => { simulator.kill('SIGKILL'); resolve(); }, 25_000);
+          simulator.once('close', () => { clearTimeout(deadline); resolve(); });
+        });
+      }
     }
     if (gateway && gateway.exitCode === null) {
       gateway.kill('SIGKILL');
@@ -131,7 +139,9 @@ describe('end-to-end closed loop', { skip: enabled ? false : 'set TETHERBENCH_IN
     const page = await fetch(`${URL_BASE}/`);
     const html = await page.text();
     assert.equal(page.status, 200);
-    assert.ok(html.includes('Probe inventory'), 'GET / must contain "Probe inventory"');
+    // 语言中立断言：控制台经历过中文化重设计，钉住稳定结构而非具体文案。
+    assert.match(html, /<!doctype html>/i, 'GET / must serve an HTML document');
+    assert.match(html, /TetherBench/, 'GET / must be the TetherBench console');
     assert.equal(page.headers.get('cache-control'), 'no-store');
     assert.ok((page.headers.get('content-security-policy') ?? '').startsWith("default-src 'self'"));
 
@@ -147,12 +157,12 @@ describe('end-to-end closed loop', { skip: enabled ? false : 'set TETHERBENCH_IN
   });
 
   it('cleans up all simulated probes on graceful shutdown', async () => {
-    // 等模拟器 --duration 到期并自行优雅注销（排空最多 4s + 逐个 DELETE）。
-    await new Promise((resolve) => {
+    // 等 3 个单探针 TETHERBENCH_DURATION_MS 到期并各自优雅注销（DELETE）。
+    await Promise.all(simulators.map((simulator) => new Promise((resolve) => {
       const deadline = setTimeout(resolve, 25_000);
       if (simulator.exitCode !== null) { clearTimeout(deadline); resolve(); return; }
       simulator.once('close', () => { clearTimeout(deadline); resolve(); });
-    });
+    })));
     await new Promise((resolve) => setTimeout(resolve, 500));
     const listed = parseJson((await cli('devices', '--json')).out);
     const lingering = listed.devices.filter((device) => device.id.startsWith('it-sim'));

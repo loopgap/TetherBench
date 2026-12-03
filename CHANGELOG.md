@@ -9,9 +9,11 @@ All notable changes are recorded here. The project version is maintained in `VER
 - Gateway conformance contract (`contracts/gateway-conformance.md`) and shared
   input vectors (`contracts/test-vectors/conformance.json`) as the single
   behavior source for all Gateway implementations.
-- Black-box conformance suite (`test/conformance.test.mjs`, 29 checks) that
+- Black-box conformance suite (`test/conformance.test.mjs`, 30 checks) that
   validates any implementation over HTTP via `TETHERBENCH_TARGET_URL`, or
-  self-starts the Node reference when unset.
+  self-starts the reference implementation when unset. The reference import is
+  lazy, so pointing the suite at an external binary does not require the
+  reference's own dependencies to be installed.
 - Differential equivalence suite (`test/differential.test.mjs`): feeds a
   composite-defect corpus to the reference and a port and compares status,
   error code, normalized body, and headers field by field — catches
@@ -25,17 +27,17 @@ All notable changes are recorded here. The project version is maintained in `VER
   usable as a CI smoke test against any implementation via `--url`. Verified
   32/0 against Node, Go, and Rust.
 - End-to-end integration suite (`test/integration.test.mjs`): drives one
-  gateway with the CLI while an independent simulator fleet registers, the
-  console assets are served, session exclusivity holds across processes, and
-  graceful shutdown leaves no lingering devices. Opt-in via
+  gateway with the CLI while three independent single-probe simulator processes
+  register, the console assets are served, session exclusivity holds across
+  processes, and graceful shutdown leaves no lingering devices. Opt-in via
   `TETHERBENCH_INTEGRATION=1`; can target any implementation.
-- Simulator regression tests (`apps/simulator/probe.test.mjs`, 5 tests):
-  backward compatibility, legacy device id, 64-device clamp, fault-injection
-  contract checks, and down-gateway retry recovery.
-- ADR 0003: records the three-layer equivalence strategy (contract +
+- ADR 0010: records the three-layer equivalence strategy (contract +
   conformance + differential) that makes ADR 0001's experiment meaningful.
-- Repo-wide syntax gate (`scripts/check-syntax.mjs`) wired into `npm run
-  check`, so new directories cannot escape the gate.
+- XSS escape regression suite (`test/console-xss.test.ts`): renders the wireless
+  console in a VM with hostile device-controlled strings and asserts they are
+  entity-escaped, plus a teeth-check that fails if the escaping is removed. This
+  is the evidence that lets `security-scan.sh` exempt `wireless.ts`'s
+  innerHTML-at-leaves pattern instead of forbidding it outright.
 - Go equivalent Gateway (`gateway-go/`, std-only, zero third-party deps).
 - Rust equivalent Gateway (`gateway-rs/`, std-only, zero crates.io deps):
   hand-rolled HTTP/1.1 keep-alive server and depth-limited JSON parser.
@@ -53,41 +55,86 @@ All notable changes are recorded here. The project version is maintained in `VER
   stubs that return error codes. No pins invented, no build or hardware
   capability claimed — the board profile refuses to compile or run until a
   real board is identified.
-- Hardened CI (`.github/`): seven parallel jobs (node/go/rust/windows-rust/
-  windows-node/security/docs), least-privilege permissions, SHA-pinned actions,
-  reusable conformance runner, CLI selftest gate, differential equivalence gates
-  for Go and Rust, secret/DOM-sink/artifact/whitespace scan, and docs/link
-  integrity check. The two Windows jobs cover the platform where two real bugs
-  (accept inheriting non-blocking mode; `child.kill('SIGTERM')` being
-  TerminateProcess) were already missed.
+- Hardened CI (`.github/`): eight parallel jobs (node/firmware/go/rust/
+  windows-rust/windows-node/security/docs), least-privilege permissions,
+  SHA-pinned actions, reusable conformance runner, CLI selftest gate,
+  differential equivalence gates for Go and Rust, secret/DOM-sink/artifact/
+  whitespace scan, and docs/link integrity check. The `firmware` job runs the
+  host-side C5/P4 Python checks. The two Windows jobs cover the platform where
+  two real bugs (accept inheriting non-blocking mode; `child.kill('SIGTERM')`
+  being TerminateProcess) were already missed.
+
+### Removed
+
+- Fleet simulator (`apps/simulator/probe.ts` no longer accepts `--probes`,
+  `--duration`, `--faults`) and its regression suite
+  `apps/simulator/probe.test.mjs`. The simulator is now a single probe; the
+  concurrency and fault-injection coverage it provided lives in
+  `test/stability.test.mjs`. Bounded self-shutdown for headless CI is now
+  `TETHERBENCH_DURATION_MS`.
+- `scripts/check-syntax.mjs`. `tsc -p tsconfig.json` is a strictly stronger
+  syntax and type gate than the old per-file parse check, and it runs first in
+  `npm run check`.
 
 ### Changed
 
-- Node reference Gateway hardened across two review rounds. Security: read
-  static files before committing headers, validate Content-Type before
-  buffering, trim-then-validate device name, decimal-only `TETHERBENCH_PORT`
-  with empty-string fallback. Correctness: oversize bodies now return 413 on
-  *every* endpoint via an up-front `Content-Length` check instead of the old
-  `drainBody`, which destroyed the socket and left clients with a zero-byte
-  response; graceful shutdown is bounded (5 s) and reaps idle connections
-  instead of hanging forever on a stalled client; `Allow` lists only methods
-  the path actually serves.
-- Browser console redesigned (see `apps/console/`): live polling with visibility
-  pause, offline state, per-action error guidance mapped to contract codes,
-  keyboard navigation, accessibility landmarks, and an intentional dark/light
-  instrument-panel theme with design tokens. Two review findings fixed and
-  verified in a real browser: the offline banner was permanently visible
-  (`display:flex` outranking `[hidden]`), and each poll rebuilt every device
-  row, dropping keyboard focus — now a keyed reconcile reuses row nodes.
-- Probe simulator extended to a multi-probe fleet with contract-asserted fault
-  injection, bounded-duration runs, and 52 asserted contract checks.
+- The reference Gateway migrated from `apps/gateway/server.mjs` to
+  `apps/gateway/server.ts`. Node 24 runs the TypeScript sources directly via
+  type-stripping, so there is no build step for the Gateway itself; the console
+  still compiles to `build/console/` with `npm run build:web`, which every
+  implementation serves. `npm run check` now globs `*.test.mjs` as well as
+  `*.test.ts` — before this the conformance, differential, stability and CLI
+  suites were silently outside the gate.
+- Reference Gateway hardened. Security: reject a duplicate `Host` header by
+  counting `rawHeaders` before the allow-list (taking the first value let
+  `Host: 127.0.0.1:<port>` + `Host: evil.invalid` bypass the DNS-rebinding
+  defense); answer `clientError` with a 431/400 status line instead of the
+  default `destroy()`, so an oversized header no longer leaves the client with
+  zero bytes and no way to tell "rejected" from "crashed". Correctness: the
+  16 KiB size cap is now checked before routing and before the media type, so
+  an oversize body is 413 on every endpoint rather than 415/404/400;
+  device-name length is measured after trimming, since the trimmed value is
+  what gets stored.
+- Browser console rewritten as a Chinese-language probe workbench (see
+  `apps/console/`, ADR 0004). The TypeScript sources compile to `build/console/`
+  and are split into four modules: `app.ts` drives the prototype simulator view,
+  `wireless.ts` the C5/P4 workspace, `chain-dashboard.ts` the link diagram, and
+  `control-model.ts` the route/protocol model. Design: a cool low-noise
+  instrument-panel look on a light surface (`color-scheme: light`, no dark
+  theme), system font stack with no downloaded fonts, semantic linear SVG icons,
+  state conveyed by text *and* icon rather than colour alone, `cubic-bezier(.22,
+  1,.36,1)` transitions that are skipped under `prefers-reduced-motion`, a skip
+  link that focuses `#main-content`, and five persistent nav items. Verified in
+  a real browser on 2026-11-26 at ~1106 px desktop and 390×844 mobile with no
+  horizontal overflow. Note this replaced the earlier English console, so the
+  conformance and integration suites now assert language-neutral structure
+  (doctype, product name, `#main-content`, skip link) rather than copy.
 - Contract (`contracts/gateway-conformance.md`) now pins the rules that three
   implementations were previously free to interpret separately: oversize
   bodies are 413 on every endpoint without dropping the connection, the size
   cap is checked before the media type, device-name length is measured after
-  trimming, and `Allow` must list only usable methods.
-- docs refreshed to 2026-12-02 environment facts; roadmap unblocked for the
-  ADR 0001 language experiment.
+  trimming, and `Allow` must list only usable methods. Body-less endpoints
+  (heartbeat, DELETE, session creation) now require an empty body and answer
+  `400 unexpected_body` otherwise, with the size limit still taking precedence
+  over that check. The contract also records both conformant dispositions for
+  `Expect: 100-continue` (send 100 then complete, or reject with 417 and never
+  send 100) and for a pipelined request after a 405 (drain-and-reuse, or close
+  cleanly), so a differential run does not force one port to imitate the other.
+  The validation-precedence list is now a full 12-step total order that spells
+  out where `unexpected_body` sits relative to routing and resource lookup.
+- Firmware build scripts (`firmware/probe-c5/tools/build.ps1`,
+  `firmware/bridge-p4/tools/build.ps1`) no longer hardcode an ESP-IDF install
+  path. The defaults were a specific machine's `D:\esp-idf\v6.1.1\esp-idf` and
+  `C:\Espressif\tools\python\v6.1.1\venv`, which silently broke on any clone with
+  a different version or drive; they now default to ESP-IDF's own
+  `IDF_PATH`/`IDF_TOOLS_PATH`/`IDF_PYTHON_ENV_PATH` and fail with a clear message
+  when none is usable, rather than guessing a path. Comments are ASCII-only —
+  Windows PowerShell 5.1 reads `.ps1` as ANSI, so non-ASCII text corrupts parsing.
+- `docs/development/environment.md` rewritten to state what running the project
+  *requires* rather than snapshotting one machine's installed versions, missing
+  packages, and absolute paths — that rots per clone and is not a project fact.
+  Per-machine state is discovered by running the checks; the dated hardware
+  acceptance records are kept.
 - Contract (`contracts/gateway-conformance.md`) now pins HTTP request-framing
   and boundary rules that a second adversarial review round surfaced across all
   three implementations: HEAD must not send a body, CL+TE and duplicate
@@ -98,7 +145,7 @@ All notable changes are recorded here. The project version is maintained in `VER
   UTF-8 is lossily decoded and accepted; lone surrogates and nesting depth are
   implementation-defined but depth must count nesting, not cumulative
   containers). Each rule records whether a divergence was a defect or a
-  conformant difference, per ADR 0003.
+  conformant difference, per ADR 0010.
 
 ### Fixed
 
@@ -150,26 +197,44 @@ All notable changes are recorded here. The project version is maintained in `VER
   `Expect: 100-continue`, encoded dot segments, and the flat-wide-JSON depth
   case), plus conformant-difference cases marked to compare status only
   (obs-fold, chunked bodies, lone surrogates).
-- Conformance suite (`test/conformance.test.mjs`) grew from 20 to 29 checks:
+- Conformance suite (`test/conformance.test.mjs`) grew from 20 to 30 checks:
   the framing and boundary invariants this round pinned in the contract (HEAD
   body suppression, CL+TE and duplicate-CL rejection, oversized headers must
   answer 431 not zero bytes, duplicate/missing Host rejection,
   `Expect: 100-continue`, `%2e` dot-segment normalization, boundary-before-size)
-  now have a place in the suite that gates Node itself in CI — the differential
-  self-check runs Node-vs-Node and structurally cannot catch a Node-only
-  regression.
-- Browser console (`apps/console/`) second review round: device-name / id /
-  capability text now wraps on overflow (`overflow-wrap: anywhere`), so a 64-char
-  unbroken name (the server-side maximum) no longer overflows the row and
-  overlaps the status badge — verified at both 1024px and 375px viewports; the
-  connect button disables while offline like every other action button; the
-  exchange result reports code-point count (`[...s].length`) rather than UTF-16
-  units, so emoji show the true character count; and `ERROR_GUIDANCE` covers the
-  two Rust-only codes added this round (`bad_request`, `not_implemented`). The
-  first review round's fixes were re-verified in a real browser and show no
-  regression (offline banner visibility, focus surviving keyed reconcile); the
-  review found no XSS or CSP surface — every render path is `textContent`-only,
-  no inline script/style/handler, session token never touches storage or URL.
+  now have a place in the suite that gates the reference itself in CI — the
+  differential self-check runs reference-vs-reference and structurally cannot
+  catch a reference-only regression. Two checks were also wrong rather than
+  merely missing, and both were found only after the reference changed: the
+  console check asserted the literal English string "Probe inventory" (now
+  language-neutral structure), and the concurrency check fired 200 simultaneous
+  exchanges against a server whose documented ceiling is 64 in-flight requests
+  and 128 connections — the resulting saturation then starved every raw-socket
+  check that ran after it, so four framing checks reported a false failure. The
+  check is now 48 concurrent exchanges, within the contract's stated capacity.
+- Go and Rust Gateways (`gateway-go/`, `gateway-rs/`) were left behind by the
+  TypeScript migration and both failed 2 of 30 checks. Static console assets are
+  now served from `build/console/` for the four `.js` files (they became build
+  products when the console moved to TypeScript; `apps/console/app.js` no longer
+  exists, so `/app.js` answered 500), with the three additional routes
+  (`wireless.js`, `control-model.js`, `chain-dashboard.js`) added so both ports
+  match the reference's six-entry mount table; and body-less endpoints now
+  reject a request body with `400 unexpected_body`, positioned *after* the size
+  check so an oversize body to a body-less endpoint is 413, not 400. Both ports
+  now pass conformance 30/0 and differential 13/0.
+- Browser console XSS coverage (`test/console-xss.test.ts`, new). `wireless.ts`
+  builds HTML with `innerHTML` and escapes at the leaves, which the repo's
+  `security-scan.sh` previously forbade outright — so the scan was failing on
+  eight sites of already-shipped, hardware-verified code with no test covering
+  any of it. Rather than weaken the gate or rewrite shipped UI, this suite
+  renders the real built bundle in a VM with hostile device-controlled strings
+  (device id/name/host, INFO id, discovery error, activity log) across the list
+  and detail views and asserts the output is entity-escaped, carries no
+  bare-quote `on*=` breakout and no raw executable tag. It includes a teeth-check
+  that fails if the discriminator is loosened, and it was verified to go red when
+  `escape` was degraded to the identity function. The scan now exempts
+  `wireless.ts` only while that file exists — deleting the test re-fails the
+  scan. `app.ts` is separately pinned to have no HTML sinks at all.
 - CLI client (`apps/cli/`) second review round: response shapes are now
   validated, so a gateway that answers 200 with well-formed-but-wrong JSON exits
   5 (EXIT_BAD_RESPONSE) instead of printing `undefined` and exiting 0; a

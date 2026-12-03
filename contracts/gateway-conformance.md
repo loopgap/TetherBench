@@ -1,8 +1,19 @@
 # Gateway 一致性规范
 
-状态：原型级公共契约。所有 Gateway 实现（Node 参考实现、Rust 实验、Go 实验）必须逐项满足本文件，并由 `test/conformance.test.mjs` 以黑盒方式验证。本文件是行为真源；语言实现不得各自解释。
+状态：原型级公共契约。所有 Gateway 实现（TypeScript 参考实现 `apps/gateway/server.ts`、Go 实验 `gateway-go/`、Rust 实验 `gateway-rs/`）必须逐项满足本文件，并由 `test/conformance.test.mjs` 以黑盒方式验证。本文件是**跨实现行为等价性**的真源；语言实现不得各自解释。
 
 本规范不定义探针固件协议，见 [`adr/0002-device-protocol.md`](../docs/adr/0002-device-protocol.md)。
+
+> **与其他 Gateway 契约的分工。** 本文件规定 API 行为等价性：端点、响应形状、校验
+> 优先级、行为不变式，以及"哪些分歧属合规差异、允许实现各选一种"。
+> [`gateway-http.md`](gateway-http.md) 规定公共 HTTP 边界与资源上限（访问范围、
+> 连接/在途请求上限、超时、`Expect` 与压缩的处置），描述的是参考实现的具体选择。
+> [`mock-gateway-api.md`](mock-gateway-api.md) 是原型 API 的接口说明。
+> 二者冲突时：入口边界以 `gateway-http.md` 为准，跨实现等价性以本文件为准。
+>
+> 凡本文件写明"两种处置均合规"之处（obs-fold、chunked 体、孤立代理项、
+> `Expect: 100-continue`、405 之后的连接处置、重复且相同的 `Content-Length`），
+> 差分测试只钉住各自的不变式，不要求移植实现模仿参考实现选的那一种。
 
 ## 传输与边界
 
@@ -32,17 +43,24 @@
 
 **设备名长度按裁剪后计。** 先按 ECMAScript `String.prototype.trim` 的空白集裁剪首尾（注意它含 U+FEFF/BOM 与 U+00A0，但不含 U+0085），再对裁剪后的字符串校验 1–64 个 UTF-16 码元。存储的值就是裁剪后的值，因此校验值与存储值必须是同一个字符串。原始 68 字符但裁剪后 64 字符的名字**接受**；裁剪后 65 字符的**拒绝**。
 
-**超限体的处理。** 16 KiB 上限适用于**所有**端点，包括忽略请求体的那些（heartbeat、DELETE、sessions 创建、404/405）。超限请求体一律 `413 body_too_large`，且实现**不得**为此销毁连接或返回零字节响应：客户端必须收到完整的 413 JSON 错误体，且该 keep-alive 连接上的后续请求仍须正常工作。推荐做法是在路由前按 `Content-Length` 直接拒绝（无需读体，也就不为注定失败的请求缓冲内存）；chunked 或无 `Content-Length` 的请求按实现选择，但同样必须给出错误状态码而非断链。
+**超限体的处理。** 16 KiB 上限适用于**所有**端点，包括无体端点（heartbeat、DELETE、sessions 创建）与 404/405 路径——体积判定（校验优先级第 4 步）先于空体校验（第 7 步）与路由（第 5 步），故超限请求体一律 `413 body_too_large`，**不是** `400 unexpected_body`、`415` 或 `404`。实现**不得**为此销毁连接或返回零字节响应：客户端必须收到完整的 413 JSON 错误体，且该连接随后要么被排空复用、要么被干净关闭（`Connection: close`），不得留下错位字节。推荐做法是在路由前按 `Content-Length` 直接拒绝（无需读体，也就不为注定失败的请求缓冲内存）；chunked 或无 `Content-Length` 的请求按实现选择，但同样必须给出错误状态码而非断链。
 
 **校验优先级（全序）。** 一个请求按下列顺序被判定，**先命中者胜**：
 
 1. 传输层解析（请求行、头部）——见"请求帧与畸形输入"。此层失败给纯文本 `400`/`431`，不是 JSON 信封。
-2. `Host` 边界（`421`）。
-3. `Origin` 边界（`403`）。
-4. 体积上限（`413`，按 `Content-Length` 在路由前判定）。
-5. 路由（`404`/`405`）。
-6. 媒体类型（`415`，无需读体即可判定）。
-7. 空体（`400 empty_body`）→ JSON 解析（`400 invalid_json`）→ 字段校验（对象性 → id → name → capabilities → 去重）。
+2. TCP 对端必须是回环地址（`403 loopback_required`）。不以 `Host` 代替连接来源。
+3. `Host` 边界：重复 `Host` 给纯文本 `400`（见"请求帧与畸形输入"）；`Host` 存在但不在允许集合给 `421 invalid_host`。
+4. `Origin` / `Sec-Fetch-Site` 边界（`403 origin_not_allowed`）。
+5. `Expect` 头存在即 `417 expectation_not_supported`（参考实现的拒绝路径；见"`Expect: 100-continue`"）。
+6. `Content-Encoding` 不是 `identity` 即 `415 unsupported_content_encoding`。
+7. 体积上限（`413 body_too_large`，按声明的 `Content-Length` 在路由前判定，适用于所有端点）。
+8. **不带请求体的方法**（`GET`/`HEAD`/`DELETE`）收到体即 `400 unexpected_body`——此判定在路由之前，故 `DELETE /api/v1/devices` 带小体是 `400 unexpected_body`，不带体才是 `405 method_not_allowed`。
+9. 路由（`404 not_found` / `405 method_not_allowed`）与静态文件服务。
+10. **无体的 `POST` 端点**（heartbeat、sessions 创建、P4 ping/disconnect）收到体即 `400 unexpected_body`，且在该路由的资源查询之前——故向不存在的设备发带体心跳是 `400 unexpected_body`，空体心跳才是 `404 device_not_found`。
+11. 媒体类型（`415 unsupported_media_type`，无需读体即可判定）。
+12. 空体（`400 empty_body`）→ JSON 解析（`400 invalid_json` / `400 invalid_utf8`）→ 字段校验（对象性 → id → name → capabilities → 去重）。
+
+`unexpected_body`（无体端点收到了体）与 `empty_body`（带体端点收到空体）是两个不同的错误码，不可互换。
 
 **边界检查先于体积检查**（第 2、3 步在第 4 步之前）：来自不允许的 `Origin`/`Host` 的请求，连它的请求体大小都不该被检视——这是纵深防御，也避免为注定被拒的跨源请求做任何体处理。因此"既超限又跨源"的请求返回 `403`（不是 `413`），"既超限又错 Host"返回 `421`。
 
@@ -66,12 +84,13 @@
 - **畸形请求行、超大请求行/头部、无冒号头**：必须返回 `400`（畸形）或 `431`（头部字段过大），**绝不能返回零字节或静默关闭连接**。零字节响应让客户端无法区分"服务拒绝"与"服务崩溃"，违反不变式 6。`400`/`431` 可为纯文本或空体，无需 JSON 信封，也无需安全响应头（连接随即关闭）。头部大小上限各实现可不同（Node llhttp ~16 KiB、Go ~1 MiB、Rust 32 KiB），但**必须有界**：一个 2 MiB 的请求行在三者上都必须被拒绝而非缓冲。
 - **obs-fold 折行头**（以空格/制表符续行，RFC 9112 §5.2 已废弃）有两种合规处置：（a）`400` 拒绝（Node llhttp、Rust 的行为）；（b）接受并把折行替换为一个空格后继续处理（Go `net/http` 的行为，返回 `200`）。两者均合规，差分测试对该用例仅比对"非零字节"，不比对状态码。禁止的处置是静默丢弃折行字节——那会让后续请求的边界错位。
 - **缺失 `Host`**（HTTP/1.1）：`400`（传输层，RFC 9112 §3.2 的 MUST），不是 `421`。`421` 仅用于"Host 存在但不在允许集合"。
-- **`Expect: 100-continue`**：分两种路径，规则不同。
-  - **会读请求体的路径**（正常注册/交换）：实现**必须**先回 `100 Continue` 再读体。"忽略该头、直接读体"看似可行，实则对一类合法客户端是死锁——按 RFC 9110 守规矩的客户端发完请求头后会**阻塞等待 `100 Continue`** 才开始发体；服务端若同时阻塞在 `read_exact(body)` 上等体，双方互等至超时。故三实现（Node llhttp、Go net/http、Rust）在有效注册上均先发 `100` 再 `201`。`100` 是中间响应，不带安全响应头，且必须在读体之前 flush。
-  - **会直接拒绝的路径**（如超限体 `413`、跨源 `403`、CL+TE `400`）：实现**可**直接发最终状态而**不发** `100`——既然要拒绝，就无需读体，也就不存在死锁。实测三实现分歧：Go/Rust 直接 `413`/`403`/`400`，Node（llhttp 默认自动发 100）发 `[100, 413]`/`[100, 403]`。两者均符合 RFC 9110 §10.1.1（服务端"可以"发 100，非"必须"），属**合规差异**，不强制统一。
-  - 因此差分/一致性对 `Expect` 的断言只钉住：有效路径必有 `100` 且最终 `201`；拒绝路径只钉最终状态码，不钉是否先发过 `100`（`100` 不计入被比对的响应序列）。死锁风险由 `test/differential.test.mjs` 的 `answers Expect: 100-continue so a compliant client never deadlocks` 用例覆盖——它真实地等 `100 Continue` 到达后才发体，对三实现一视同仁，故能抓住任何忽略 `Expect` 的实现。
+- **`Expect: 100-continue`**：唯一钉死的不变式是**不得死锁**。RFC 9110 §10.1.1 规定服务端"可以"发 `100 Continue`（非"必须"），故有两种合规处置：
+  - **(a) 接受路径**：先回 `100 Continue` 再读体，最终给正常响应（Node llhttp、Go net/http、Rust 在有效注册上如此，序列 `[100, 201]`）。`100` 是中间响应，不带安全响应头，且必须在读体之前 flush。
+  - **(b) 拒绝路径**：不发 `100`，直接回一个 `4xx` 终态且不读体——客户端拿到终态后不再等 `100`，同样无死锁。本产品参考实现（`apps/gateway/server.ts`）对**任何**带 `Expect` 的请求走此路径，一律 `417 expectation_not_supported`（见 `gateway-http.md` §Expect）；超限体 `413`、跨源 `403`、CL+TE `400` 等拒绝路径同理可不发 `100`。
+  - **禁止的处置是"忽略 `Expect` 又阻塞读体"**：守规矩的客户端发完请求头后会阻塞等 `100 Continue` 才发体，服务端若同时阻塞在 `read_exact(body)` 上，双方互等至超时。这是死锁，不只是"少发一个中间响应"。
+  - 两种处置均合规，**差分测试不要求两端同处置**，只钉"不超时"+ 各自内部自洽（发过 `100` 就必须完成到 `201`；没发 `100` 就必须给 `4xx`，绝不能是没读体就声称成功的 `2xx`）。覆盖用例：`test/differential.test.mjs` 的 `answers Expect: 100-continue so a compliant client never deadlocks`——它真实地等 `100 Continue` 到达后才发体，故能抓住任何忽略 `Expect` 的实现。
 
-**HEAD 语义。** HEAD 的响应**不得带响应体**，但应带与等价 GET 相同的 `Content-Length`（Go/Rust 行为）或省略 `Content-Length`（Node 行为）。**发送 HEAD 响应体是缺陷**：守规矩的 keep-alive 客户端不会为 HEAD 读取响应体，多发的字节会被它当成下一个响应的开头，导致帧错乱——无需攻击者，一个正常客户端管道化 `HEAD` 后接 `GET` 即可触发。本产品所有端点都不路由 HEAD（`Allow` 只含 `GET`/`POST`/`DELETE`），故 HEAD 一律 `405`；关键约束是 `405` 响应体不得在 HEAD 下被发送。验证时**不能只看状态序列**：体 JSON 里不含 `HTTP/1.x ddd`，故一个对 HEAD 发体的实现仍会产出 `[405, 200]` 骗过状态断言——必须断言第一个响应头结束后紧跟第二个响应的状态行（中间零游离字节），见 `test/differential.test.mjs` 的 HEAD 用例。
+**HEAD 语义。** HEAD 的响应**不得带响应体**，但应带与等价 GET 相同的 `Content-Length`（Go/Rust 行为）或省略 `Content-Length`（Node 行为）。**发送 HEAD 响应体是缺陷**：守规矩的 keep-alive 客户端不会为 HEAD 读取响应体，多发的字节会被它当成下一个响应的开头，导致帧错乱——无需攻击者，一个正常客户端管道化 `HEAD` 后接 `GET` 即可触发。本产品所有端点都不路由 HEAD（`Allow` 只含 `GET`/`POST`/`DELETE`），故 HEAD 一律 `405`；关键约束是 `405` 响应体不得在 HEAD 下被发送。HEAD 之后连接的处置按不变式 1 有两种合规选择：排空后复用（管道化的 `GET` 得到干净的 `200`，序列 `[405, 200]`），或干净关闭（`Connection: close`，序列 `[405]`）——参考实现取后者，Rust 取前者，**差分测试不要求两端同处置**。验证时**不能只看状态序列**：体 JSON 里不含 `HTTP/1.x ddd`，故一个对 HEAD 发体的实现仍会产出 `[405, 200]` 骗过状态断言——必须断言第一个响应头结束之后紧跟下一个响应的状态行**或 EOF**（中间零游离字节），见 `test/differential.test.mjs` 的 HEAD 用例。
 
 ## 端点
 
@@ -80,14 +99,18 @@
 | `GET /api/v1/health` | 无 | `200` `{ "state": "prototype", "version", "devices", "sessions" }` |
 | `GET /api/v1/devices` | 无 | `200` `{ "devices": [设备对象] }` |
 | `POST /api/v1/devices` | 设备注册对象 | `201` 设备对象 |
-| `POST /api/v1/devices/{id}/heartbeat` | 忽略 | `200` `{ "id", "lastSeenAt" }` |
-| `DELETE /api/v1/devices/{id}` | 忽略 | `200` `{ "disconnected": true, "releasedSession": bool }` |
-| `POST /api/v1/devices/{id}/sessions` | 忽略 | `201` `{ "id", "deviceId", "createdAt" }` |
+| `POST /api/v1/devices/{id}/heartbeat` | 必须为空 | `200` 设备对象（与注册返回同形状，`lastSeenAt` 已刷新） |
+| `DELETE /api/v1/devices/{id}` | 必须为空 | `200` `{ "disconnected": true, "releasedSession": bool }` |
+| `POST /api/v1/devices/{id}/sessions` | 必须为空 | `201` `{ "id", "deviceId", "createdAt" }` |
 | `POST /api/v1/sessions/{id}/exchange` | `{ "data": string }` | `200` `{ "data", "byteLength" }` |
-| `DELETE /api/v1/sessions/{id}` | 忽略 | `200` `{ "released": true, "id" }` |
-| `GET /` `GET /app.js` `GET /styles.css` | 无 | 控制台静态文件 |
+| `DELETE /api/v1/sessions/{id}` | 必须为空 | `200` `{ "released": true, "id" }` |
+| `GET /` | 无 | `200` `apps/console/index.html`（源文件） |
+| `GET /styles.css` | 无 | `200` `apps/console/styles.css`（源文件） |
+| `GET /app.js` `GET /wireless.js` `GET /control-model.js` `GET /chain-dashboard.js` | 无 | `200` `build/console/` 下同名文件（**构建产物**，由 `npm run build:web` 生成，不入库） |
 
-设备对象：`{ "id", "name", "capabilities", "connected": true, "lastSeenAt", "sessionActive": bool }`。不得暴露内部会话 ID 字段。
+静态文件一律带 `Cache-Control: no-store` 与各自的 `Content-Type`（HTML/CSS/JS）。六个挂载点是三个实现共有的最小集合；C5/P4 路由另由各端点契约定义。
+
+设备对象：`{ "id", "name", "capabilities", "connected": true, "lastSeenAt", "sessionActive": bool }`。`name` 是裁剪后的值（见"设备名长度按裁剪后计"）。不得暴露内部会话 ID 字段。
 
 `version` 必须等于仓库 `VERSION` 文件内容，不得来自其他来源。
 
@@ -119,7 +142,7 @@
 
 ## 必须满足的行为不变式
 
-1. **请求体必须被消费或丢弃，使 keep-alive 连接可安全复用。** 忽略请求体的端点（heartbeat、DELETE、sessions 创建、404/405）在响应之后必须让请求流的剩余字节被排空（或由平台在响应结束时自动丢弃），不得让残留字节被同一连接上的下一请求误读。排空可以发生在响应之后——不要求在写响应前完成。
+1. **残留的请求体字节不得被同一连接的下一请求误读。** 无体端点（heartbeat、DELETE、sessions 创建）**要求空请求体**：带体一律在状态变更前 `400 unexpected_body`（见 `gateway-http.md`）。被拒后请求体往往尚未读完，此时有两种合规处置防止残留字节污染 keep-alive：（a）把剩余字节排空后复用连接（Node llhttp 对已 `readableEnded` 的请求自动如此）；（b）**干净地关闭连接**（`Connection: close`）——不排空、不复用，但绝不让对端把未读字节当成下一响应。codex 的 `server.ts` 取 (b)：`dispatch` 在 `!request.readableEnded` 时 `request.pause()` 并置 `Connection: close`。(b) 比排空更 fail-closed（不为注定失败的请求读任何无界字节），二者均合规。唯一禁止的处置是**既不排空也不关连接**就回响应——那会让下一请求读到上一个体的尾字节而帧错位。404/405 路径同理：先判后读体的端点（如 exchange 先查会话再 `readJson`）命中错误时体未读，须走 (a) 或 (b)。
 2. **超限请求体一律 413，且不断链。** 16 KiB 上限适用于所有端点。超限请求体返回完整的 `413 body_too_large` JSON 错误体，**不得**销毁连接或返回零字节；该连接上的后续请求仍须正常。推荐在路由前按 `Content-Length` 拒绝，从而既不为注定失败的请求缓冲内存，也不在读体途中断链。
 3. **心跳超时删除设备时必须同时删除其会话。** `/api/v1/health` 的 `devices` 与 `sessions` 同时归零。
 4. **会话与设备所有权双向一致。** 设备删除后其会话不可用；会话释放后设备可再次获取会话。

@@ -2,61 +2,63 @@
 
 ## 状态与边界
 
-本仓库目前实现的是本机原型，不是已完成的产品架构。图中 **实线** 表示当前模拟链路，**虚线** 表示规划或待验证能力。Gateway 先按模块化单体组织；设备实时 SWD/JTAG、UART 和其他总线事务应在拥有硬件引脚的探针上完成。
+本仓库包含本机模拟 API 和独立的 C5 固件协议，两者不能混用。Gateway 按模块化单体组织。2026-11-29 已验证电脑经 P4 HS USB、AP C5 SPI、双 C5 Wi-Fi 到从机的身份、租约、DAP INFO、pyOCD INFO 与重连；目标 MCU 事务和原生 USB CMSIS-DAP 枚举仍待验证。图中的虚线表示尚未完成硬件验收的路径。设备实时 SWD/JTAG、UART 和其他总线事务在拥有引脚的探针上执行。
 
 ```mermaid
 flowchart LR
   UI[浏览器控制台
   已实现] -->|本机 HTTP/JSON| GW[Gateway 原型
-  Node.js 参考实现]
+  TypeScript / Node.js 参考实现]
   CLI[命令行客户端 apps/cli
   已实现] -->|本机 HTTP/JSON| GW
   SIM[独立模拟探针
-  已实现，多探针+故障注入] -->|本机 HTTP/JSON| GW
+  已实现，单探针] -->|本机 HTTP/JSON| GW
   ALT[Go 等价实现 gateway-go
   已过一致性契约] -.-> GW
   RST[Rust 等价实现 gateway-rs
-  开发中] -.-> GW
+  已过一致性契约] -.-> GW
   IDE[IDE / Agent 集成
   规划] -.-> GW
-  GW -.-> AD[OpenOCD / pyOCD / probe-rs 适配器
-  待验证]
-  AD -.-> P[ESP32-C5 无线探针
-  规划]
-  GW -.-> P4[ESP32-P4 USB Bridge
-  规划]
+  GW --> AD[本机 DAP TCP 适配器]
+  GW --> P4[ESP32-P4 HS USB Bridge]
+  P4 --> AP[AP C5 SPI / TLS]
+  AP --> P[ESP32-C5 无线从机]
+  AD --> GW
   P -.-> MCU[STM32F405 参考目标
   规划]
-  P4 -.-> MCU
 ```
 
-Gateway 存在三个实现（Node 参考、Go、Rust 进行中），行为由
+Gateway 存在三个实现（TypeScript 参考、Go、Rust），行为由
 [`contracts/gateway-conformance.md`](../../contracts/gateway-conformance.md)
-统一约束，验证机制见 [ADR 0003](../adr/0003-conformance-and-differential-testing.md)。
+统一约束，验证机制见 [ADR 0010](../adr/0010-conformance-and-differential-testing.md)。
 
-## 纯 Wi-Fi 接入（规划）
+## 纯 C5 无线探针路线
 
-Gateway 管理发现、身份、权限、会话和工具适配；探针在本机执行 CMSIS-DAP 和实时引脚操作。配对、加密、发现方式、重连及 TLS 资源预算仍未定，不能将模拟 API 当成设备链路。
+Gateway 已实现配置证书身份校验、UDP 发现、设备租约与工具适配；C5 已实现 TLS RPC、固定令牌认证和 Arm CMSIS-DAP 核心。首次凭据配置仍在本机完成，尚无生产级配对和用户权限模型。纯 C5 电脑直连路线需独立验收，不能用 P4 中转路线或模拟 API 代替。
 
 ```mermaid
 flowchart LR
   TOOLS[IDE / CLI / Agent] --> GW[电脑 Gateway]
-  GW -->|发现、配对、管理控制：待定义| C5[Wi-Fi C5 探针]
+  GW -->|UDP 发现 / TLS TBC5 RPC| C5[Wi-Fi C5 探针]
   TOOLS -->|标准调试后端适配：待验证| GW
   C5 -->|本地 SWD/JTAG / UART| MCU[目标 MCU]
 ```
 
-## USB 接入（规划）
+这条路线独立验证电脑 Gateway 直接管理 C5：C5 自己执行 SWD/JTAG、UART、SPI 和 I2C 事务，电脑只承担发现、认证、租约和协议适配。双 C5 AP/STA 的关联、DHCP、HE20 和断连证据只能证明无线链路状态；RPC、DAP、目标 MCU OTA 和掉电恢复仍需在同一条路线中分别验收。
 
-P4 复合 USB 设备、CDC、CMSIS-DAP v2 Bulk、USB High-Speed 能力和目标绑定都需在明确芯片、板卡和 OS 条件下验证。电脑端 Gateway 管理通道与外部工具使用的 USB 调试通道必须最终共享目标会话，但本仓库尚未实现。
+## P4 + C5 USB 桥接路线
+
+这条路线由 P4 HS USB 数据端点、P4↔AP C5 SPI、AP C5 到 STA C5 的 TLS peer RPC，以及 STA C5 拥有的目标引脚组成。P4 全速 USB 只用于烧录和板级调试。电脑端 OpenOCD/pyOCD 经 Gateway 的本机 DAP TCP 适配器选择 `p4-peer` 路由，再由 P4 TBLK/TBC5 承载 DAP RPC。Windows Hub IOCTL 已确认 P4 以 High-Speed 连接，应用层链路也已通过硬件检查。P4 CDC 仍不是原生 CMSIS-DAP v2 Bulk 设备；目标 SWD、外部总线与更新需要各自的硬件验收。
 
 ```mermaid
 flowchart LR
-  HOST[电脑] -->|管理 API：规划| GW[Gateway]
-  HOST -->|USB CMSIS-DAP：规划| P4[ESP32-P4 Bridge]
-  P4 -->|ESP-Hosted：兼容性待测| C5[ESP32-C5 无线协处理器]
-  C5 --> MCU[目标 MCU]
-  GW -.->|目标绑定、权限和会话同步：待设计| P4
+  HOST[电脑 / 调试后端] -->|本机 DAP TCP| GW[Gateway / Console]
+  HOST -->|FS USB：烧录与板级调试| P4FS[P4 FS USB Serial/JTAG]
+  GW -->|HS USB CDC：TBLK/TBC5 RPC| P4[ESP32-P4 Bridge]
+  P4 -->|SPI slave profile| AP[AP C5]
+  AP -->|TLS peer RPC| STA[STA C5]
+  STA -->|SWD / UART / SPI / I2C| MCU[目标 MCU]
+  GW -.->|独立可选路线：Wi-Fi TLS| STA
 ```
 
 ## 工程依赖与所有权
@@ -75,14 +77,14 @@ flowchart BT
   TEST[test：一致性/差分/稳定性/集成] --> CONTRACTS
   BENCH[bench：等价实验基准] --> CONTRACTS
   PROBE[firmware/probe-c5] --> CONTRACTS
-  P4[firmware/bridge-p4：规划] --> CONTRACTS
+  P4[firmware/bridge-p4：独立 USB 桥接工程] --> CONTRACTS
   HOSTED[firmware/hosted-c5：规划] --> CONTRACTS
   MCU[firmware/targets/stm32f405：规划] --> CONTRACTS
 ```
 
 ## 模拟链路与硬件责任
 
-当前原型只在 Gateway 进程内保存设备和会话状态。设备断开或心跳超时后，Gateway 必须释放其会话。真实设备身份、认证和分布式状态恢复尚未实现。
+模拟 API 只在 Gateway 进程内保存设备和会话状态。设备断开或心跳超时后，Gateway 释放对应会话。真实 C5 路线另有设备端租约、证书身份和 OTA journal；P4 重连后重新验证真实 identity 与 AP/STA 角色，不以 COM 号或 profile 别名代替设备身份。结果未知的写请求不会自动重放。
 
 ```mermaid
 sequenceDiagram
@@ -100,9 +102,9 @@ sequenceDiagram
   G->>G: 删除设备并释放会话
 ```
 
-## 权限与会话（目标生命周期，未实现）
+## 权限与会话
 
-当前原型仅以一个活跃会话和本机回环限制模拟独占，不代表生产级权限模型。生产配对应验证身份，再按设备与资源授权；租约、取消、断线清理和恢复语义需由 Gateway 与探针契约共同定义。
+Gateway 的浏览器 API 仍限定本机回环，没有用户认证和生产级权限模型。真实 C5 RPC 先校验证书再发送令牌；Gateway 独占会话对应设备租约，适配器与固件更新共享该所有权。租约、取消、断线和未知结果的处理见 `contracts/c5-gateway-api.md` 与 `contracts/p4-c5-spi-transport.md`。下图的生产配对与按用户授权仍是目标状态。
 
 ```mermaid
 stateDiagram-v2
@@ -116,9 +118,9 @@ stateDiagram-v2
   恢复中 --> 需人工恢复: 无法确认硬件状态
 ```
 
-## OTA 生命周期（规划）
+## OTA 生命周期
 
-Gateway 调度任务，探针负责传输，目标 Bootloader 执行授权检查、安装和启动确认。当前没有镜像签名链、备份布局、Bootloader 或回滚能力；不得覆盖唯一有效镜像，也不得在开发阶段烧写 eFuse/RDP 等不可逆配置。
+C5 自身更新已实现 P-256 签名 manifest、镜像摘要、非活动槽写入、NVS 检查点、启动确认和 IDF 回滚接口。Gateway 通过同一设备路由按块上传并查询状态。外部 MCU 的 UART/SPI OTA 契约和 C5 转发已有实现，但目标 Bootloader、签名策略、双槽和启动确认必须由目标工程独立实现并实测。主机替身测试不证明真实掉电回滚；不得覆盖唯一有效镜像，也不得在开发阶段烧写 eFuse/RDP 等不可逆配置。
 
 ```mermaid
 stateDiagram-v2

@@ -35,14 +35,21 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          # No npm cache: the project has zero npm dependencies and no lockfile,
-          # so `cache: npm` would fail ("lock file is not found"). Enable it the
-          # day a package-lock.json is committed.
+          # package-lock.json is committed now (the TypeScript migration added
+          # typescript + serialport), so npm caching works.
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
       - name: Syntax check + test suite
+        # `npm run check` = typecheck + build:web + the TypeScript suites AND the
+        # black-box contract suites (conformance / differential / stability) plus
+        # the CLI suite. build:web must run here: the console's .js files are build
+        # products served by every Gateway, so the static-file assertions in all
+        # three implementations depend on it.
         run: npm run check
       - name: CLI selftest smoke test against the Node gateway
         run: |
-          node apps/gateway/server.mjs &
+          node apps/gateway/server.ts &
           gateway=$!
           trap 'kill $gateway 2>/dev/null' EXIT
           for _ in $(seq 1 50); do
@@ -57,21 +64,30 @@ jobs:
           TETHERBENCH_INTEGRATION: "1"
           TETHERBENCH_INTEGRATION_PORT: "4310"
         run: node --test test/integration.test.mjs
-      - name: Simulator fleet soak with contract-asserted fault injection
-        run: |
-          node apps/gateway/server.mjs &
-          gateway=$!
-          trap 'kill $gateway 2>/dev/null' EXIT
-          for _ in $(seq 1 50); do
-            if node apps/cli/tetherbench.mjs --url http://127.0.0.1:4173 health >/dev/null 2>&1; then
-              break
-            fi
-            sleep 0.2
-          done
-          # duration must exceed the ~15 s heartbeat timeout or the starvation
-          # checks self-SKIP instead of asserting the sweep.
-          node apps/simulator/probe.mjs --url http://127.0.0.1:4173 \
-            --probes 20 --duration 25 --faults all --quiet
+
+  # Host-side firmware validation (from the codex integration branch). These are
+  # the host Python checks — they exercise the C5 provisioning core and the P4
+  # bridge transport WITHOUT flashing hardware, so they run on any runner. The
+  # actual ESP-IDF build/flash is a separate, hardware-gated step (see AGENTS.md:
+  # firmware is reported unbuilt where no supported toolchain is present).
+  firmware:
+    name: Firmware host checks (C5 core + P4 bridge)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # ubuntu-latest ships python3; the codex integration branch ran these steps
+      # with bare `python` on the runner image, so no setup-python pin is needed
+      # (and none is added — an unverified action SHA is worse than the runner default).
+      - name: Install host test dependencies
+        run: python -m pip install cryptography==48.0.1 pyocd==0.46.1
+      - name: C5 provisioning core unit tests
+        run: python firmware/probe-c5/tools/test_core.py
+      - name: pyOCD availability check
+        run: python firmware/probe-c5/tools/test_pyocd_installed.py
+      - name: P4 bridge transport tests
+        run: python -m unittest discover -s firmware/bridge-p4/tests -v
 
   go:
     name: Go gateway (vet, fmt, build, conformance)
@@ -104,6 +120,19 @@ jobs:
           fi
       - name: Build
         run: go build -o gateway-go-server .
+      # The black-box suites are Node-driven even though the target under test is
+      # the Go binary: differential.test.mjs self-hosts the TypeScript reference
+      # (which imports serialport) and every implementation serves the console's
+      # .js build products. So this job needs Node deps + build:web too.
+      - name: Set up Node 24 (for the conformance/differential harness)
+        working-directory: .
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install Node deps + build console
+        working-directory: .
+        run: npm ci && npm run build:web
       - name: Conformance suite against the Go gateway
         working-directory: .
         env:
@@ -158,6 +187,18 @@ jobs:
           fi
       - name: Build (release)
         run: cargo build --release
+      # Same as the go job: the black-box harness is Node-driven and self-hosts the
+      # TypeScript reference (serialport) + serves build/console, so install deps
+      # and build the console before running the suites against the Rust binary.
+      - name: Set up Node 24 (for the conformance/differential harness)
+        working-directory: .
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install Node deps + build console
+        working-directory: .
+        run: npm ci && npm run build:web
       - name: Conformance suite against the Rust gateway
         working-directory: .
         env:
@@ -230,6 +271,21 @@ jobs:
         # PATH under cmd) — so the build still succeeds on the runner image.
         shell: cmd
         run: .\cargo-vcvars.bat build --release
+      # The conformance harness runs under Node and asserts the console's .js
+      # files are served — the Rust gateway reads them from build/console/, so
+      # build the console first. `npm ci` is needed only to get tsc (the build:web
+      # step); the harness itself lazy-imports the TS reference only when
+      # self-hosting, and here the target is the external Rust binary, so serialport
+      # is never loaded on this job.
+      - name: Set up Node 24 (for the conformance harness + console build)
+        working-directory: .
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install Node deps + build console
+        working-directory: .
+        run: npm ci && npm run build:web
       - name: Conformance suite against the Rust gateway
         working-directory: .
         shell: bash # Git Bash: run-conformance.sh is POSIX sh + node
@@ -258,28 +314,19 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          # No npm cache: zero npm dependencies and no lockfile (same as Linux node job).
+          cache: npm # lockfile is committed now (TypeScript migration)
+      - name: Install dependencies
+        shell: bash
+        run: npm ci
       - name: Syntax check + test suite
-        # Includes apps/simulator/probe.test.mjs — the suite that caught the
-        # process.exit/undici libuv assert (0xC0000409) on Windows.
+        # `npm run check` now also runs the black-box contract suites
+        # (conformance/differential/stability) and the CLI suite. The stability
+        # suite drives concurrent mixed lifecycles with fault injection over
+        # undici fetch — the same code path that once tripped a libuv assert
+        # (0xC0000409) on Windows — so the Windows-only coverage is preserved
+        # without the now-removed fleet simulator.
         shell: bash
         run: npm run check
-      - name: Simulator fleet soak with contract-asserted fault injection
-        shell: bash # backgrounding + trap; Git Bash kill = TerminateProcess, fine for teardown
-        run: |
-          node apps/gateway/server.mjs &
-          gateway=$!
-          trap 'kill $gateway 2>/dev/null' EXIT
-          for _ in $(seq 1 50); do
-            if node apps/cli/tetherbench.mjs --url http://127.0.0.1:4173 health >/dev/null 2>&1; then
-              break
-            fi
-            sleep 0.2
-          done
-          # duration must exceed the ~15 s heartbeat timeout or the starvation
-          # checks self-SKIP instead of asserting the sweep.
-          node apps/simulator/probe.mjs --url http://127.0.0.1:4173 \
-            --probes 20 --duration 25 --faults all --quiet
 
   security:
     name: Security + repo hygiene scan

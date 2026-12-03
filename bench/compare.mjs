@@ -25,7 +25,7 @@ const IMPLEMENTATIONS = [
     dir: 'apps/gateway',
     build: null, // 无构建步骤
     binary: null,
-    start: { command: 'node', args: ['apps/gateway/server.mjs'], env: {} },
+    start: { command: 'node', args: ['apps/gateway/server.ts'], env: {} },
   },
   {
     key: 'go',
@@ -211,7 +211,7 @@ async function measure(impl, port) {
   } else {
     const version = await run('node', ['--version']);
     result.runtime = version.stdout.trim();
-    result.binaryBytes = statSync(`${repoRoot}/apps/gateway/server.mjs`).size; // 源码体积对照
+    result.binaryBytes = statSync(`${repoRoot}/apps/gateway/server.ts`).size; // 源码体积对照
   }
 
   const runs = [];

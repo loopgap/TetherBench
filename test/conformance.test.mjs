@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { createGatewayServer } from '../apps/gateway/server.mjs';
 
 // TETHERBENCH_TARGET_URL 指向外部实现时只发请求；未设置时自启 Node 参考实现。
 const externalUrl = process.env.TETHERBENCH_TARGET_URL;
@@ -14,6 +13,8 @@ let baseUrl;
 let server;
 
 async function startNodeServer(options = {}) {
+  // 惰性加载：指向外部实现时套件不该要求参考实现（及其依赖）存在。
+  const { createGatewayServer } = await import('../apps/gateway/server.ts');
   const instance = createGatewayServer({ heartbeatTimeoutMs: 10_000, sweepIntervalMs: 50, ...options });
   await new Promise((resolve, reject) => {
     instance.once('error', reject);
@@ -333,24 +334,63 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     const id = uniqueId('keepalive');
     await registerDevice({ ...vectors.device, id });
     try {
-      // 带体但被忽略的端点必须消费请求体，否则残留字节污染下一请求。
+      // 无体端点要求空请求体（契约 §端点 + 不变式 1）。空体的心跳走 200，
+      // 且请求体为空（readableEnded），连接可直接复用。
       for (let index = 0; index < 3; index += 1) {
-        const heartbeat = await api(`/api/v1/devices/${id}/heartbeat`, {
-          method: 'POST', raw: JSON.stringify({ ignored: index }),
-        });
-        assert.equal(heartbeat.status, 200, `heartbeat ${index} failed`);
+        const heartbeat = await api(`/api/v1/devices/${id}/heartbeat`, { method: 'POST' });
+        assert.equal(heartbeat.status, 200, `empty-body heartbeat ${index} failed`);
       }
-      // 错误路径（会话不存在）同样带体：也必须排空，否则同一 keep-alive 连接的下一请求错位。
+      // 错误路径（会话/设备不存在）同样空体：连接仍须可复用。
       const exchangeMissing = await api(`/api/v1/sessions/${randomUUID()}/exchange`, {
-        method: 'POST', raw: JSON.stringify({ data: 'orphan' }),
+        method: 'POST', body: { data: 'orphan' },
       });
       assert.equal(exchangeMissing.status, 404);
-      const deleteMissing = await api(`/api/v1/sessions/${randomUUID()}`, {
-        method: 'DELETE', raw: JSON.stringify({ ignored: true }),
-      });
-      assert.equal(deleteMissing.status, 404);
       const health = await api('/api/v1/health');
-      assert.equal(health.status, 200, 'connection must stay usable after body-bearing error responses');
+      assert.equal(health.status, 200, 'connection must stay usable after empty-body error responses');
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+
+  it('handles a body sent to a body-less endpoint without corrupting the connection', async () => {
+    // 契约不变式 1 的核心：无体端点收到带体请求 → 400 unexpected_body。此时请求体
+    // 往往尚未读完，实现有两种合规处置防止残留字节污染 keep-alive：
+    //   (a) 排空后复用连接；(b) 干净地关连接（Connection: close）。
+    // 唯一禁止的是"既不排空也不关连接"就回响应——那会让下一请求读到体尾字节而帧错位。
+    // 用裸套接字在**同一条**连接上验证：带体心跳被拒后，紧接着的 GET 必须要么拿到
+    // 干净的 200（处置 a），要么因连接已关而拿到 EOF（处置 b）——绝不能是错位响应。
+    const id = uniqueId('bodiless');
+    await registerDevice({ ...vectors.device, id });
+    try {
+      const body = JSON.stringify({ ignored: true });
+      const script = [
+        `POST /api/v1/devices/${id}/heartbeat HTTP/1.1`,
+        rawHost(),
+        'Content-Type: application/json',
+        `Content-Length: ${Buffer.byteLength(body)}`,
+        '',
+        body,
+        // 紧跟一个合法 GET，复用同一连接：
+        'GET /api/v1/health HTTP/1.1',
+        rawHost(),
+        'Connection: close',
+        '',
+        '',
+      ].join('\r\n');
+      const response = await rawSend(script);
+      const blocks = response.split(/(?=HTTP\/1\.[01] \d{3})/).filter(Boolean);
+      assert.ok(blocks.length >= 1, 'must answer the body-bearing request, not zero bytes');
+      assert.equal(firstStatus(blocks[0]), 400, `body to a body-less endpoint must be 400 unexpected_body`);
+      const closedCleanly = /connection:\s*close/i.test(blocks[0]);
+      if (blocks.length >= 2) {
+        // 处置 (a)：连接被复用，第二个响应必须是干净的 health 200，不能是体尾字节错位。
+        assert.equal(firstStatus(blocks[1]), 200,
+          `after draining, the reused connection must serve a clean 200, got ${firstStatus(blocks[1])}`);
+      } else {
+        // 处置 (b)：连接在 400 后关闭，GET 得不到响应。必须确系 Connection: close 而非错位吞包。
+        assert.ok(closedCleanly,
+          'if the connection is not reused it must be closed cleanly (Connection: close), not left framing-corrupt');
+      }
     } finally {
       await cleanupDevice(id);
     }
@@ -451,7 +491,12 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     assert.match(page.headers.get('content-type') ?? '', /text\/html/);
     assert.equal(page.headers.get('cache-control'), 'no-store');
     const html = await page.text();
-    assert.match(html, /Probe inventory/);
+    // 断言语言中立：控制台经历过中文化重设计，写死英文文案会把一次纯文案改动判为
+    // 回归。钉住与语言无关的稳定结构——文档类型、产品名、主挂载点、可跳过链接。
+    assert.match(html, /<!doctype html>/i);
+    assert.match(html, /TetherBench/);
+    assert.match(html, /id="main-content"/);
+    assert.match(html, /class="skip-link"/);
 
     for (const path of ['/app.js', '/styles.css']) {
       const asset = await fetch(new URL(path, baseUrl));
@@ -490,13 +535,18 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     assert.equal(after.body.sessions, baseline.body.sessions, 'session count must return to baseline');
   });
 
-  it('handles 200 concurrent exchanges without dropping requests', async () => {
+  it('handles concurrent exchanges without dropping requests', async () => {
+    // 并发数取 48：契约（gateway-http.md「输入与资源限制」）规定在途请求最多 64 个、
+    // TCP 连接最多 128 条，超出者得到 429 request_limit 或不被接受。在容量内并发时
+    // 实现不得丢请求——每个都必须拿到自己的回显。429/连接上限本身由
+    // test/gateway-security.test.ts 覆盖，这里只钉"容量内零丢失"。
+    const CONCURRENCY = 48;
     const id = uniqueId('concurrent');
     await registerDevice({ ...vectors.device, id });
     try {
       const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
       const results = await Promise.all(
-        Array.from({ length: 200 }, (_, index) => api(`/api/v1/sessions/${acquired.body.id}/exchange`, {
+        Array.from({ length: CONCURRENCY }, (_, index) => api(`/api/v1/sessions/${acquired.body.id}/exchange`, {
           method: 'POST', body: { data: `payload-${index}` },
         })),
       );
@@ -504,6 +554,8 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
         assert.equal(result.status, 200, `exchange ${index} failed`);
         assert.equal(result.body.data, `payload-${index}`);
       }
+      // 并发压力后服务仍须健康——证明没有连接或状态泄漏。
+      assert.equal((await api('/api/v1/health')).status, 200, 'gateway must stay healthy after a concurrent burst');
       await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
     } finally {
       await cleanupDevice(id);
@@ -572,8 +624,12 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
   });
 
   it('answers Expect: 100-continue so a compliant client cannot deadlock', async () => {
-    // 守规矩的客户端发完请求头后阻塞等 100 Continue 才发体；服务端若同时阻塞在
-    // 读体上，双方互等到超时。这是死锁，不只是"少发一个中间响应"。
+    // 唯一的不变式是"不能死锁"：守规矩的客户端发完请求头后阻塞等 100 Continue 才发体，
+    // 服务端若同时阻塞在读体上，双方互等到超时。两种处置都不死锁，均合规：
+    //   (a) 接受路径：先回 100 Continue，再读体、再回最终响应（Node llhttp、Go、Rust）。
+    //   (b) 拒绝路径：直接回 417（或 4xx）且不读体——既然要拒绝就不发 100，
+    //       客户端拿到最终状态后不会再等 100，同样无死锁（codex gateway-http.md §Expect）。
+    // 禁止的是"忽略 Expect 又阻塞读体"——那才会死锁，由差分测试真实等 100 的用例抓。
     const id = uniqueId('expect');
     const payload = JSON.stringify({ ...vectors.device, id });
     try {
@@ -587,19 +643,24 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
         '',
         payload,
       ].join('\r\n'));
-      assert.match(response, /^HTTP\/1\.1 100 /, 'must send a 100 Continue interim response first');
-      // 按状态行切分响应块，取最终响应（100 之后那一个）来判定，
-      // 不用 indexOf('201') 之类会误匹配 Date 头的脆弱定位。
+      assert.ok(response.length > 0, 'server must answer, not close with zero bytes (deadlock/timeout)');
       const blocks = response.split(/(?=HTTP\/1\.[01] \d{3})/).filter(Boolean);
-      assert.ok(blocks.length >= 2, `expected an interim plus a final response, got ${blocks.length}`);
       const final = blocks[blocks.length - 1];
-      assert.equal(firstStatus(final), 201, `registration over 100-continue must still succeed, got ${firstStatus(final)}`);
-      // 最终响应可能是 chunked（Node 对动态长度响应如此），体前会带 chunk 长度前缀，
-      // 故不能直接 JSON.parse 头部之后的全部字节——从第一个 '{' 起截取。
-      const bodyStart = final.indexOf('{', final.indexOf('\r\n\r\n'));
-      assert.ok(bodyStart > 0, 'final response must carry a JSON device object');
-      const created = JSON.parse(final.slice(bodyStart, final.lastIndexOf('}') + 1));
-      assert.equal(created.id, id, 'the registered device must be the one we sent');
+      const status = firstStatus(final);
+      const sentContinue = /^HTTP\/1\.[01] 100 /.test(response);
+      if (sentContinue) {
+        // 处置 (a)：发了 100，最终响应必须完成注册。
+        assert.equal(status, 201, `after a 100 Continue, registration must succeed, got ${status}`);
+        const bodyStart = final.indexOf('{', final.indexOf('\r\n\r\n'));
+        assert.ok(bodyStart > 0, 'final response must carry a JSON device object');
+        const created = JSON.parse(final.slice(bodyStart, final.lastIndexOf('}') + 1));
+        assert.equal(created.id, id, 'the registered device must be the one we sent');
+      } else {
+        // 处置 (b)：未发 100，必须直接给一个 4xx 终态（417 expectation_not_supported 或其它
+        // 拒绝码），且不得是 2xx——没读体就声称成功会留下未消费字节，污染 keep-alive。
+        assert.ok(status >= 400 && status < 500,
+          `without a 100 Continue the final status must be a 4xx rejection, got ${status}`);
+      }
     } finally {
       await cleanupDevice(id);
     }
