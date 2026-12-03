@@ -1,12 +1,16 @@
 """Capture bounded serial evidence to ignored local storage."""
 import argparse
+import os
 import pathlib
 import time
 import serial
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", default="COM7")
+    # COM7 是 2026-11 的历史 AP 记录，不是当前默认（README 明说）。端口号属本机
+    # 状态，工具不替机器做主：必须显式传 --port，或先设 TB_SERIAL_PORT。
+    parser.add_argument("--port", default=os.environ.get("TB_SERIAL_PORT"),
+                        required=os.environ.get("TB_SERIAL_PORT") is None)
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--reset", action="store_true")
     parser.add_argument("--output", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1] / ".local/serial.log")

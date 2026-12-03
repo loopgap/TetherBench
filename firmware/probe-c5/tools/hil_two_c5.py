@@ -1,6 +1,7 @@
 """Capture and verify a direct C5 AP/STA link using read-only serial ports."""
 
 import argparse
+import os
 from datetime import datetime, timezone
 import json
 import pathlib
@@ -86,7 +87,10 @@ def capture_and_verify(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ap-port", default="COM7", help="C5 SoftAP serial port (default: COM7)")
+    # COM7 是历史 AP 记录，不作默认；须显式传入或设 TB_SERIAL_PORT。
+    parser.add_argument("--ap-port", default=os.environ.get("TB_SERIAL_PORT"),
+                        required=os.environ.get("TB_SERIAL_PORT") is None,
+                        help="C5 SoftAP serial port (no default; or set TB_SERIAL_PORT)")
     parser.add_argument("--sta-port", default="COM8", help="C5 STA serial port (default: COM8)")
     parser.add_argument("--seconds", type=int, default=60, help="capture duration, 1..120 (default: 60)")
     parser.add_argument("--output-dir", type=pathlib.Path, default=DEFAULT_OUTPUT)

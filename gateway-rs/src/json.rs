@@ -217,7 +217,7 @@ impl<'a> P<'a> {
                 // 成不同字符串），信任边界上的输入校验拒绝优先于宽容。
                 // 孤立代理项（\uD800 转义）仍替换为 U+FFFD——那是**合法 UTF-8** 的
                 // 合规差异（见 ADR 0010），与本条的字节级非法不同层。
-                b'"' => return Ok(String::from_utf8(out).map_err(|_| ())?),
+                b'"' => return String::from_utf8(out).map_err(|_| ()),
                 b'\\' => {
                     let e = *self.b.get(self.i).ok_or(())?;
                     self.i += 1;

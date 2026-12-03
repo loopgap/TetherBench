@@ -2,9 +2,15 @@
 
 This uses a bounded local CMSIS-DAP responder. It verifies pyOCD integration,
 not radio, GPIO timing, or an attached target MCU.
+
+pyOCD absence is a SKIP by default (a dev machine may legitimately lack it),
+but CI must never see a silent green for a check it meant to run. Set
+TB_REQUIRE_PYOCD=1 (as .github/workflows/ci.yml does) to turn the skip into
+a failure.
 """
 from collections import deque
 from contextlib import contextmanager
+import os
 import socketserver
 import struct
 import sys
@@ -146,6 +152,11 @@ class InstalledPyOcdTests(unittest.TestCase):
         try:
             import pyocd
         except ImportError as error:
+            if os.environ.get("TB_REQUIRE_PYOCD") == "1":
+                raise AssertionError(
+                    "pyOCD is not installed but TB_REQUIRE_PYOCD=1 marks this "
+                    "check as required (CI installs pyocd==0.46.1): " + str(error)
+                ) from error
             raise unittest.SkipTest("pyOCD is not installed: " + str(error)) from error
         if pyocd.__version__ != "0.46.1":
             raise AssertionError("Use the validated pyOCD 0.46.1 environment")

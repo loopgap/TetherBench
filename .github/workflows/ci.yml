@@ -85,6 +85,10 @@ jobs:
       - name: C5 provisioning core unit tests
         run: python firmware/probe-c5/tools/test_core.py
       - name: pyOCD availability check
+        # TB_REQUIRE_PYOCD turns a missing pyocd from a silent SKIP (exit 0) into a
+        # failure: without it the CI step passes green even if pip install broke.
+        env:
+          TB_REQUIRE_PYOCD: "1"
         run: python firmware/probe-c5/tools/test_pyocd_installed.py
       - name: P4 bridge transport tests
         run: python -m unittest discover -s firmware/bridge-p4/tests -v
