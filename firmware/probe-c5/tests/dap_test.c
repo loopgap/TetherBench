@@ -129,9 +129,13 @@ static void dap_controls(void)
     command_response(clock, sizeof clock, clocked, sizeof clocked);
     const uint8_t sequence[] = {0x12, 8, 0}, sequenced[] = {0x12, 0};
     command_response(sequence, sizeof sequence, sequenced, sizeof sequenced);
-    const uint8_t swd_configure[] = {0x13, 7}, swd_configured[] = {0x13, 0};
-    command_response(swd_configure, sizeof swd_configure, swd_configured, sizeof swd_configured);
-    assert(DAP_Data.swd_conf.turnaround == 4 && DAP_Data.swd_conf.data_phase == 1);
+    const uint8_t swd_configured[] = {0x13, 0};
+    for (uint8_t config = 0; config < 8; config++) {
+        const uint8_t swd_configure[] = {0x13, config};
+        command_response(swd_configure, sizeof swd_configure, swd_configured, sizeof swd_configured);
+        assert(DAP_Data.swd_conf.turnaround == (config & 3) + 1);
+        assert(DAP_Data.swd_conf.data_phase == (config >> 2));
+    }
     tb_dap_model_reset();
     const uint8_t swd_output[] = {0x1d, 1, 8, 0xa5}, output_done[] = {0x1d, 0};
     command_response(swd_output, sizeof swd_output, output_done, sizeof output_done);

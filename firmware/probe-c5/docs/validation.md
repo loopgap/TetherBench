@@ -347,3 +347,9 @@ STA 隔离镜像保留生产 `release_lease()` 的原有操作，仅在函数前
 原始双串口日志和独立分析器位于忽略目录 `.local/hil-two-c5-20261212/`：`swd-debug-extra4-{ap,sta}.log`、`swd-debug-extra4-result.json`、`swd-debug-extra4-run.json`。入口摘要为 `target_debug_summary passed=1`、`target_cpu_summary passed=1`、`completed=1000`、`cleaned=1`、无 panic；独立分析器另核对原始 DAP 字节、目标 Flash 内容、恢复标签和最终配置。测试 AP 已恢复正式 v6，AP `0x20000` 与 STA `0x200000` 写入哈希及独立 `verify-flash` 通过；恢复后的双串口生产采集退出零，HE20、IPv4、TLS 和空闲配置正常。
 
 本轮仍未执行目标 Flash 擦写、真实 NRST 复位、其他 UART/SPI/I2C 总线、外部波形、电源掉电或 GDB 协议验收；`ResetTarget` 仍只是现有空实现的返回值核对。上述结果证明当前 F405 接线上的 SWD/DAP、CPU 调试控制、SRAM 访问与恢复路径，不扩展到未接入的硬件功能。
+
+## 2026-12-13 SWD_Configure 参数复核
+
+`tests/dap_test.c` 现对 `SWD_Configure` 的 8 个有效参数值逐项检查响应、turnaround（1–4 个周期）和 data phase（关闭/开启）；C5 宿主回归、格式检查和文档检查通过。标准参数 `0x00` 已在 F405 实机链路中验证。
+
+针对其余 7 个参数的只读 F405 实测入口完成了源码准备和 COM7/COM8 USB 身份预检，但隔离 AP 镜像构建未能启动编译器：ESP-IDF v6.1.1 配置调用 `riscv32-esp-elf-gcc.exe` 时发生 Windows 系统 DLL 重定位错误。构建在生成镜像和任何设备写入之前停止；AP、STA 与 F405 均未因该尝试而刷写、复位或发出新的 SWD 请求。因此非默认 `SWD_Configure` 参数仍未完成实机验收，不能用宿主测试替代。构建失败记录保存在忽略目录 `.local/hil-two-c5-20261212/build-ap-swd-config-variants.log` 和 `swd-config-variants-run.json`。
