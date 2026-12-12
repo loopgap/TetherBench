@@ -21,7 +21,7 @@ const errors = [];
 
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'coverage',
-  '.cache', 'managed_components', 'vcpkg_installed',
+  '.cache', '.pytest_cache', 'managed_components', 'vcpkg_installed',
 ]);
 
 function collectMarkdown(dir, out = []) {

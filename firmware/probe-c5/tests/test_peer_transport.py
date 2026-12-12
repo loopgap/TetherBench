@@ -19,7 +19,7 @@ class PeerTransportTests(unittest.TestCase):
         start = source.index("#if TB_PEER_ENABLED\n#define TB_PEER_HTTP_HEADER_MAX")
         end = source.index("static enum tb_link_status link_rpc(", start)
         scenarios = [
-            "cold-hot", "pin-rejected", "verify-rejected", "handshake-failed", "allocation-failed", "socket-failed",
+            "cold-hot", "max-frame", "pin-rejected", "verify-rejected", "handshake-failed", "allocation-failed", "socket-failed",
             "close", "http10", "write-failed", "read-failed", "partial-write", "partial-read",
             "deadline-candidates", "deadline-write", "deadline-read", "late-response", "idle", "wifi-lost", "host-gone",
             "duplicate-length", "signed-length", "overflow-length", "duplicate-type", "wrong-type", "transfer-encoding",

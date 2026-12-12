@@ -127,7 +127,7 @@ for (const failure of ['measure', 'confirm'] as const) {
       if (failure === 'measure') assert.deepEqual(operations, [OP.INFO]);
       else {
         assert.deepEqual(operations, [OP.RENEW, OP.CONFIG, OP.WIFI_SCAN, ...Array<number>(5).fill(OP.INFO),
-          OP.BAND_PREPARE, OP.BAND_COMMIT, OP.INFO, OP.BAND_CANCEL]);
+          OP.BAND_PREPARE, OP.BAND_COMMIT, OP.INFO, OP.BAND_CANCEL, OP.INFO]);
         assert.deepEqual(f.states.map((state) => [state.wifi.channel, state.bandStage]), [[6, 0], [6, 0]]);
         assert.equal(f.calls.filter((call) => call.device === 1 && call.op === OP.BAND_CANCEL).length, 1);
         assert.ok(f.calls.every((call) => call.op !== OP.BAND_CONFIRM && call.op !== OP.BAND_FINALIZE));

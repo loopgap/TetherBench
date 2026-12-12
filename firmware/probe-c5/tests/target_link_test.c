@@ -28,6 +28,10 @@ static bool defer_checkpoint;
 static bool link_active;
 static struct tb_lease lease;
 static struct tb_band band;
+static bool band_restore_requested, wifi_ready;
+static uint8_t wifi_channel, wifi_requested_channel;
+static unsigned wifi_switch_calls;
+static enum tb_status wifi_switch_status;
 static size_t previous_size;
 
 bool tb_ota_busy(void)
@@ -45,13 +49,30 @@ bool tb_probe_link_uses_gpio(int gpio)
 }
 static enum tb_status tb_wifi_switch(uint8_t channel)
 {
-    (void)channel;
-    return TB_OK;
+    wifi_requested_channel = channel;
+    wifi_switch_calls++;
+    if (wifi_switch_status == TB_OK)
+        wifi_ready = false;
+    return wifi_switch_status;
+}
+static bool tb_wifi_ready(void)
+{
+    return wifi_ready;
+}
+static bool tb_wifi_ready_on_channel(uint8_t channel)
+{
+    return wifi_ready && wifi_channel == channel;
 }
 static void tb_dap_reset(void) {}
 static void tb_dap_configure(uint32_t hz)
 {
     (void)hz;
+}
+static void esp_fill_random(void *buffer, size_t size)
+{
+    const uint64_t id = 0x1234;
+    assert(size == sizeof id);
+    memcpy(buffer, &id, size);
 }
 
 void tb_io_release(void)
@@ -674,8 +695,74 @@ static void exercise_target_update(void)
     assert(!persisted && !tb_target_ota_busy());
 }
 
+static void test_band_rollback_continues_after_lease_release(void)
+{
+    band = (struct tb_band){.stage = TB_BAND_SWITCHED, .id = 7, .deadline = 15000, .channel = 40, .previous = 6};
+    lease = (struct tb_lease){.id = 9, .deadline = 5000};
+    struct tb_frame release = {.op = TB_RELEASE, .lease = 9};
+    uint8_t transaction[8];
+    tb_put64(transaction, 7);
+    struct tb_frame cancel = {.op = TB_BAND_CANCEL, .lease = 9, .size = sizeof transaction, .data = transaction};
+
+    assert(test_service_control(&release, 100) == TB_OK && !lease.id);
+    assert(band.stage == TB_BAND_RESTORING);
+    wifi_switch_status = TB_IO;
+    update_band(100);
+    update_band(1099);
+    assert(wifi_switch_calls == 1 && wifi_requested_channel == 6 && band.stage == TB_BAND_RESTORING);
+
+    wifi_switch_status = TB_OK;
+    update_band(1100);
+    assert(wifi_switch_calls == 2 && test_service_control(&cancel, 1101) == TB_LEASE);
+    wifi_channel = 6;
+    update_band(1101);
+    assert(band.stage == TB_BAND_RESTORING);
+    wifi_ready = true;
+    wifi_channel = 40;
+    update_band(1200);
+    assert(band.stage == TB_BAND_RESTORING && wifi_switch_calls == 2);
+    wifi_channel = 6;
+    update_band(5100);
+    assert(band.stage == TB_BAND_IDLE && !lease.id && wifi_switch_calls == 2);
+}
+
+static void test_band_rollback_releases_pins_on_lease_expiry(void)
+{
+    reset_mock();
+    tb_io_release();
+    lease = (struct tb_lease){.id = 9, .deadline = 5000};
+    band = (struct tb_band){.stage = TB_BAND_CONFIRMED, .id = 7, .deadline = 15000, .channel = 40, .previous = 6};
+    assert(tb_band_finalize(&band, 100, 7) == TB_OK);
+    mock_time = 100000;
+    assert(configure_pins(TB_SWD, 4, 1000000) == TB_OK);
+    uint8_t transaction[8];
+    tb_put64(transaction, 7);
+    struct tb_frame cancel = {.op = TB_BAND_CANCEL, .lease = 9, .size = sizeof transaction, .data = transaction};
+    assert(test_service_control(&cancel, 200) == TB_BUSY);
+    update_band(200);
+    previous_size = 1;
+    reap(4999);
+    assert(lease.id == 9 && test_pin_config[TB_SWD].count == 2 && previous_size == 1);
+    reap(5000);
+    assert(!lease.id && !test_pin_config[TB_SWD].count && !previous_size && band.stage == TB_BAND_RESTORING);
+
+    mock_time = 5001000;
+    uint8_t ttl[4];
+    tb_put32(ttl, 60000);
+    struct tb_frame acquire = {.op = TB_ACQUIRE, .data = ttl, .size = sizeof ttl};
+    assert(test_service_control(&acquire, 5001) == TB_OK);
+    assert(configure_pins(TB_SWD, 4, 1000000) == TB_STATE);
+    wifi_channel = 6;
+    wifi_ready = true;
+    update_band(5100);
+    assert(band.stage == TB_BAND_IDLE);
+    assert(configure_pins(TB_SWD, 4, 1000000) == TB_OK);
+}
+
 int main(void)
 {
+    test_band_rollback_continues_after_lease_release();
+    test_band_rollback_releases_pins_on_lease_expiry();
     uint8_t out[TB_TARGET_HELLO_SIZE];
     size_t size = 0;
     struct tb_target_hello decoded;

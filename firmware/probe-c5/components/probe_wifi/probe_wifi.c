@@ -11,11 +11,16 @@
 #include <string.h>
 
 static bool ready, associated, scanning, scan_done, scan_failed, scanned;
+static bool sta_fast_scan;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint64_t retry_at, associated_at, scan_at, scan_started_at;
+static uint64_t sta_switch_at;
+static uint8_t sta_switch_channel;
 static unsigned retry_ms = 1000;
 #define STA_DHCP_TIMEOUT_MS 10000u
 #define STA_RETRY_MAX_MS 30000u
+#define STA_SCAN_RETRY_COUNT 2u
+#define STA_CSA_WAIT_MS 1000u
 static uint8_t scan_round;
 static size_t scan_count;
 static struct tb_scan_ap scan_records[16];
@@ -36,6 +41,34 @@ static void schedule_retry_locked(uint64_t now)
         retry_ms = retry_ms * 2 > STA_RETRY_MAX_MS ? STA_RETRY_MAX_MS : retry_ms * 2;
 }
 
+static void request_sta_connection(uint64_t now)
+{
+    esp_err_t err = ESP_OK;
+    if (sta_fast_scan) {
+        wifi_config_t config;
+        err = esp_wifi_get_config(WIFI_IF_STA, &config);
+        if (err == ESP_OK) {
+            config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+            config.sta.failure_retry_cnt = STA_SCAN_RETRY_COUNT;
+            err = esp_wifi_set_config(WIFI_IF_STA, &config);
+            if (err == ESP_ERR_WIFI_STATE)
+                return;
+            if (err == ESP_OK)
+                sta_fast_scan = false;
+        }
+    }
+    if (err == ESP_OK)
+        err = esp_wifi_connect();
+    if (err == ESP_OK)
+        return;
+    ESP_LOGW("wifi", "STA connect request failed (%d)", (int)err);
+    // ESP_ERR_WIFI_CONN can report a driver error with no subsequent connection event.
+    portENTER_CRITICAL(&state_lock);
+    if (!ready && !associated && !retry_at)
+        schedule_retry_locked(now);
+    portEXIT_CRITICAL(&state_lock);
+}
+
 static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -50,7 +83,7 @@ static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
         retry_at = 0;
         ip[0] = 0;
         if (!he20)
-            retry_ms = 30000;
+            retry_ms = STA_RETRY_MAX_MS;
         portEXIT_CRITICAL(&state_lock);
         if (!he20) {
             ESP_LOGE("wifi", "Access point did not negotiate Wi-Fi 6; connection rejected");
@@ -73,21 +106,42 @@ static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
         portEXIT_CRITICAL(&state_lock);
         ESP_LOGW("wifi", "Disconnected (reason=%u); retry after %u ms", ((wifi_event_sta_disconnected_t *)data)->reason,
                  wait);
-    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP && !TB_WIFI_AP) {
+        const ip_event_got_ip_t *lost = data;
+        if (!lost || lost->esp_netif != netif)
+            return;
+        uint64_t now = (uint64_t)esp_timer_get_time() / 1000;
+        portENTER_CRITICAL(&state_lock);
+        if (associated && ready) {
+            ready = false;
+            ip[0] = 0;
+            associated_at = now;
+        }
+        portEXIT_CRITICAL(&state_lock);
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP && !TB_WIFI_AP) {
+        const ip_event_got_ip_t *got = data;
+        if (!got || got->esp_netif != netif || !got->ip_info.ip.addr)
+            return;
         wifi_phy_mode_t mode;
-        if (esp_wifi_sta_get_negotiated_phymode(&mode) != ESP_OK || mode != WIFI_PHY_MODE_HE20) {
-            ESP_LOGE("wifi", "Access point did not negotiate Wi-Fi 6; connection rejected");
-            portENTER_CRITICAL(&state_lock);
-            retry_ms = 30000;
+        bool he20 = esp_wifi_sta_get_negotiated_phymode(&mode) == ESP_OK && mode == WIFI_PHY_MODE_HE20;
+        uint64_t now = (uint64_t)esp_timer_get_time() / 1000;
+        char address[16] = {0};
+        snprintf(address, sizeof address, IPSTR, IP2STR(&got->ip_info.ip));
+        portENTER_CRITICAL(&state_lock);
+        if (!associated) {
             portEXIT_CRITICAL(&state_lock);
+            return;
+        }
+        if (!he20) {
+            ready = false;
+            ip[0] = 0;
+            associated_at = now;
+            retry_ms = STA_RETRY_MAX_MS;
+            portEXIT_CRITICAL(&state_lock);
+            ESP_LOGE("wifi", "Access point did not negotiate Wi-Fi 6; connection rejected");
             esp_wifi_disconnect();
             return;
         }
-        ip_event_got_ip_t *got = data;
-        char address[16];
-        snprintf(address, sizeof address, IPSTR, IP2STR(&got->ip_info.ip));
-        portENTER_CRITICAL(&state_lock);
-        associated = true;
         associated_at = 0;
         memcpy(ip, address, sizeof ip);
         ready = true;
@@ -132,9 +186,14 @@ esp_err_t tb_wifi_init(void)
     err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, event, NULL);
     if (err != ESP_OK)
         return err;
-    err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, event, NULL);
-    if (err != ESP_OK)
-        return err;
+    if (!TB_WIFI_AP) {
+        err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, event, NULL);
+        if (err != ESP_OK)
+            return err;
+        err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, event, NULL);
+        if (err != ESP_OK)
+            return err;
+    }
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(identity, sizeof identity, "c5-%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -161,8 +220,9 @@ esp_err_t tb_wifi_init(void)
         config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
         config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
         config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-        config.sta.failure_retry_cnt = 2;
+        config.sta.failure_retry_cnt = STA_SCAN_RETRY_COUNT;
         err = esp_wifi_set_config(WIFI_IF_STA, &config);
+        sta_fast_scan = false;
     }
     if (err != ESP_OK)
         return err;
@@ -194,20 +254,57 @@ esp_err_t tb_wifi_init(void)
         ready = true;
         ESP_LOGI("wifi", "%s AP started, IP=%s", identity, ip);
     } else
-        err = esp_wifi_connect();
-    return err;
+        request_sta_connection((uint64_t)esp_timer_get_time() / 1000);
+    return ESP_OK;
 }
 static esp_err_t start_scan(void)
 {
-    wifi_scan_config_t config = {.ssid = TB_WIFI_AP ? NULL : (uint8_t *)TB_WIFI_SSID,
+    wifi_scan_config_t config = {.ssid = (uint8_t *)TB_WIFI_SSID,
                                  .show_hidden = false,
                                  .scan_type = WIFI_SCAN_TYPE_ACTIVE,
                                  .scan_time.active = {.min = 20, .max = 50},
                                  .home_chan_dwell_time = 30};
     return esp_wifi_scan_start(&config, false);
 }
+
+static enum tb_status switch_sta(uint8_t channel)
+{
+    wifi_config_t config;
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) != ESP_OK)
+        return TB_IO;
+    if (esp_wifi_disconnect() != ESP_OK)
+        return TB_IO;
+    portENTER_CRITICAL(&state_lock);
+    ready = associated = false;
+    associated_at = retry_at = 0;
+    ip[0] = 0;
+    portEXIT_CRITICAL(&state_lock);
+    config.sta.channel = channel;
+    config.sta.scan_method = WIFI_FAST_SCAN;
+    config.sta.failure_retry_cnt = 0;
+    if (esp_wifi_set_config(WIFI_IF_STA, &config) != ESP_OK)
+        return TB_IO;
+    sta_fast_scan = true;
+    return esp_wifi_connect() == ESP_OK ? TB_OK : TB_IO;
+}
+
 void tb_wifi_tick(uint64_t now)
 {
+    if (sta_switch_channel) {
+        uint8_t channel = sta_switch_channel;
+        if (tb_wifi_ready_on_channel(channel) && tb_wifi_he20())
+            sta_switch_channel = 0;
+        else if (!tb_wifi_ready() || !tb_wifi_he20() || now >= sta_switch_at) {
+            sta_switch_channel = 0;
+            if (switch_sta(channel) != TB_OK) {
+                ESP_LOGW("wifi", "STA channel switch failed");
+                portENTER_CRITICAL(&state_lock);
+                if (!ready && !associated && !retry_at)
+                    schedule_retry_locked(now);
+                portEXIT_CRITICAL(&state_lock);
+            }
+        }
+    }
     portENTER_CRITICAL(&state_lock);
     bool dhcp_timeout =
         !TB_WIFI_AP && associated && !ready && now >= associated_at && now - associated_at >= STA_DHCP_TIMEOUT_MS;
@@ -294,18 +391,8 @@ void tb_wifi_tick(uint64_t now)
             }
         }
     }
-    if (retry) {
-        esp_err_t err = esp_wifi_connect();
-        if (err != ESP_OK) {
-            ESP_LOGW("wifi", "Retry connect request failed (%d)", (int)err);
-            if (err != ESP_ERR_WIFI_CONN) {
-                portENTER_CRITICAL(&state_lock);
-                if (!ready && !associated && !retry_at)
-                    schedule_retry_locked(now);
-                portEXIT_CRITICAL(&state_lock);
-            }
-        }
-    }
+    if (retry)
+        request_sta_connection(now);
 }
 bool tb_wifi_ready(void)
 {
@@ -313,6 +400,13 @@ bool tb_wifi_ready(void)
     bool value = ready;
     portEXIT_CRITICAL(&state_lock);
     return value;
+}
+bool tb_wifi_ready_on_channel(uint8_t channel)
+{
+    if (TB_WIFI_AP)
+        return tb_wifi_ready() && tb_wifi_channel() == channel;
+    wifi_ap_record_t ap;
+    return tb_wifi_ready() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.primary == channel;
 }
 bool tb_wifi_is_ap(void)
 {
@@ -373,6 +467,8 @@ bool tb_wifi_he20(void)
 }
 enum tb_status tb_wifi_scan(uint8_t *out, size_t *size, uint64_t now)
 {
+    if (TB_WIFI_AP)
+        return TB_UNSUPPORTED;
     portENTER_CRITICAL(&state_lock);
     bool busy = scanning, fresh = scanned && now - scan_at <= 30000;
     portEXIT_CRITICAL(&state_lock);
@@ -428,12 +524,13 @@ enum tb_status tb_wifi_switch(uint8_t channel)
     if (TB_WIFI_AP) {
         return esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) == ESP_OK ? TB_OK : TB_IO;
     }
-    wifi_config_t config;
-    if (esp_wifi_get_config(WIFI_IF_STA, &config) != ESP_OK)
-        return TB_IO;
-    config.sta.channel = channel;
-    if (esp_wifi_disconnect() != ESP_OK || esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) != ESP_OK ||
-        esp_wifi_set_config(WIFI_IF_STA, &config) != ESP_OK || esp_wifi_connect() != ESP_OK)
-        return TB_IO;
-    return TB_OK;
+    sta_switch_channel = 0;
+    if (tb_wifi_ready() && tb_wifi_he20()) {
+        if (tb_wifi_ready_on_channel(channel))
+            return TB_OK;
+        sta_switch_channel = channel;
+        sta_switch_at = (uint64_t)esp_timer_get_time() / 1000 + STA_CSA_WAIT_MS;
+        return TB_OK;
+    }
+    return switch_sta(channel);
 }

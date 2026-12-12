@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // TETHERBENCH_TARGET_URL 指向外部实现时只发请求；未设置时自启 Node 参考实现。
 const externalUrl = process.env.TETHERBENCH_TARGET_URL;
@@ -30,9 +31,10 @@ async function stopServer(instance = server) {
   if (instance === server) server = null;
 }
 
-async function api(path, { method = 'GET', body, headers = {}, raw } = {}) {
+async function api(path, { method = 'GET', body, headers = {}, raw, signal } = {}) {
   const response = await fetch(new URL(path, baseUrl), {
     method,
+    signal,
     headers: raw === undefined && body === undefined ? headers : { 'Content-Type': 'application/json', ...headers },
     body: raw !== undefined ? raw : body === undefined ? undefined : JSON.stringify(body),
   });
@@ -490,29 +492,33 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     }
   });
 
-  it('expires a silent probe and releases its session', async () => {
-    if (externalUrl) {
-      // 外部实现的超时由启动方配置；无法断言具体时间时跳过计时部分。
-      console.warn('skipping heartbeat timing against external target; start it with a short timeout to cover this');
-      return;
-    }
-    const { instance, url } = await startNodeServer({ heartbeatTimeoutMs: 120, sweepIntervalMs: 10 });
+  it('expires a silent probe and releases its session', { timeout: 25_000 }, async () => {
     const savedUrl = baseUrl;
-    baseUrl = url;
+    const local = externalUrl ? null : await startNodeServer({ heartbeatTimeoutMs: 120, sweepIntervalMs: 10 });
+    if (local) baseUrl = local.url;
+    const id = uniqueId('silent');
     try {
-      const id = uniqueId('silent');
       await registerDevice({ ...vectors.device, id });
       const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
       assert.equal(acquired.status, 201);
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      const health = await api('/api/v1/health');
-      const devices = await api('/api/v1/devices');
-      assert.equal(devices.body.devices.some((device) => device.id === id), false, 'silent probe must be swept');
-      assert.equal(health.body.sessions, 0);
-      assert.equal(health.body.devices, 0);
+      const sessionPath = `/api/v1/sessions/${acquired.body.id}`;
+      const deadline = performance.now() + (externalUrl ? 20_000 : 1000);
+      while (performance.now() < deadline) {
+        const devices = await api('/api/v1/devices', { signal: AbortSignal.timeout(1500) });
+        assert.equal(devices.status, 200);
+        if (!devices.body.devices.some((device) => device.id === id)) {
+          const session = await api(sessionPath, { signal: AbortSignal.timeout(1500) });
+          assert.equal(session.status, 404, 'expiring a probe must release its session');
+          assert.equal(session.body.error.code, 'session_not_found');
+          return;
+        }
+        await delay(externalUrl ? 250 : 40);
+      }
+      assert.fail('silent probe must be swept before the test deadline');
     } finally {
+      await cleanupDevice(id);
       baseUrl = savedUrl;
-      await stopServer(instance);
+      if (local) await stopServer(local.instance);
     }
   });
 

@@ -1,5 +1,6 @@
 import { createSocket } from 'node:dgram';
 import { isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -349,8 +350,18 @@ export function decodeC5Discovery(data: Buffer, nonce: Buffer, host: string, por
   return { host, port: 443, identity, fingerprint: data.subarray(44, 76).toString('hex') };
 }
 
-export function discoverC5({ broadcast = '192.168.137.255', timeout = 1500 }: { broadcast?: string; timeout?: number } = {}): Promise<C5ScanHint[]> {
-  if (isIP(broadcast) !== 4 || !integerBetween(timeout, 1, 10000)) return Promise.reject(new TypeError('Invalid C5 discovery address or timeout.'));
+export function c5DiscoveryBroadcasts(interfaces = networkInterfaces()): string[] {
+  const addresses = new Set<string>();
+  for (const entries of Object.values(interfaces)) for (const entry of entries ?? []) {
+    if (entry.family !== 'IPv4' || entry.internal || entry.netmask !== '255.255.255.0') continue;
+    if (/^192\.168\.(4|137)\./.test(entry.address)) addresses.add(entry.address.replace(/\.\d+$/, '.255'));
+  }
+  return addresses.size ? [...addresses] : ['192.168.137.255'];
+}
+
+export function discoverC5({ broadcast, timeout = 1500 }: { broadcast?: string; timeout?: number } = {}): Promise<C5ScanHint[]> {
+  if ((broadcast !== undefined && isIP(broadcast) !== 4) || !integerBetween(timeout, 1, 10000)) return Promise.reject(new TypeError('Invalid C5 discovery address or timeout.'));
+  const destinations = broadcast === undefined ? c5DiscoveryBroadcasts() : [broadcast];
   return new Promise<C5ScanHint[]>((resolvePromise, rejectPromise) => {
     const socket = createSocket('udp4'), nonce = randomBytes(8), found = new Map<string, C5ScanHint>();
     let timer: ReturnType<typeof setTimeout> | undefined, complete = false;
@@ -367,7 +378,11 @@ export function discoverC5({ broadcast = '192.168.137.255', timeout = 1500 }: { 
     socket.bind(0, '0.0.0.0', () => {
       socket.setBroadcast(true);
       timer = setTimeout(() => finish(), timeout); timer.unref();
-      socket.send(Buffer.concat([Buffer.from('TBC5DISC'), nonce]), 4440, broadcast, (error) => { if (error) finish(error); });
+      const packet = Buffer.concat([Buffer.from('TBC5DISC'), nonce]);
+      let failed = 0;
+      for (const destination of destinations) socket.send(packet, 4440, destination, (error) => {
+        if (error && ++failed === destinations.length) finish(error);
+      });
     });
   });
 }
@@ -425,7 +440,7 @@ export class C5Registry {
   closed: boolean;
   lastDiscovery: number;
   discoveryError: string | null = null;
-  refreshing: Promise<C5DeviceSummary[]> | null = null;
+  private refreshing: { automatic: boolean; pending: Promise<C5DeviceSummary[]> } | null = null;
   private readonly background = new Set<string>();
   private readonly identities = new Map<string, string>();
   private readonly queues = new Map<string, C5QueuedOperation[]>();
@@ -665,21 +680,19 @@ export class C5Registry {
               if (hint && this.client(record).host !== hint.host) this.replaceClient(record, hint.host);
             }
           }
-          for (const [index, record] of [a, b].entries()) {
-            if (canceled.has(record)) continue;
-            try { await this.client(record).rpc(OP.BAND_CANCEL, bandId(transactionId)); canceled.add(record); }
-            catch (error) {
-              if (error instanceof ProbeError && [1, 4].includes(error.status)) {
-                try {
-                  const info = await this.readInfo(record); record.info = info;
-                  if (info.bandStage === 0 && info.wifi?.channel === oldInfo[index].wifi.channel) canceled.add(record);
-                } catch (readError) {
-                  if (!(readError instanceof ProbeError)) this.replaceClient(record, record.client?.host ?? record.profile.host);
-                }
-              }
-              else if (!(error instanceof ProbeError)) this.replaceClient(record, record.client?.host ?? record.profile.host);
+          await Promise.all([a, b].map(async (record, index) => {
+            if (canceled.has(record)) return;
+            try {
+              await this.client(record).rpc(OP.BAND_CANCEL, bandId(transactionId)).catch((error: unknown) => {
+                if (!(error instanceof ProbeError) || ![1, 4, 8].includes(error.status)) throw error;
+              });
+              const info = await this.readInfo(record);
+              if (info.bandStage === 0 && info.wifi.channel === oldInfo[index].wifi.channel &&
+                  info.wifi.he20 === true && info.wifi.ip !== '0.0.0.0') canceled.add(record);
+            } catch (error) {
+              if (!(error instanceof ProbeError)) this.replaceClient(record, record.client?.host ?? record.profile.host);
             }
-          }
+          }));
           if (canceled.size < 2) await this.sleep(150);
         }
         return canceled.size === 2;
@@ -820,11 +833,14 @@ export class C5Registry {
   }
   async refresh(automatic = false): Promise<C5DeviceSummary[]> {
     if (this.closed) return this.list();
-    if (this.refreshing) return this.refreshing;
+    if (this.refreshing) {
+      const active = this.refreshing;
+      return !automatic && active.automatic ? active.pending.then(() => this.refresh()) : active.pending;
+    }
     const records = [...this.records].filter(([id, record]) => !record.busy && !this.queues.get(id)?.length
       && (!automatic || (!record.connected && (this.recovery.get(id)?.nextAt ?? -Infinity) <= this.now())));
     if (!records.length) return this.list();
-    this.refreshing = (async () => {
+    const pending = (async () => {
       this.discoveryError = null;
       this.lastDiscovery = this.now();
       const hints = records.some(([, record]) => !record.routed) ? await this.discovery().catch((error: unknown) => { this.discoveryError = errorMessage(error); return []; }) : [];
@@ -854,7 +870,8 @@ export class C5Registry {
       }));
       return this.list();
     })().finally(() => { this.refreshing = null; });
-    return this.refreshing;
+    this.refreshing = { automatic, pending };
+    return pending;
   }
   owner(record: C5DeviceRecord, sessionId: string): C5Session {
     const session = record.session;

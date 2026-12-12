@@ -417,7 +417,8 @@ function renderDevice(contentOnly: boolean): void {
     content = '<div class="panel-grid wireless-panels">'
       + panel('无线调优', `<p class="tune-status"><strong>${escape(tuneStatus)}</strong></p><p>Gateway 会核对双方引脚占用并测量五轮。只有较差链路的评分提升至少 10 分才会尝试切换。</p>${bandForm}${operationFeedback(device.id, 'wifi', 'band')}${peerReasons}<pre class="code-output" role="status">${escape(outputs.get(device.id + ':band') ?? '尚未执行协商。')}</pre>`)
       + panel('当前无线链路', facts([['模式', info?.wifi ? info.wifi.ap ? 'C5 AP' : 'STA' : null], ['IP', info?.wifi?.ip], ['信道', info?.wifi?.channel], ['RSSI', info?.wifi ? info.wifi.rssi + ' dBm' : null], ['PHY（诊断）', info?.wifi?.phy], ['Wi-Fi 6 HE20', info?.wifi?.he20 === true ? '已协商' : info?.wifi?.he20 === false ? '未协商' : '未报告'], ['协商阶段', info?.bandStage]]))
-      + panel('扫描候选网络', '<p>只扫描设备配置的 SSID；五轮 RSSI 中位数、观测次数和样本年龄来自 C5 本机扫描。</p>' + button('wifi/scan', '扫描 / 读取结果', locked) + '<pre class="code-output" role="status">' + escape(outputs.get(device.id + ':scan') ?? '尚未扫描。') + '</pre>') + '</div>';
+      + panel('扫描候选网络', info?.wifi?.ap ? '<p>候选网络扫描由 STA C5 执行。请选择 STA 设备。</p>'
+        : '<p>只扫描设备配置的 SSID；五轮 RSSI 中位数、观测次数和样本年龄来自 C5 本机扫描。</p>' + button('wifi/scan', '扫描 / 读取结果', locked) + '<pre class="code-output" role="status">' + escape(outputs.get(device.id + ':scan') ?? '尚未扫描。') + '</pre>') + '</div>';
   }
   content += operationFeedback(device.id, deviceRoute.view);
   const currentContent = contentOnly ? document.getElementById('device-view-content') : null;

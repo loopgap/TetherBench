@@ -576,6 +576,11 @@ test('wireless status reads HE20 from the negotiated capability, not the PHY dia
   view.run('devices = [{ id: "probe-1", name: "C5", host: null, connected: true, info: { id: "probe-1", version: "test", idf: "6.1.1", allowedPins: 0, freeHeap: 0, minHeap: 0, pendingBoot: false, wifi: { ap: false, ip: "192.168.4.2", channel: 6, rssi: -40, phy: 6, he20: true }, bandStage: 0 }, sessionActive: false, lastSeenAt: null, error: null, ota: null, adapter: null }]; route = parseRoute("#/devices/probe-1/wifi"); render()');
   assert.match(view.root.innerHTML, /PHY（诊断）<\/dt><dd>6<\/dd>/);
   assert.match(view.root.innerHTML, /Wi-Fi 6 HE20<\/dt><dd>已协商<\/dd>/);
+  assert.match(view.root.innerHTML, /data-action="wifi\/scan"/);
+
+  view.run('devices[0].info.wifi.ap = true; render()');
+  assert.match(view.root.innerHTML, /请选择 STA 设备/);
+  assert.doesNotMatch(view.root.innerHTML, /data-action="wifi\/scan"/);
 
   view.run('devices[0].info.wifi = { ap: false, ip: "192.168.4.2", channel: 6, rssi: -40, phy: 5, he20: false }; render()');
   assert.match(view.root.innerHTML, /PHY（诊断）<\/dt><dd>5<\/dd>/);

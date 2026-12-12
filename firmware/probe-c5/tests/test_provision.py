@@ -63,6 +63,11 @@ class ProvisionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 provision.validate_wifi(ssid, password)
 
+    def test_wifi_credentials_reject_embedded_nul(self):
+        for ssid, password in (("c5\x00test", "12345678"), ("c5", "1234\x005678")):
+            with self.assertRaisesRegex(SystemExit, "NUL"):
+                provision.validate_wifi(ssid, password)
+
     def test_wt_tiny_profile_keeps_only_documented_gpio_mask(self):
         with tempfile.TemporaryDirectory() as folder:
             local = pathlib.Path(folder)

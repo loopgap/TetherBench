@@ -177,7 +177,8 @@ enum tb_band_stage
     TB_BAND_PREPARED,
     TB_BAND_COMMITTED,
     TB_BAND_SWITCHED,
-    TB_BAND_CONFIRMED
+    TB_BAND_CONFIRMED,
+    TB_BAND_RESTORING
 };
 struct tb_band
 {
@@ -220,10 +221,11 @@ enum tb_status tb_band_commit(struct tb_band *b, uint64_t now, uint64_t id, uint
 enum tb_status tb_band_confirm(struct tb_band *b, uint64_t now, uint64_t id, bool ready, uint8_t channel, int rssi,
                                bool he20);
 enum tb_status tb_band_finalize(struct tb_band *b, uint64_t now, uint64_t id);
-enum tb_status tb_band_cancel(struct tb_band *b, uint64_t now, uint64_t id, bool *restore);
-enum tb_status tb_band_lease_end(struct tb_band *b, bool *restore);
-// Returns 1 to switch, -1 to restore the previous channel, 0 to keep it.
-int tb_band_tick(struct tb_band *b, uint64_t now);
+enum tb_status tb_band_cancel(struct tb_band *b, uint64_t now, uint64_t id);
+enum tb_status tb_band_lease_end(struct tb_band *b, uint64_t now);
+void tb_band_restored(struct tb_band *b);
+// Returns true when the service must start the candidate switch.
+bool tb_band_tick(struct tb_band *b, uint64_t now);
 
 #ifdef __cplusplus
 }

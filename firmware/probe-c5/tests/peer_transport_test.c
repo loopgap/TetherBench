@@ -131,11 +131,12 @@ static void prepare_reply(const uint8_t *body, size_t size)
     requests++;
     if (is("wrong-rpc"))
         request.request++;
-    uint8_t response[TB_HEADER_SIZE + 2];
-    response[TB_HEADER_SIZE] = 0;
-    response[TB_HEADER_SIZE + 1] = 0xf0;
-    size_t response_size = tb_encode(response, &request, is("remote-error") ? TB_BUSY : TB_OK, 2);
-    const char *length = is("signed-length") ? "+26" : is("overflow-length") ? "18446744073709551616" : "26";
+    uint8_t response[TB_HEADER_SIZE + TB_MAX_PAYLOAD];
+    memcpy(response + TB_HEADER_SIZE, request.data, request.size);
+    size_t response_size = tb_encode(response, &request, is("remote-error") ? TB_BUSY : TB_OK, request.size);
+    char length_text[16];
+    snprintf(length_text, sizeof length_text, "%u", (unsigned)response_size);
+    const char *length = is("signed-length") ? "+26" : is("overflow-length") ? "18446744073709551616" : length_text;
     const char *type = is("wrong-type") ? "application/octet-stream garbage" : "application/octet-stream";
     const char *extra = is("close")                 ? "Connection: keep-alive, cLoSe\r\n"
                         : is("duplicate-length")    ? "Content-Length: 26\r\n"
@@ -160,6 +161,7 @@ static ssize_t esp_tls_conn_write(esp_tls_t *tls, const void *data, size_t size)
 {
     assert(tls->live && tls->verify_checked && tls->certificate_checked);
     assert(!is("pin-rejected") && !is("verify-rejected"));
+    assert(size <= MBEDTLS_SSL_OUT_CONTENT_LEN);
     writes++;
     if (writes == fail_write_at || !delay_io(write_delay))
         return -1;
@@ -211,7 +213,7 @@ static void test_trace(const char *tag, const char *format, unsigned reused, uin
     assert(!strcmp(tag, "peer_trace") && strstr(format, "connect_ms="));
     if (is("cold-hot")) {
         assert(reused == (traces != 0));
-        assert(connected == (traces ? 0u : 120u) && written == 6 && received == 5);
+        assert(connected == (traces ? 0u : 120u) && written == 3 && received == 5);
     }
     traces++;
 }
@@ -219,19 +221,24 @@ static void test_trace(const char *tag, const char *format, unsigned reused, uin
 static enum tb_link_status call_rpc(void)
 {
     static uint32_t id = 10;
-    uint8_t request[TB_HEADER_SIZE + 2] = {0}, response[TB_HEADER_SIZE + TB_MAX_PAYLOAD];
+    uint8_t request[TB_HEADER_SIZE + TB_MAX_PAYLOAD] = {0}, response[TB_HEADER_SIZE + TB_MAX_PAYLOAD];
+    size_t payload_size = is("max-frame") ? TB_MAX_PAYLOAD : 2;
+    size_t request_size = TB_HEADER_SIZE + payload_size;
     memcpy(request, "TBC5", 4);
     request[4] = 1;
     request[5] = TB_DAP;
     tb_put32(request + 8, id++);
-    tb_put32(request + 12, 2);
+    tb_put32(request + 12, payload_size);
     tb_put64(request + 16, 42);
     request[TB_HEADER_SIZE + 1] = 0xf0;
+    for (size_t i = 2; i < payload_size; i++)
+        request[TB_HEADER_SIZE + i] = (uint8_t)i;
     size_t response_size = 0;
-    enum tb_link_status result = peer_rpc(request, sizeof(request), response, &response_size);
+    enum tb_link_status result = peer_rpc(request, request_size, response, &response_size);
     if (result == TB_LINK_OK) {
-        assert(response_size == sizeof(request) && tb_u32(response + 8) == id - 1);
+        assert(response_size == request_size && tb_u32(response + 8) == id - 1);
         assert(tb_u64(response + 16) == 42);
+        assert(!memcmp(response + TB_HEADER_SIZE, request + TB_HEADER_SIZE, payload_size));
     }
     return result;
 }
@@ -243,9 +250,12 @@ int main(int argc, char **argv)
     if (is("cold-hot")) {
         assert(call_rpc() == TB_LINK_OK && call_rpc() == TB_LINK_OK);
         assert(connections == 1 && requests == 2 && destructions == 0 && live_connections == 1);
+        assert(writes == 2 && reads == 2);
 #ifdef TB_PEER_TRACE
         assert(traces == 2);
 #endif
+    } else if (is("max-frame")) {
+        assert(call_rpc() == TB_LINK_OK && requests == 1 && writes == 2 && reads == 2);
     } else if (is("pin-rejected") || is("verify-rejected")) {
         assert(call_rpc() == TB_LINK_UNAUTHORIZED && !writes && !requests && destructions == 1);
     } else if (is("handshake-failed")) {
@@ -259,13 +269,14 @@ int main(int argc, char **argv)
         assert(call_rpc() == TB_LINK_OK && connections == 2 && requests == 2 && destructions == 2);
     } else if (is("write-failed") || is("read-failed")) {
         assert(call_rpc() == TB_LINK_OK);
-        if (is("write-failed"))
+        if (is("write-failed")) {
+            write_max = 7;
             fail_write_at = writes + 2;
-        else
+        } else
             fail_read_at = reads + 1;
         assert(call_rpc() == TB_LINK_IO && connections == 1 && destructions == 1);
         assert(requests == (is("write-failed") ? 1u : 2u));
-        fail_write_at = fail_read_at = 0;
+        fail_write_at = fail_read_at = write_max = 0;
         assert(call_rpc() == TB_LINK_OK && connections == 2);
         assert(requests == (is("write-failed") ? 2u : 3u));
     } else if (is("partial-write") || is("partial-read")) {

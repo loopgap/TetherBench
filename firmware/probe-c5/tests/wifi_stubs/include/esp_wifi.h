@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define ESP_ERR_WIFI_CONN (-2)
+#define ESP_ERR_WIFI_STATE (-3)
 
 typedef enum
 {
@@ -30,6 +31,7 @@ enum
     WIFI_BAND_MODE_AUTO,
     WIFI_AUTH_WPA2_PSK,
     WIFI_AUTH_WPA2_WPA3_PSK,
+    WIFI_FAST_SCAN,
     WIFI_ALL_CHANNEL_SCAN,
     WIFI_CONNECT_AP_BY_SIGNAL,
     WIFI_SCAN_TYPE_ACTIVE,

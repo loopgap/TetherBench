@@ -19,6 +19,8 @@ LOCAL = ROOT / ".local"
 def validate_wifi(ssid, password):
     if not isinstance(ssid, str) or not isinstance(password, str):
         raise SystemExit("Wi-Fi SSID and password must be strings.")
+    if "\0" in ssid or "\0" in password:
+        raise SystemExit("Wi-Fi credentials must not contain NUL characters.")
     if not 1 <= len(ssid.encode()) <= 32 or not 8 <= len(password.encode()) <= 63:
         raise SystemExit("Wi-Fi credentials are outside WPA2/WPA3 limits.")
     return {"ssid": ssid, "password": password}

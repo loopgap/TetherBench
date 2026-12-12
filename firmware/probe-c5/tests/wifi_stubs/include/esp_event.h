@@ -16,6 +16,7 @@ extern const int ip_event_base;
 #define WIFI_EVENT_AP_STACONNECTED 3
 #define WIFI_EVENT_STA_CONNECTED 4
 #define IP_EVENT_STA_GOT_IP 4
+#define IP_EVENT_STA_LOST_IP 5
 
 typedef struct
 {
@@ -29,6 +30,7 @@ typedef struct
 
 typedef struct
 {
+    struct esp_netif *esp_netif;
     struct
     {
         struct

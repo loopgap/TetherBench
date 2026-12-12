@@ -592,7 +592,7 @@ enum tb_status tb_band_finalize(struct tb_band *b, uint64_t now, uint64_t id)
     if (!b || !id || b->id != id)
         return TB_INVALID;
     if (b->stage == TB_BAND_IDLE && b->confirmed)
-        return TB_OK;
+        return now < b->rollback_until ? TB_OK : TB_STATE;
     if (b->stage != TB_BAND_CONFIRMED || now >= b->deadline)
         return TB_STATE;
     b->stage = TB_BAND_IDLE;
@@ -600,58 +600,52 @@ enum tb_status tb_band_finalize(struct tb_band *b, uint64_t now, uint64_t id)
     b->rollback_until = now + 15000;
     return TB_OK;
 }
-enum tb_status tb_band_cancel(struct tb_band *b, uint64_t now, uint64_t id, bool *restore)
+enum tb_status tb_band_cancel(struct tb_band *b, uint64_t now, uint64_t id)
 {
-    if (!b || !restore || !id || b->id != id)
+    if (!b || !id || b->id != id)
         return TB_INVALID;
-    *restore = false;
-    if (b->stage == TB_BAND_IDLE && b->confirmed) {
-        if (now >= b->rollback_until)
-            return TB_STATE;
-        *restore = true;
-    } else if (b->stage == TB_BAND_SWITCHED || b->stage == TB_BAND_CONFIRMED)
-        *restore = true;
-    else if (b->stage == TB_BAND_IDLE)
+    if (b->stage == TB_BAND_RESTORING)
+        return TB_BUSY;
+    if (b->stage == TB_BAND_IDLE && !b->confirmed)
         return TB_OK;
+    if (b->stage == TB_BAND_IDLE && now >= b->rollback_until)
+        return TB_STATE;
+    if (b->stage == TB_BAND_IDLE || b->stage == TB_BAND_SWITCHED || b->stage == TB_BAND_CONFIRMED) {
+        b->stage = TB_BAND_RESTORING;
+        b->deadline = now;
+        return TB_BUSY;
+    }
+    b->stage = TB_BAND_IDLE;
+    return TB_OK;
+}
+enum tb_status tb_band_lease_end(struct tb_band *b, uint64_t now)
+{
+    if (!b)
+        return TB_INVALID;
+    if (b->stage == TB_BAND_IDLE)
+        return TB_OK;
+    return tb_band_cancel(b, now, b->id);
+}
+void tb_band_restored(struct tb_band *b)
+{
     b->stage = TB_BAND_IDLE;
     b->confirmed = false;
     b->rollback_until = 0;
-    if (*restore)
-        b->last_switch = b->previous_last_switch;
-    return TB_OK;
+    b->last_switch = b->previous_last_switch;
 }
-enum tb_status tb_band_lease_end(struct tb_band *b, bool *restore)
+bool tb_band_tick(struct tb_band *b, uint64_t now)
 {
-    if (!b || !restore)
-        return TB_INVALID;
-    *restore = false;
-    if (b->stage == TB_BAND_IDLE)
-        return TB_OK;
-    return tb_band_cancel(b, 0, b->id, restore);
-}
-int tb_band_tick(struct tb_band *b, uint64_t now)
-{
-    if (b->stage == TB_BAND_IDLE && b->confirmed && now >= b->rollback_until) {
-        b->confirmed = false;
-        b->rollback_until = 0;
-    }
-    if (b->stage == TB_BAND_IDLE || now < b->deadline)
-        return 0;
+    if (b->stage == TB_BAND_IDLE || b->stage == TB_BAND_RESTORING || now < b->deadline)
+        return false;
     if (b->stage == TB_BAND_PREPARED) {
         b->stage = TB_BAND_IDLE;
-        return 0;
+        return false;
     }
     if (b->stage == TB_BAND_COMMITTED) {
         b->stage = TB_BAND_SWITCHED;
         b->deadline = now + 15000;
-        return 1;
+        return true;
     }
-    if (b->stage == TB_BAND_CONFIRMED) {
-        b->stage = TB_BAND_IDLE;
-        b->last_switch = b->previous_last_switch;
-        b->rollback_until = 0;
-        return -1;
-    }
-    b->stage = TB_BAND_IDLE;
-    return -1;
+    (void)tb_band_cancel(b, now, b->id);
+    return false;
 }

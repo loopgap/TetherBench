@@ -54,19 +54,38 @@ class ServicePolicyTests(unittest.TestCase):
             r"vTaskDelete\(control_task\);\s*cleanup_start_failure\(server\);",
         )
 
-    def test_target_ota_pin_recovery_after_release_expiry_and_restart(self):
+    def test_http_rpc_disables_nagle_before_dispatch_and_fails_closed(self):
+        compiler = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+        self.assertIsNotNone(compiler, "A host C compiler is required for HTTP RPC checks.")
+        source = SERVICE.read_text(encoding="utf-8")
+        start = source.index("static esp_err_t send_http_bytes(")
+        end = source.index("#define TB_LINK_SPI_TIMEOUT_MS", start)
+        with tempfile.TemporaryDirectory(prefix="tetherbench-http-rpc-") as folder:
+            directory = pathlib.Path(folder)
+            (directory / "probe_http_rpc_under_test.inc").write_text(source[start:end], encoding="utf-8")
+            executable = directory / ("http_rpc_test.exe" if os.name == "nt" else "http_rpc_test")
+            subprocess.run([
+                compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                "-I", str(directory), "-I", str(ROOT / "components/probe_core/include"),
+                str(ROOT / "tests/http_rpc_test.c"), "-o", str(executable),
+            ], check=True)
+            subprocess.run([str(executable)], check=True, timeout=5)
+
+    def test_lease_cleanup_during_band_recovery_and_target_ota(self):
         compiler = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
         self.assertIsNotNone(compiler, "A host C compiler is required for target OTA recovery checks.")
         source = SERVICE.read_text(encoding="utf-8")
         helpers = source[source.index("static bool link_pin_conflict("):
                          source.index("static enum tb_status dispatch(")]
-        control = source[source.index("    if (!tb_owned(&lease, now, f->lease))"):
+        control = source[source.index("    if (f->op == TB_ACQUIRE) {"):
                          source.index("    case TB_DAP:")]
+        cancel = source[source.index("    case TB_BAND_CANCEL:"):source.index("    case TB_BAND_FINALIZE:")]
         with tempfile.TemporaryDirectory(prefix="tetherbench-target-") as folder:
             directory = pathlib.Path(folder)
             (directory / "probe_control_under_test.inc").write_text(
                 helpers + "\nstatic enum tb_status test_service_control(const struct tb_frame *f, uint64_t now)\n"
-                "{\n    const uint8_t *p = f->data;\n" + control +
+                "{\n    const uint8_t *p = f->data;\n    uint8_t out[12];\n    size_t reply_size, *size = &reply_size;\n"
+                + control + cancel +
                 "    default: return TB_UNSUPPORTED;\n    }\n}\n", encoding="utf-8")
             executable = directory / ("target_test.exe" if os.name == "nt" else "target_test")
             subprocess.run([

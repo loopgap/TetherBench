@@ -15,6 +15,7 @@
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "lwip/sockets.h"
 #if TB_PEER_ENABLED
 #if !CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE
 #error "C5 peer certificate pinning requires CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE"
@@ -22,7 +23,6 @@
 #include "esp_tls.h"
 #include "esp_wifi.h"
 #include "esp_wifi_ap_get_sta_list.h"
-#include "lwip/sockets.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 #include <stdlib.h>
@@ -44,6 +44,7 @@ extern const unsigned char server_key_start[] asm("_binary_server_key_start");
 extern const unsigned char server_key_end[] asm("_binary_server_key_end");
 static struct tb_lease lease;
 static struct tb_band band;
+static bool band_restore_requested;
 static SemaphoreHandle_t mutex;
 static SemaphoreHandle_t rpc_mutex;
 static uint64_t restart_at, boot_deadline;
@@ -102,32 +103,33 @@ static bool link_pin_conflict(const struct tb_pins *pins)
             return true;
     return false;
 }
-static enum tb_status end_band_lease(void)
+static void update_band(uint64_t now)
 {
-    if (band.stage == TB_BAND_IDLE)
-        return TB_OK;
-    struct tb_band previous = band;
-    bool restore = false;
-    enum tb_status status = tb_band_lease_end(&band, &restore);
-    if (status != TB_OK)
-        return status;
-    if (restore && tb_wifi_switch(previous.previous) != TB_OK) {
-        band = previous;
-        return TB_IO;
+    if (tb_band_tick(&band, now) && tb_wifi_switch(band.channel) != TB_OK)
+        (void)tb_band_cancel(&band, now, band.id);
+    if (band.stage != TB_BAND_RESTORING)
+        return;
+    if (band_restore_requested && tb_wifi_ready_on_channel(band.previous)) {
+        tb_band_restored(&band);
+        band_restore_requested = false;
+    } else if (now >= band.deadline && (!band_restore_requested || tb_wifi_ready())) {
+        band_restore_requested = tb_wifi_switch(band.previous) == TB_OK;
+        band.deadline = now + (band_restore_requested ? 15000 : 1000);
     }
-    return TB_OK;
 }
 
+static void release_lease(uint64_t now)
+{
+    (void)tb_band_lease_end(&band, now);
+    tb_io_release();
+    tb_dap_reset();
+    lease = (struct tb_lease){0};
+    previous_size = 0;
+}
 static void reap(uint64_t now)
 {
-    if (lease.id && now >= lease.deadline) {
-        if (end_band_lease() != TB_OK)
-            return;
-        tb_io_release();
-        tb_dap_reset();
-        lease = (struct tb_lease){0};
-        previous_size = 0;
-    }
+    if (lease.id && now >= lease.deadline)
+        release_lease(now);
 }
 static bool empty(const struct tb_frame *f)
 {
@@ -154,7 +156,8 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
                                esp_get_free_heap_size(), esp_get_minimum_free_heap_size(), address,
                                tb_wifi_is_ap() ? "true" : "false", tb_wifi_channel(), tb_wifi_rssi(), tb_wifi_phy(),
                                tb_wifi_is_ap() ? "null" : (tb_wifi_he20() ? "true" : "false"),
-                               ota_available ? "true" : "false", tb_ota_pending_boot() ? "true" : "false", band.stage);
+                               ota_available ? "true" : "false", tb_ota_pending_boot() ? "true" : "false",
+                               band.stage == TB_BAND_RESTORING ? TB_BAND_SWITCHED : band.stage);
         if (written < 0 || written >= TB_MAX_PAYLOAD)
             return TB_IO;
         *size = (size_t)written;
@@ -206,12 +209,7 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
     case TB_RELEASE: {
         if (!empty(f))
             return TB_INVALID;
-        enum tb_status status = end_band_lease();
-        if (status != TB_OK)
-            return status;
-        tb_io_release();
-        tb_dap_reset();
-        lease = (struct tb_lease){0};
+        release_lease(now);
         return TB_OK;
     }
     case TB_PINS: {
@@ -386,20 +384,8 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
             return TB_INVALID;
         return tb_band_confirm(&band, now, tb_u64(p), tb_wifi_ready(), tb_wifi_channel(), tb_wifi_rssi(),
                                tb_wifi_he20());
-    case TB_BAND_CANCEL: {
-        if (f->size != 8)
-            return TB_INVALID;
-        struct tb_band previous = band;
-        bool restore = false;
-        enum tb_status cancelled = tb_band_cancel(&band, now, tb_u64(p), &restore);
-        if (cancelled != TB_OK)
-            return cancelled;
-        if (restore && tb_wifi_switch(previous.previous) != TB_OK) {
-            band = previous;
-            return TB_IO;
-        }
-        return TB_OK;
-    }
+    case TB_BAND_CANCEL:
+        return f->size == 8 ? tb_band_cancel(&band, now, tb_u64(p)) : TB_INVALID;
     case TB_BAND_FINALIZE:
         return f->size == 8 ? tb_band_finalize(&band, now, tb_u64(p)) : TB_INVALID;
     case TB_REBOOT:
@@ -465,6 +451,38 @@ static enum tb_status execute_rpc_serialized(size_t received, size_t *response_s
     return *response_size ? TB_OK : TB_IO;
 }
 
+static esp_err_t send_http_bytes(httpd_req_t *request, const uint8_t *data, size_t size)
+{
+    while (size) {
+        int count = httpd_send(request, (const char *)data, size);
+        if (count <= 0 || (size_t)count > size)
+            return ESP_FAIL;
+        data += (size_t)count;
+        size -= (size_t)count;
+    }
+    return ESP_OK;
+}
+
+/* The request is no longer needed after execution; reuse its buffer to coalesce TLS writes. */
+static esp_err_t send_rpc_response(httpd_req_t *request, size_t response_size)
+{
+    if (response_size > sizeof response_buffer)
+        return ESP_FAIL;
+    int header_size = snprintf((char *)request_buffer, 128,
+                               "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                               "Cache-Control: no-store\r\nContent-Length: %u\r\n\r\n",
+                               (unsigned)response_size);
+    if (header_size <= 0 || header_size >= 128)
+        return ESP_FAIL;
+    size_t first = sizeof request_buffer - (size_t)header_size;
+    if (first > response_size)
+        first = response_size;
+    memcpy(request_buffer + header_size, response_buffer, first);
+    if (send_http_bytes(request, request_buffer, (size_t)header_size + first) != ESP_OK)
+        return ESP_FAIL;
+    return send_http_bytes(request, response_buffer + first, response_size - first);
+}
+
 static esp_err_t rpc(httpd_req_t *request)
 {
     if (!authorized(request)) {
@@ -480,6 +498,10 @@ static esp_err_t rpc(httpd_req_t *request)
         httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid frame or content type");
         return ESP_FAIL;
     }
+    // Maximum responses can still span writes; avoid waiting for delayed ACKs.
+    int nodelay = 1;
+    if (setsockopt(httpd_req_to_sockfd(request), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay) != 0)
+        return ESP_FAIL;
     // The HTTP server can run two handlers, while the bounded frame buffers are shared.
     // Serialize only the buffer lifetime; the control mutex still protects device state.
     if (xSemaphoreTake(rpc_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
@@ -494,7 +516,7 @@ static esp_err_t rpc(httpd_req_t *request)
             return ESP_FAIL;
         }
         int count = httpd_req_recv(request, (char *)request_buffer + received, request->content_len - received);
-        if (count <= 0) {
+        if (count <= 0 || now_ms() - started > 5000) {
             xSemaphoreGive(rpc_mutex);
             return ESP_FAIL;
         }
@@ -506,9 +528,7 @@ static esp_err_t rpc(httpd_req_t *request)
         httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid frame");
         return ESP_FAIL;
     }
-    httpd_resp_set_type(request, "application/octet-stream");
-    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-    esp_err_t result = httpd_resp_send(request, (const char *)response_buffer, response_size);
+    esp_err_t result = send_rpc_response(request, response_size);
     xSemaphoreGive(rpc_mutex);
     return result;
 }
@@ -520,8 +540,7 @@ static esp_err_t rpc(httpd_req_t *request)
 #define TB_PEER_IDLE_TIMEOUT_MS 15000u
 #define TB_PEER_HOST_CHECK_MS 1000u
 
-static uint8_t peer_http_request[640];
-static uint8_t peer_http_response[TB_PEER_HTTP_HEADER_MAX + TB_HEADER_SIZE + TB_MAX_PAYLOAD];
+static uint8_t peer_http_buffer[TB_PEER_HTTP_HEADER_MAX + TB_HEADER_SIZE + TB_MAX_PAYLOAD];
 /* Only link_service_task may use or release this authenticated connection. */
 static struct
 {
@@ -558,7 +577,10 @@ static bool peer_write_all(esp_tls_t *tls, int socket_fd, uint64_t deadline, con
     while (sent < size) {
         if (!set_socket_timeout(socket_fd, deadline))
             return false;
-        ssize_t count = esp_tls_conn_write(tls, data + sent, size - sent);
+        size_t chunk = size - sent;
+        if (chunk > MBEDTLS_SSL_OUT_CONTENT_LEN)
+            chunk = MBEDTLS_SSL_OUT_CONTENT_LEN;
+        ssize_t count = esp_tls_conn_write(tls, data + sent, chunk);
         if (count <= 0)
             return false;
         sent += (size_t)count;
@@ -688,21 +710,17 @@ static bool parse_peer_http_response(esp_tls_t *tls, int socket_fd, uint64_t dea
                                      bool *keep_alive)
 {
     size_t received = 0, header_end = 0;
-    const size_t capacity = sizeof(peer_http_response);
     while (!header_end) {
-        if (received >= TB_PEER_HTTP_HEADER_MAX || received == capacity)
+        if (received >= TB_PEER_HTTP_HEADER_MAX)
             return false;
-        size_t room = TB_PEER_HTTP_HEADER_MAX - received;
-        if (room > capacity - received)
-            room = capacity - received;
-        if (room > 512)
-            room = 512;
-        ssize_t count = peer_read_some(tls, socket_fd, deadline, peer_http_response + received, room);
+        ssize_t count =
+            peer_read_some(tls, socket_fd, deadline, peer_http_buffer + received, TB_PEER_HTTP_HEADER_MAX - received);
         if (count <= 0)
             return false;
+        size_t first = received < 3 ? 3 : received;
         received += (size_t)count;
-        for (size_t i = 3; i < received; i++) {
-            if (!memcmp(peer_http_response + i - 3, "\r\n\r\n", 4)) {
+        for (size_t i = first; i < received; i++) {
+            if (!memcmp(peer_http_buffer + i - 3, "\r\n\r\n", 4)) {
                 header_end = i + 1;
                 break;
             }
@@ -710,9 +728,9 @@ static bool parse_peer_http_response(esp_tls_t *tls, int socket_fd, uint64_t dea
     }
 
     char header[TB_PEER_HTTP_HEADER_MAX + 1];
-    if (header_end >= sizeof(header) || memchr(peer_http_response, 0, header_end))
+    if (header_end >= sizeof(header) || memchr(peer_http_buffer, 0, header_end))
         return false;
-    memcpy(header, peer_http_response, header_end);
+    memcpy(header, peer_http_buffer, header_end);
     header[header_end] = 0;
     char *line = header;
     char *line_end = strstr(line, "\r\n");
@@ -774,15 +792,13 @@ static bool parse_peer_http_response(esp_tls_t *tls, int socket_fd, uint64_t dea
     size_t body_received = received - header_end;
     while (body_received < content_length) {
         size_t need = content_length - body_received;
-        if (need > 512)
-            need = 512;
-        ssize_t count = peer_read_some(tls, socket_fd, deadline, peer_http_response + received, need);
+        ssize_t count = peer_read_some(tls, socket_fd, deadline, peer_http_buffer + received, need);
         if (count <= 0)
             return false;
         received += (size_t)count;
         body_received += (size_t)count;
     }
-    memcpy(body, peer_http_response + header_end, content_length);
+    memcpy(body, peer_http_buffer + header_end, content_length);
     *body_size = content_length;
     *keep_alive = http11 && !close;
     return true;
@@ -872,20 +888,20 @@ static enum tb_link_status peer_rpc(const uint8_t *request, size_t request_size,
     uint64_t connected_at = now_ms();
 #endif
     int header_size =
-        snprintf((char *)peer_http_request, sizeof(peer_http_request),
+        snprintf((char *)peer_http_buffer, TB_PEER_HTTP_HEADER_MAX,
                  "POST /v1/rpc HTTP/1.1\r\nHost: %s:%u\r\n"
                  "Authorization: Bearer %s\r\n"
                  "Content-Type: application/octet-stream\r\n"
                  "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n",
                  peer_connection.host, (unsigned)TB_PEER_PORT, (const char *)TB_PEER_TOKEN, (unsigned)request_size);
-    if (header_size < 0 || (size_t)header_size >= sizeof(peer_http_request)) {
+    if (header_size < 0 || (size_t)header_size >= TB_PEER_HTTP_HEADER_MAX) {
         peer_connection_close();
         return TB_LINK_INVALID;
     }
+    memcpy(peer_http_buffer + header_size, request, request_size);
     /* Once a write is attempted, a stale connection must never replay this RPC. */
-    bool sent = peer_write_all(peer_connection.tls, peer_connection.socket_fd, deadline, peer_http_request,
-                               (size_t)header_size) &&
-                peer_write_all(peer_connection.tls, peer_connection.socket_fd, deadline, request, request_size);
+    bool sent = peer_write_all(peer_connection.tls, peer_connection.socket_fd, deadline, peer_http_buffer,
+                               (size_t)header_size + request_size);
 #ifdef TB_PEER_TRACE
     uint64_t written_at = now_ms();
 #endif
@@ -975,24 +991,11 @@ static void control(void *arg)
 {
     (void)arg;
     for (;;) {
-        uint64_t now = now_ms();
         if (xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            uint64_t now = now_ms();
             reap(now);
+            update_band(now);
             tb_wifi_tick(now);
-            struct tb_band previous = band;
-            int action = tb_band_tick(&band, now);
-            if (action) {
-                uint8_t channel = action > 0 ? band.channel : band.previous;
-                if (tb_wifi_switch(channel) != TB_OK) {
-                    if (action > 0 && tb_wifi_switch(band.previous) == TB_OK) {
-                        bool restore = false;
-                        tb_band_cancel(&band, now, band.id, &restore);
-                    } else {
-                        band = previous;
-                        band.deadline = now + 1000;
-                    }
-                }
-            }
             if (restart_at && now >= restart_at) {
                 tb_io_release();
                 tb_dap_reset();

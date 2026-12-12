@@ -33,7 +33,7 @@ function emptyPins(): Buffer {
   return pins;
 }
 
-function fixtures() {
+function fixtures(discovery: C5Registry['discovery'] = async () => []) {
   let clock = 1000; const clients: Array<Record<string, any>> = [];
   const targetInfo = Buffer.alloc(180); targetInfo.writeUInt16LE(1, 0); targetInfo.writeUInt32LE(0xff, 4); targetInfo.writeUInt32LE(0x100000, 8);
   targetInfo.writeUInt16LE(983, 12); Buffer.from('test-mcu').copy(targetInfo, 16); Buffer.from('boot-1').copy(targetInfo, 80);
@@ -41,7 +41,7 @@ function fixtures() {
   const profiles: C5Profile[] = [1, 2].map((number) => ({ id: 'probe-' + number, name: 'C5 ' + number, host: '192.168.137.' + number,
     fingerprint: String(number).repeat(64), token: String(number).repeat(64), certificate: Buffer.from('cert-' + number) }));
   const registry = new C5Registry(profiles, {
-    now: () => clock, discovery: async () => [],
+    now: () => clock, discovery,
     clientFactory(options: C5ClientOptions) {
       const client: Record<string, any> = { ...options, lease: 0n, pins: emptyPins(), received: 0, phase: 0, job: 0n, targetReceived: 0, targetCheckpoint: 0, targetTotal: 0, targetPhase: 0, targetJob: 0n, targetProtocol: 0, targetStatusProtocol: 0, targetImage: Buffer.alloc(0), targetWriteOffsets: [], targetOverreport: false, closed: false, malformedOta: false,
         close() { this.closed = true; }, async info() { if (this.closed) throw new Error('client is closed'); if (this.fail) throw new Error('connection lost'); return deviceInfo('c5-00000000000' + options.id.slice(-1), { pendingBoot: Boolean(this.pendingBoot) }); },
@@ -104,6 +104,33 @@ test('C5 frames reject truncation, mismatched owners and oversized data', () => 
   assert.throws(() => decodeResponse(wire, OP.DAP, 42, 52n));
   assert.throws(() => encodeFrame(OP.DAP, 1, 0n, Buffer.alloc(4097)));
   assert.throws(() => decodeResponse(encodeFrame(OP.INFO, 1, 0n, Buffer.alloc(0), 0x8004), OP.INFO, 1, 0n), ProbeError);
+});
+
+test('manual C5 discovery runs once after an overlapping background recovery', async () => {
+  let discoveryCalls = 0;
+  let resume!: () => void;
+  const backgroundGate = new Promise<void>((resolve) => { resume = resolve; });
+  const { registry, advance } = fixtures(async () => {
+    if (++discoveryCalls === 2) await backgroundGate;
+    return [];
+  });
+  try {
+    await registry.refresh();
+    const neighbor = registry.record('probe-2');
+    const lastSeen = neighbor.lastSeenAt;
+    registry.record('probe-1').connected = false;
+    advance(16_000);
+    const background = registry.refresh(true);
+    const manual = [registry.refresh(), registry.refresh()];
+    assert.equal(discoveryCalls, 2);
+    resume();
+    await Promise.all([background, ...manual]);
+    assert.equal(discoveryCalls, 3);
+    assert.notEqual(neighbor.lastSeenAt, lastSeen);
+  } finally {
+    resume();
+    registry.close();
+  }
 });
 
 test('per-probe Wi-Fi refresh reconnects the selected offline profile without probing its neighbor', async (t) => {
@@ -406,6 +433,7 @@ test('dual-C5 finalization rejects a link that reports HT40 instead of HE20', as
       client.rpc = async (op: number, data: Buffer = Buffer.alloc(0)) => {
         const result = await rpc(op, data);
         if (op === OP.BAND_FINALIZE) Object.assign(client.wifi, { phy: 5, he20: false });
+        if (op === OP.BAND_CANCEL) Object.assign(client.wifi, { phy: 6, he20: true });
         return result;
       };
     }
@@ -424,6 +452,59 @@ test('dual-C5 coordinator compensates both devices after one confirmation fails'
     await assert.rejects(registry.negotiateBand('band-1', first.id, 'band-2', second.id), { code: 'probe_8' });
     assert.deepEqual(clients.map((client) => client.wifi.channel), [6, 6]);
     assert.equal(events.filter(([kind]) => kind === 'cancel').length, 2);
+  } finally { registry.close(); }
+});
+
+test('dual-C5 starts both compensations while one reply is pending and verifies expired cancellations', async (t) => {
+  const { registry, clients } = bandFixtures({ failConfirm: 2 });
+  let clock = 0;
+  t.mock.method(Date, 'now', () => (clock += 250));
+  try {
+    await registry.refresh();
+    const first = await registry.acquire('band-1'), second = await registry.acquire('band-2');
+    const firstRpc = clients[0].rpc.bind(clients[0]), secondRpc = clients[1].rpc.bind(clients[1]);
+    let secondStarted = false, bothStartedBeforeFirstReply = false;
+    clients[0].rpc = async (op: number, data: Buffer) => {
+      if (op === OP.BAND_CANCEL) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        bothStartedBeforeFirstReply = secondStarted;
+      }
+      return firstRpc(op, data);
+    };
+    clients[1].rpc = async (op: number, data: Buffer) => {
+      const result = await secondRpc(op, data);
+      if (op === OP.BAND_CANCEL) { secondStarted = true; throw new ProbeError(8); }
+      return result;
+    };
+    await assert.rejects(registry.negotiateBand('band-1', first.id, 'band-2', second.id), { code: 'probe_8' });
+    assert.equal(bothStartedBeforeFirstReply, true);
+    assert.deepEqual(clients.map((client) => client.wifi.channel), [6, 6]);
+  } finally { registry.close(); }
+});
+
+test('dual-C5 does not count a cancellation acknowledgment until INFO verifies the old link', async () => {
+  const { registry, clients } = bandFixtures({ failConfirm: 2 });
+  try {
+    await registry.refresh();
+    const first = await registry.acquire('band-1'), second = await registry.acquire('band-2');
+    const rpc = clients[0].rpc.bind(clients[0]);
+    let attempts = 0;
+    clients[0].rpc = async (op: number, data: Buffer) => {
+      if (op !== OP.BAND_CANCEL) return rpc(op, data);
+      attempts++;
+      if (attempts === 1) return Buffer.alloc(0);
+      if (attempts === 2) {
+        clients[0].bandStage = 0;
+        Object.assign(clients[0].wifi, { channel: 6, ip: '0.0.0.0' });
+        return Buffer.alloc(0);
+      }
+      if (attempts === 3) throw new ProbeError(3);
+      clients[0].wifi.ip = '192.168.137.1';
+      return rpc(op, data);
+    };
+    await assert.rejects(registry.negotiateBand('band-1', first.id, 'band-2', second.id), { code: 'probe_8' });
+    assert.equal(attempts, 4);
+    assert.equal(clients[0].wifi.channel, 6);
   } finally { registry.close(); }
 });
 

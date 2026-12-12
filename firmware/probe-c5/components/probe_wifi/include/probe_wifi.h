@@ -9,6 +9,7 @@ extern "C" {
 esp_err_t tb_wifi_init(void);
 void tb_wifi_tick(uint64_t now);
 bool tb_wifi_ready(void);
+bool tb_wifi_ready_on_channel(uint8_t channel);
 bool tb_wifi_is_ap(void);
 uint8_t tb_wifi_channel(void);
 int tb_wifi_rssi(void);

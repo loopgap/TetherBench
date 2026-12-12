@@ -23,6 +23,7 @@ typedef long suseconds_t;
 #define TB_PEER_PORT 443u
 #define ESP_OK 0
 #define ESP_WIFI_MAX_CONN_NUM 4
+#define MBEDTLS_SSL_OUT_CONTENT_LEN 4096u
 #define PSA_ALG_SHA_256 1
 #define PSA_SUCCESS 0
 #define SOL_SOCKET 1

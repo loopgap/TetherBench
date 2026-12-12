@@ -1,6 +1,6 @@
 # 目标板人工接入与验收
 
-日期：2026-11-29。状态：**接入流程暂定；尚未确认目标 STM32 板卡、目标电压或实体 SWD 结果**。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)，不能把 INFO 或主机模型当作目标调试通过。
+更新：2026-12-13。状态：**现有 F405 接线已通过真实 SWD/DAP、23760 B Flash 比对、CPU 停机/单步、硬件断点、DWT 观察点、可恢复 SRAM 写读及 1000 次实际目标内存读取；其他板卡仍需单独确认**。实测范围及原始证据见 [C5 验收记录](../../firmware/probe-c5/docs/validation.md#2026-12-13-f405-swd-dap-补充实测与恢复核验)。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)，不能把 INFO 或主机模型当作目标调试通过。
 
 ## 先确认人工条件
 
@@ -26,6 +26,18 @@ node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <
 
 预检通过后，可另行运行原有 HIL（去掉 `--preflight-only`），验收租约、DAP INFO、同步/异步 INFO 字节比对、保留引脚拒绝和断开重连；这是主动测试，仍不证明目标 SWD。原有 HIL 不用于已经配置目标引脚或有其他拥有者的设备。
 
+## Wi-Fi 直连短测
+
+先记录电脑与探针实际使用的热点。测试 Windows 移动热点时，先确认有 C5 接入，并核对其 IP 和 STA 的 `wifi.he20=true`。接入数为零时，停止这条路径并检查 STA 的配网。电脑加入 C5 自建热点时，等本机取得该网段的 IPv4 地址再发现设备。如果 UDP 没有回复，在本机 Gateway 配置的 `host` 中填入已核实的设备地址，保留原有身份和证书校验。使用 C5 自建热点取得的结果单独记录。
+
+已核对目标板与接线时，选择 Gateway 的 `wifi` 路径，检查 STA 身份和空闲状态，获取租约，按 `[SWCLK, SWDIO]` 配置已核实的两根引脚，然后启动 `openocd` TCP 适配器。使用现有工具读取目标识别信息并比对一次已有 HEX。
+
+```powershell
+python firmware/probe-c5/tools/hil_swd.py --identity <STA配置ID> --port <本次适配器端口> --hz 1000000 --hex <目标HEX>
+```
+
+比较完成后停止适配器、释放租约，读回空 CONFIG 和 `leaseActive=false`。出现结果未知时，关闭本地连接并等待租约到期，再人工核实设备状态。记录实际热点、引脚顺序、目标 ID、比较字节数和清理结果。稳定性循环、暂停/单步和写入各自在需要时验收。
+
 ## 可选 STA 重启恢复验收
 
 只有显式添加 `--reboot-sta` 才会重启 STA C5；它不重启目标 MCU，仍要求目标引脚全部未配置。使用已核实的端口和配置运行：
@@ -46,8 +58,8 @@ node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <
 
 | STA C5 | 目标板 | 本阶段要求 |
 |---|---|---|
-| GPIO8，右8 | SWCLK/TCK | 核对目标连接器实际针号 |
-| GPIO9，右7 | SWDIO/TMS | 不和另一调试器并接驱动 |
+| GPIO8，右8 | F405 SWDIO（PA13） | 当前接线，已通过实体 SWD；软件索引 1 |
+| GPIO9，右7 | F405 SWCLK（PA14） | 当前接线，已通过实体 SWD；软件索引 0 |
 | GND，左12 或右15 | GND | 断电检查连续性、无电源短接 |
 | GPIO10，右6 | NRST | 首次可不接；接入前另行确认开漏、有效电平和目标复位要求 |
 | C5 3V3、目标 VTREF | 不互连 | 本 profile 没有专用 VTREF 检测或电平转换输入；分别供电、分别测量 |
