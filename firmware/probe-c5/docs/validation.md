@@ -353,3 +353,17 @@ STA 隔离镜像保留生产 `release_lease()` 的原有操作，仅在函数前
 `tests/dap_test.c` 现对 `SWD_Configure` 的 8 个有效参数值逐项检查响应、turnaround（1–4 个周期）和 data phase（关闭/开启）；C5 宿主回归、格式检查和文档检查通过。标准参数 `0x00` 已在 F405 实机链路中验证。
 
 针对其余 7 个参数的只读 F405 实测入口完成了源码准备和 COM7/COM8 USB 身份预检，但隔离 AP 镜像构建未能启动编译器：ESP-IDF v6.1.1 配置调用 `riscv32-esp-elf-gcc.exe` 时发生 Windows 系统 DLL 重定位错误。构建在生成镜像和任何设备写入之前停止；AP、STA 与 F405 均未因该尝试而刷写、复位或发出新的 SWD 请求。因此非默认 `SWD_Configure` 参数仍未完成实机验收，不能用宿主测试替代。构建失败记录保存在忽略目录 `.local/hil-two-c5-20261212/build-ap-swd-config-variants.log` 和 `swd-config-variants-run.json`。
+
+## 2026-12-13 F405 SWD/DAP 与后端补充验收
+
+使用 COM7 AP、COM8 STA 和已接线 F405 完成了两段隔离实测。ESP-IDF v6.1.1 的隔离 AP 镜像构建成功；实测后 COM7 已恢复正式 v6，COM8 保持正式 v6。两端 `verify-flash` 摘要匹配生产镜像，随后 60 秒双串口生产链路采集通过，确认 HE20/IPv4、TLS 服务正常且无测试入口。
+
+第一段全量验收的 DAP/SWD 子项通过：先以普通 DAP Transfer 读取 DP IDCODE `0x2ba01477`，再完成 DP/AP 身份与供电、F405 UID/容量、向量、DAP 命令、SWD 序列、目标 Flash 读取、CPU/SRAM 操作和租约清理。目标 Flash `0x08000000` 起的 23760 B 与既有 HEX 逐字节相同；CPU 和 1024 B SRAM 状态已恢复。100/100 次 1024 B DAP 响应、主动释放、5000 ms 租约到期及新租约复用均通过，目标 Flash 未写入且未复位。该子项日志为 `swd-backend-attempt9-ap.log`，摘要为 `target_coverage commands=1 reset_noop=1 swd=1 flash=1 cpu_memory=1 cpu_restored=1` 和 `summary result=passed`。
+
+该轮后续的 turnaround 矩阵曾失败，原因是隔离测试入口的原始 SWD 请求写到了 DP SELECT，而非已选中的 WCR。修正请求后，另一段目标专用实测通过 2、3、4 周期 turnaround，并分别关闭/开启 DataPhase；六组均读回对应 WCR（`0x143`、`0x243`、`0x343`），每组随后都读回默认 `0x43`。目标 DP/AP 身份仍有效，矩阵入口未写目标内存或 Flash，也未复位目标。
+
+OpenOCD 与 pyOCD 随后经 C5 DAP TCP 后端对真实 F405 发出 71 条 DAP 命令。两者在 SWD 切换后增加 8 个 SWJ 时钟后均建立目标访问。OpenOCD 退出码为 0，读取到 DP IDCODE 和恢复后的 WCR。pyOCD 0.46.1 读到 DP IDCODE、AP IDR `0x24770011`、CPUID `0x410fc241`，并逐字节比较 Flash 的 1024 B；该验证没有目标内存写入、Flash 写入或复位。隔离入口使用的 8 个时钟属于本次实测初始化序列；未据此修改生产 Gateway 或固件。
+
+attempt11 的硬件过程完成且两台生产固件恢复通过，但原运行器最终状态因命令校验白名单遗漏了只读 `SWJ_Pins` 采样、`HostStatus` 状态灯请求及 pyOCD 使用的受限 `TransferBlock` 形式而报错。已扩展校验器，只允许本轮观察到的只读引脚采样、状态灯值、DP/AP 控制读写与 64 字 AP 读取；随后对保存的完整请求/响应重新执行报文、WCR 矩阵、清理、OpenOCD、pyOCD 和生产恢复断言，全部通过。原始结果仍保留在 `swd-backend-attempt11-result.json`，独立重核结果为 `swd-backend-attempt11-verified.json`；生产恢复记录为 `production-after-swd-backend-attempt11-result.json`。这里的离线复核使用的是本轮串口及 DAP 实测记录，不替代硬件操作。
+
+完整 DAP/SWD 子项与参数矩阵分两段执行，前者没有在更正测试帧后重跑；生产固件逻辑没有变化。两段均未写入 F405 Flash 或发出目标复位。与接线相关的 NRST、外部总线、电压波形和真实掉电不在本次接入范围内。
