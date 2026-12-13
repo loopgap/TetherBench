@@ -367,3 +367,9 @@ OpenOCD 与 pyOCD 随后经 C5 DAP TCP 后端对真实 F405 发出 71 条 DAP �
 attempt11 的硬件过程完成且两台生产固件恢复通过，但原运行器最终状态因命令校验白名单遗漏了只读 `SWJ_Pins` 采样、`HostStatus` 状态灯请求及 pyOCD 使用的受限 `TransferBlock` 形式而报错。已扩展校验器，只允许本轮观察到的只读引脚采样、状态灯值、DP/AP 控制读写与 64 字 AP 读取；随后对保存的完整请求/响应重新执行报文、WCR 矩阵、清理、OpenOCD、pyOCD 和生产恢复断言，全部通过。原始结果仍保留在 `swd-backend-attempt11-result.json`，独立重核结果为 `swd-backend-attempt11-verified.json`；生产恢复记录为 `production-after-swd-backend-attempt11-result.json`。这里的离线复核使用的是本轮串口及 DAP 实测记录，不替代硬件操作。
 
 完整 DAP/SWD 子项与参数矩阵分两段执行，前者没有在更正测试帧后重跑；生产固件逻辑没有变化。两段均未写入 F405 Flash 或发出目标复位。与接线相关的 NRST、外部总线、电压波形和真实掉电不在本次接入范围内。
+
+## 2026-12-13 SWD_Configure 参数验收结论
+
+第 351–355 行记录的是较早阶段的失败状态，后续实测已补齐非默认参数。默认 `0x00` 随全量 DAP 验收通过；`0x04` 在 `swd-config-variants-attempt4-ap.log` 中收到成功响应，随后普通 DAP Transfer 仍读到 F405 DP IDCODE `0x2ba01477`。该次入口后来在独立的 WCR 写入步骤失败，因此整次入口仍保留失败状态，不将其计作整套测试通过。
+
+`swd-backend-attempt11-verified.json` 基于 attempt11 保存的实机报文核验了 2、3、4 周期 turnaround 与 DataPhase 关闭/开启的六种组合，并确认每组 WCR 恢复为默认值。连同默认 `0x00` 和前述 `0x04`，8 个有效 `SWD_Configure` 参数均有 F405 实测覆盖。attempt11 原运行器的失败仍按第 367 行记录；独立离线重核通过，未把原运行器失败改写为成功。
