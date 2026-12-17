@@ -9,8 +9,16 @@
     "name": "Second probe",
     "capabilities": ["swd"]
   },
+  "publicDeviceFields": ["id", "name", "capabilities", "connected", "lastSeenAt", "sessionActive"],
   "exchange": {
-    "data": "串口 mock 数据 ✓"
+    "data": "串口 mock 数据 ✓",
+    "loneSurrogate": "\ud800"
+  },
+  "exchangeSessionRevocation": {
+    "data": "pending exchange",
+    "actions": ["release-session", "remove-device"],
+    "status": 404,
+    "errorCode": "session_not_found"
   },
   "invalid": {
     "idWithSlash": { "id": "../escape", "name": "Bad", "capabilities": [] },
@@ -25,10 +33,69 @@
     "nullBody": null
   },
   "oversizeName": "0123456789012345678901234567890123456789012345678901234567890123456789",
+  "nameTrim": {
+    "nelWrapped": {
+      "input": "\u0085ab\u0085",
+      "stored": "\u0085ab\u0085"
+    }
+  },
   "limits": {
     "maxBodyBytes": 16384,
     "maxDevices": 64,
     "maxCapabilities": 16,
     "maxDataBytes": 4096
+  },
+  "transportLimits": {
+    "maxConnections": 128,
+    "maxConcurrentRequests": 64,
+    "headerTimeoutMs": 10000,
+    "jsonBodyTimeoutMs": 10000,
+    "bodyDrainTimeoutMs": 2000
+  },
+  "requestLimitPrecedence": {
+    "invalidHost": "evil.invalid",
+    "status": 429,
+    "errorCode": "request_limit"
+  },
+  "originBoundary": {
+    "hosts": ["127.0.0.1", "localhost"],
+    "status": 403,
+    "errorCode": "origin_not_allowed"
+  },
+  "unsupportedEncodingBody": {
+    "encoding": "gzip",
+    "framings": ["content-length", "chunked"],
+    "status": 415,
+    "errorCode": "unsupported_content_encoding"
+  },
+  "malformedHeaders": {
+    "whitespaceBeforeColon": {
+      "fieldName": "Host ",
+      "status": 400
+    }
+  },
+  "malformedContentLength": {
+    "validOuterOws": "\t0 \t",
+    "invalidValues": [
+      { "name": "leading plus sign", "value": "+0" },
+      { "name": "leading Unicode whitespace", "value": "\u00a00" },
+      { "name": "trailing Unicode whitespace", "value": "0\u00a0" },
+      { "name": "empty value", "value": "" }
+    ],
+    "status": 400
+  },
+  "expectation": {
+    "validContinue": "100-continue",
+    "unknown": "tetherbench-unknown",
+    "duplicateLines": ["100-continue", "100-continue"],
+    "mixedLines": ["100-continue", "tetherbench-unknown"],
+    "commaList": "100-continue, 100-continue",
+    "status": 417
+  },
+  "clTeCombinedPriority": {
+    "unknownExpectation": "tetherbench-unknown",
+    "unsupportedEncoding": "gzip",
+    "directRejectStatuses": [400, 400],
+    "transferEncodingPriorityStatuses": [417, 415]
   }
 }

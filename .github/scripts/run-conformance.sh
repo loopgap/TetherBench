@@ -13,7 +13,7 @@
 #   TB_READY_TIMEOUT_S  readiness poll budget in seconds (default 30).
 #   TB_LOG              server log file (default gateway-server.log in repo root).
 #
-# Exit status: the conformance suite's status; non-zero on readiness failure.
+# Exit status: the conformance suite's status; non-zero on readiness or shutdown failure.
 # POSIX sh + node only; no third-party tools.
 set -u
 
@@ -29,24 +29,45 @@ PORT="${TB_PORT:?TB_PORT must be set to the port the gateway listens on}"
 READY_TIMEOUT_S="${TB_READY_TIMEOUT_S:-30}"
 LOG="${TB_LOG:-gateway-server.log}"
 URL="http://127.0.0.1:$PORT"
+WINDOWS_SHELL=0
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*) WINDOWS_SHELL=1 ;;
+esac
 
 cleanup() {
-  # SIGTERM first: the contract requires graceful shutdown on termination
-  # signals, so this also exercises invariant 8 on every CI run.
+  trap - EXIT
+  # Unix CI verifies graceful shutdown through SIGTERM. Windows process
+  # termination does not dispatch the gateway's console control handler, so
+  # that job checks process cleanup while Linux remains the graceful-shutdown gate.
   kill "$SERVER_PID" 2>/dev/null || true
   waited=0
-  while [ "$waited" -lt 50 ] && kill -0 "$SERVER_PID" 2>/dev/null; do
+  while [ "$waited" -lt 80 ]; do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      wait "$SERVER_PID"
+      server_status=$?
+      if [ "$WINDOWS_SHELL" -eq 0 ] && [ "$server_status" -ne 0 ]; then
+        echo "gateway exited with status $server_status after SIGTERM; log follows:" >&2
+        cat "$LOG" >&2
+        exit 1
+      fi
+      return
+    fi
     sleep 0.1
     waited=$((waited + 1))
   done
+  echo 'gateway did not stop gracefully within 8 seconds; sending SIGKILL' >&2
   kill -9 "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
+  cat "$LOG" >&2
+  exit 1
 }
 
 echo "starting gateway: $* (port $PORT, log $LOG)"
 TETHERBENCH_PORT="$PORT" "$@" > "$LOG" 2>&1 &
 SERVER_PID=$!
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 ready=0
 deadline=$(( $(date +%s) + READY_TIMEOUT_S ))

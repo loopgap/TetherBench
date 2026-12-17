@@ -14,7 +14,7 @@ npm run dev        # build the console, then start the Gateway on 127.0.0.1:4173
 ```
 
 Open `http://127.0.0.1:4173` for the console. In another terminal run
-`npm run simulate` to register a mock probe, or `node apps/cli/tetherbench.mjs
+`npm run simulate` to register a mock probe, or `node apps/cli/tetherbench.ts
 --help` for the command-line client. Stop the simulator with Ctrl+C; it
 unregisters its device. Set `TETHERBENCH_DURATION_MS` to make it stop by itself
 after that many milliseconds (used by CI, where `SIGTERM` cannot run the
@@ -37,7 +37,7 @@ node --test test/conformance.test.mjs           # 30 contract checks against any
 node --test test/differential.test.mjs          # field-by-field equivalence vs the reference
 TETHERBENCH_SOAK=high node --test test/stability.test.mjs
 node bench/compare.mjs                          # ADR 0001 build/memory/latency/throughput comparison
-node apps/cli/tetherbench.mjs selftest          # 32-step lifecycle smoke test, any impl via --url
+node apps/cli/tetherbench.ts selftest          # 32-step lifecycle smoke test, any impl via --url
 ```
 
 The integration suite spans components (gateway + mock probes + CLI +
@@ -50,7 +50,7 @@ TETHERBENCH_INTEGRATION=1 node --test test/integration.test.mjs
 
 | Layer | File | Runs in `npm run check` | What it proves |
 |---|---|---|---|
-| Unit | `test/*.test.ts` (gateway, simulator, c5, p4, console, …), `apps/cli/cli.test.mjs` | yes | reference-server lifecycle, C5/P4/console behavior, CLI argument/exit-code contract |
+| Unit | `test/*.test.ts` (gateway, simulator, c5, p4, console, …), `apps/cli/cli.test.ts` | yes | reference-server lifecycle, C5/P4/console behavior, CLI argument/exit-code contract |
 | Conformance | `test/conformance.test.mjs` | yes | one implementation satisfies the contract (30 checks) |
 | Differential | `test/differential.test.mjs` | yes (reference vs itself) | a port is *equivalent* to the reference, field by field |
 | Stability | `test/stability.test.mjs` | yes | concurrent load + hostile input leaves no leaked state |

@@ -6,7 +6,7 @@ Status: implemented and covered by host tests. The Gateway/P4/AP/STA hardware pa
 
 The prototype Gateway listens on loopback only and has no user authentication. Do not expose it to a LAN or forward its port. Requests use same-origin JSON unless an endpoint below specifies another content type. JSON bodies are limited to 16 KiB. C5 configuration accepts up to 16 named device profiles; responses never contain bearer tokens or private keys.
 
-All routes share the [Gateway HTTP boundary](gateway-http.md), including TCP peer checks, exact Host/Origin matching, Fetch Metadata, strict UTF-8, request admission limits, and rejection of compressed or Expect bodies. These controls do not authenticate local programs or users.
+All routes share the [Gateway HTTP boundary](gateway-http.md), including TCP peer checks, exact Host/Origin matching, Fetch Metadata, strict UTF-8, request admission limits, compressed-body rejection, and the shared Expect policy. These controls do not authenticate local programs or users.
 
 Successful operations return JSON. Errors use `{ "error": { "code": "...", "message": "..." } }`. Device path segments must be URL encoded. Each physical probe grants at most one live session. The session ID is a local bearer capability, not browser-bound user authentication; keep it inside the local workspace. It is renewed while the console is active and is separate from Gateway-to-C5 TLS certificate identity verification.
 

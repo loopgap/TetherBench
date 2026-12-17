@@ -226,3 +226,63 @@ Images and measurements remain ignored under `.local/console-qa-20261129/`.
 A supplemental stable-render capture was rejected by execution policy with
 only `blocked by policy`; it did not run. This inspection does not establish
 browser hardware-operation acceptance.
+
+## 2026-12-14 ESP-IDF 6.1.1 firmware build
+
+An isolated ESP-IDF 6.1.1 build completed for the ESP32-P4 target using the
+existing local TinyUSB component cache. The bootloader and application image
+were generated under the ignored `build/idf-p4-validation-20261214/` directory.
+The application image is `0x42ec0` bytes. The smallest configured application
+partition is `0x180000` bytes, leaving `0x13d140` bytes free (83%). SHA-256
+checks before and after the build confirmed that the project's `sdkconfig` and
+`dependencies.lock` were unchanged.
+
+No image was flashed, and this build does not verify P4 USB enumeration, P4 to
+C5 transactions, target SWD, or any other physical hardware behavior.
+
+## 2026-12-17 Gateway/TLS application-path follow-up
+
+Read-only serial enumeration showed COM8 `303A:1001` (Espressif C5 USB
+Serial/JTAG) and COM7 `1A86:55D3` (the known C5 AP serial adapter). No P4 CDC
+application endpoint, previously observed with VID/PID `303A:4001` and often
+assigned COM10, appeared in this serial-port inventory. This records the current
+COM-port state; it does not establish that P4 hardware is generally unavailable
+or inventory non-COM USB interfaces.
+
+The computer remained on WLAN `192.168.31.155/24`; the C5 AP/STA network is
+`192.168.4.0/24`. Repository collaboration rules prohibit joining or changing
+Wi-Fi and require host C5 requests to pass through P4 High-Speed USB, so no P4
+route command was sent. P4 PING/INFO and Gateway/TLS INFO/RPC were not verified
+in this follow-up. Earlier P4, Gateway, and TLS results in this record remain
+historical evidence and were not repeated here. No source code changed.
+
+## 2026-12-17 P4 no-HIL software verification
+
+The P4 host suite passed **11/11** with `python -m unittest discover -s
+firmware/bridge-p4/tests -v`. This includes both CDC queue-allocation failure
+paths and verifies cleanup occurs before TinyUSB initialization. The host-side
+P4 bridge, TBLK, and chain integration tests passed **41/41** with
+`node --test test/p4-bridge.test.ts test/p4-tblk.test.ts
+test/p4-chain-integration.test.ts`; these use software test transports and do
+not establish physical USB or P4-to-C5 behavior.
+
+`cppcheck --enable=warning,performance,portability --error-exitcode=1
+--std=c11 --suppress=missingIncludeSystem --suppress=missingInclude
+-DCONFIG_TINYUSB_CDC_RX_BUFSIZE=1024 -Ifirmware/bridge-p4/main
+-Icontracts/include firmware/bridge-p4/main/main.c
+firmware/bridge-p4/main/bridge_frame.c firmware/bridge-p4/main/bridge_link.c`
+completed without findings. Python AST parsing passed for the five P4 test/tool
+files, and PowerShell parsing passed for `tools/build.ps1` and
+`tools/diagnose-node.ps1`; the scripts were parsed but not executed.
+
+An isolated ESP-IDF 6.1.1 build passed for target `esp32p4` with the High-Speed
+USB profile. The application image is **274,112 bytes**, produced under the
+ignored `build/nohil-20261217-direct/` directory. The build used the supported
+`idf.py --no-ccache` option because the default ccache directory was not
+writable in this environment. SHA-256 checks confirmed `sdkconfig` and
+`dependencies.lock` were unchanged.
+
+The documentation checker and `git diff --check` passed. No image was flashed,
+and no serial ports, Wi-Fi, or physical hardware were accessed during this
+software-validation run. The build and software tests do not establish USB
+enumeration or a working P4-to-C5 physical link.

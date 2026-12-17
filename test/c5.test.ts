@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { once } from 'node:events';
-import { PassThrough, Readable } from 'node:stream';
-import type { Duplex } from 'node:stream';
+import { Duplex, PassThrough, Readable } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { Server } from 'node:http';
 import { test } from 'node:test';
@@ -302,6 +301,54 @@ test('HTTPS receives a TLS socket only after the provisioned certificate matches
     assert.equal(Boolean(value.error), !matches); assert.equal(value.value === socket, true);
     assert.equal(socket.destroyed, !matches); client.close();
   }
+});
+
+test('C5 HTTPS rejects a truncated HTTP body containing a complete RPC frame', async () => {
+  class TruncatedHttpResponseSocket extends Duplex {
+    requestBytes = Buffer.alloc(0);
+    responseSent = false;
+    getPeerCertificate() { return { raw: Buffer.from('correct') }; }
+    setTimeout(_timeout: number) { return this; }
+    setNoDelay() { return this; }
+    setKeepAlive() { return this; }
+    _read(): void {}
+    _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+      this.requestBytes = Buffer.concat([this.requestBytes, chunk]);
+      callback();
+      if (this.responseSent) return;
+      const headerEnd = this.requestBytes.indexOf('\r\n\r\n');
+      if (headerEnd < 0) return;
+      const headers = this.requestBytes.subarray(0, headerEnd).toString('latin1');
+      const contentLength = Number(headers.match(/(?:^|\r\n)content-length:\s*(\d+)/i)?.[1]);
+      const bodyStart = headerEnd + 4;
+      if (!Number.isInteger(contentLength) || this.requestBytes.length - bodyStart < contentLength) return;
+      const requestFrame = this.requestBytes.subarray(bodyStart, bodyStart + contentLength);
+      const responseFrame = encodeFrame(requestFrame[5], requestFrame.readUInt32LE(8), requestFrame.readBigUInt64LE(16),
+        Buffer.from([0x5a]), 0x8000);
+      const responseHeaders = Buffer.from(`HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${responseFrame.length + 1}\r\nConnection: close\r\n\r\n`);
+      this.responseSent = true;
+      this.push(Buffer.concat([responseHeaders, responseFrame]));
+      this.push(null);
+    }
+  }
+
+  const socket = new TruncatedHttpResponseSocket();
+  const client = new C5Client({ host: '127.0.0.1', token: 'a'.repeat(64), certificate: Buffer.from('correct'), timeout: 1000,
+    tlsConnect: () => { setImmediate(() => socket.emit('secureConnect')); return socket as unknown as TLSSocket; } });
+  try {
+    await assert.rejects(client.rpc(OP.CONFIG));
+    assert.equal(socket.responseSent, true);
+    assert.equal(client.busy, false);
+  } finally { client.close(); }
+});
+
+test('C5 RPC rejects an already aborted signal without claiming the client', async () => {
+  const client = new C5Client({ host: '127.0.0.1', token: 'a'.repeat(64), certificate: Buffer.from('correct') });
+  const controller = new AbortController(), reason = new Error('adapter stopped');
+  controller.abort(reason);
+  await assert.rejects(client.rpc(OP.CONFIG, Buffer.alloc(0), 0n, controller.signal), (error: unknown) => error === reason);
+  assert.equal(client.busy, false);
+  client.close();
 });
 
 test('C5 sessions isolate devices, reject duplicate owners and recover after transport loss', async () => {

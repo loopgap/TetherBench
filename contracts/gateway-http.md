@@ -4,8 +4,9 @@
 
 > **与其他契约的分工。** 本文件规定**公共 HTTP 边界与资源上限**：访问范围、
 > 输入限制、拒绝行为、状态与副作用——凡"任何调用方都必须知道的入口规则"。
-> 它描述参考实现（`apps/gateway/server.ts`）的实际行为，故其中的取值（如
-> `Expect` 一律 `417`、最多 128 条连接）是**该实现的具体选择**。
+> 跨实现共享的资源上限以 [`gateway-conformance.md`](gateway-conformance.md)
+> 为准。本文件描述参考实现（`apps/gateway/server.ts`）的 HTTP 行为，未被该契约
+> 收录的运行时参数（例如 `requestTimeout=200000 ms`）仍是 Node 的具体选择。
 >
 > [`gateway-conformance.md`](gateway-conformance.md) 规定**跨实现等价性**：原型
 > API 的端点、响应形状、校验优先级与行为不变式，由 `test/conformance.test.mjs`
@@ -29,20 +30,21 @@
 
 | 项目 | 边界 | 拒绝行为 |
 |---|---|---|
-| TCP 连接 | 同一 Gateway 最多 128 条连接 | Node TCP 服务不再接受超额连接 |
+| TCP 连接 | 每实现最多 128 条已接受且未关闭的连接，含空闲 keep-alive 连接 | 容量满时关闭新接受的连接，不分配额外 HTTP 处理任务 |
 | HTTP 在途请求 | 最多 64 个；直到处理逻辑结束且响应完成或断开才归还容量 | `429 request_limit`，关闭该连接 |
-| 请求头接收 | `headersTimeout=10000 ms` | Node HTTP 接收超时处理 |
-| 整体 HTTP 请求接收 | `requestTimeout=200000 ms` | Node HTTP 接收超时处理；不代表硬件操作可自动重试 |
-| JSON 请求 | `application/json`，最多 16384 字节，严格 UTF-8；10 秒接收计时 | 错误类型立即 `415`；声明或实际长度超限 `413`；坏 UTF-8/JSON `400`；超时关闭输入连接 |
+| 请求头接收 | 10 秒绝对期限 | 未在期限内收齐请求头则关闭连接；持续滴入字节不得延长期限 |
+| JSON 请求体接收 | 10 秒绝对期限 | `application/json`，最多 16384 字节，严格 UTF-8；错误类型返回 `415`，但响应可在请求体读取或有界排空后送达；声明或实际长度超限 `413`；坏 UTF-8/JSON `400`；未按时收齐则关闭输入连接 |
+| 错误路径的未读请求体 | 2 秒绝对排空期限，使用固定缓冲流式丢弃 | 超时后关闭连接，完整错误状态和响应体仍须可达 |
+| Node 整体 HTTP 请求接收 | `requestTimeout=200000 ms` | Node HTTP 接收超时处理；不代表硬件操作可自动重试 |
 | 请求压缩 | 不解压；仅接受无 `Content-Encoding` 或 `identity` | `415 unsupported_content_encoding` |
-| `Expect` | 不支持，包括 `100-continue` | `417 expectation_not_supported`，不发送 `100 Continue`，不启动设备操作 |
+| `Expect` | Node 参考实现拒绝所有 Expect。Go/Rust 可接受有非空请求体的单个有效 `100-continue`，先发 `100 Continue` 再读取；也可直接以 417 拒绝 | 未知值、重复字段或逗号列表必须返回 HTTP 417，不读请求体、不启动设备操作。应用层使用 `expectation_not_supported`；Go 标准库在传输层生成的 417 正文可不同 |
 | GET、HEAD、DELETE | 空请求体 | `400 unexpected_body` |
 | 无请求体的 POST | 心跳、模拟会话创建、P4 ping/disconnect、C5 发现/刷新/会话等按各端点约定校验 | 在状态变更前 `400 unexpected_body` |
 | OTA | 显式有界 Content-Length，流式读取；单次最长 180 秒、输入停滞 15 秒 | 沿用 C5/目标 OTA 契约，不放入 JSON 缓冲 |
 
-`headersTimeout`、`requestTimeout` 是 Node HTTP 接收限制，实际检查由运行时定时器驱动，不承诺毫秒精确中断。设备 RPC、租约和 OTA 操作另有各自期限，不能用 HTTP 超时推断设备没有执行操作。
+Node 使用 `headersTimeout=10000 ms` 与 `requestTimeout=200000 ms` 实现其 HTTP 接收限制，运行时定时器不承诺毫秒精确中断。其他实现须满足 `gateway-conformance.md` 的绝对头部、JSON 体和排空期限。设备 RPC、租约和 OTA 操作另有各自期限，不能用 HTTP 超时推断设备没有执行操作。
 
-校验失败而输入尚未读完时，返回错误并关闭连接，不继续为该请求读取无界数据。已完成的合法连接仍可复用。错误响应为 `{ "error": { "code": "...", "message": "..." } }`；HTTP 解析器在路由前拒绝的非法报文和已断开的连接不保证此 JSON 结构。
+校验失败而输入尚未读完时，不继续为该请求读取无界数据。实现可先送出错误响应，再用固定内存流式排空最多 2 秒，也可先排空再送出响应；期限到达后关闭连接。解析 JSON 前即可确认媒体类型的实现可更早返回 `415`；先收齐请求体的实现受 10 秒绝对读取期限约束。错误响应必须完整送达；已完成的合法连接仍可复用。错误响应为 `{ "error": { "code": "...", "message": "..." } }`；HTTP 解析器在路由前拒绝的非法报文和已断开的连接不保证此 JSON 结构。
 
 ## 状态与副作用
 

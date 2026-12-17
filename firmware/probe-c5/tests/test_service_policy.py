@@ -12,6 +12,30 @@ SERVICE = ROOT / "components/probe_service/probe_service.c"
 
 
 class ServicePolicyTests(unittest.TestCase):
+    def test_normal_build_rejects_incomplete_board_profile(self):
+        cmake = (ROOT / "main/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertRegex(cmake, r'\bSRCS\b[^)]*"board_profile\.c"')
+        compiler = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+        self.assertIsNotNone(compiler, "A host C compiler is required for board profile checks.")
+        result = subprocess.run([
+            compiler, "-std=c11", "-fsyntax-only", str(ROOT / "main/board_profile.c"),
+        ], capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("board profile not configured", result.stderr)
+
+        host_development = subprocess.run([
+            compiler, "-std=c11", "-fsyntax-only", "-DPROBE_BOARD_PROFILE_REQUIRED=0",
+            str(ROOT / "main/board_profile.c"),
+        ], capture_output=True, text=True, timeout=5)
+        self.assertEqual(host_development.returncode, 0, host_development.stderr)
+
+        firmware_override = subprocess.run([
+            compiler, "-std=c11", "-fsyntax-only", "-DESP_PLATFORM=1",
+            "-DPROBE_BOARD_PROFILE_REQUIRED=0", str(ROOT / "main/board_profile.c"),
+        ], capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(firmware_override.returncode, 0)
+        self.assertIn("board profile not configured", firmware_override.stderr)
+
     def test_peer_candidates_share_one_deadline_and_cap_each_connection(self):
         source = SERVICE.read_text(encoding="utf-8")
         peer = source[source.index("static enum tb_link_status peer_rpc("):source.index("static enum tb_link_status link_rpc(")]

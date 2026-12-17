@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { EventEmitter } from 'node:events';
 import type { Socket } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { C5Registry, ControlError, loadC5Profiles } from './c5.ts';
@@ -16,6 +17,7 @@ const MAX_DEVICES = 64;
 const MAX_CAPABILITIES = 16;
 const MAX_DATA_BYTES = 4096;
 const MAX_REQUESTS = 64;
+const SHUTDOWN_GRACE_MS = 5000;
 const PROJECT_VERSION = (await readFile(new URL('../../VERSION', import.meta.url), 'utf8')).trim();
 const DEVICE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const CAPABILITY = /^[a-z][a-z0-9._-]{0,63}$/;
@@ -64,16 +66,7 @@ class HttpError extends Error {
   }
 }
 
-// 错误响应出口。契约"超限体的处理"与校验优先级要求错误响应（413/415/417/404…）
-// **不等待请求体**立即送达（security 套件用 end:false 的死客户端钉住这一点）；
-// 同时不得零字节——接收缓冲残留未读字节时关闭 socket，内核发 RST 并丢弃发送
-// 缓冲，实测 1 MiB 超限体 + Connection: close 有约 1/30 概率零字节（与
-// clientError 的 431 同源竞态）。两者兼得的时序：**writeHead + write() 立即推**，
-// 字节进入发送缓冲并马上送达客户端；end() 推迟到未消费的体流式读空之后（监听器
-// 不落盘，内存恒为零）——socket 此时才收尾，接收缓冲已空，FIN 干净无 RST。
-// 慢速滴灌（谎报巨大 Content-Length）由 2s 总时限强制关闭（与 Go drainTimeout /
-// Rust DRAIN_TIMEOUT 同一意图与数值）；数据早已被客户端 ACK，destroy 丢不了它。
-// 成功路径的体由 readJson 读，readableEnded 为 true，直接 end，行为不变。
+// 错误路径先有界排空未读请求体，避免关闭连接时的 TCP RST 丢失错误响应。
 function json(response: ServerResponse, status: number, value: unknown, request?: IncomingMessage): void {
   const payload = JSON.stringify(value);
   if (status < 400 || !request || request.readableEnded) {
@@ -81,31 +74,13 @@ function json(response: ServerResponse, status: number, value: unknown, request?
     response.end(payload);
     return;
   }
-  // 契约"超限体的处理"：错误响应必须**完整送达**，不得零字节。零字节的根因是
-  // 接收缓冲残留未读字节时任何销毁路径都触发 RST（RST 丢弃发送缓冲）——实测
-  // 并发 8 连接压测下，"先写响应再排空/半关/延迟 end"三种时序全部有 240–272/360
-  // 零字节；Node 对 Connection: close 的自动收尾不受应用代码控制。唯一确定性消除
-  // RST 的次序是：**先把未消费的体流式读空（丢弃监听不落盘，内存恒为零）再写
-  // 响应**。代价：响应送达推迟到体读完——诚实客户端（回环 1 MiB 毫秒级）无感；
-  // 拒发体的客户端等满 2s 总时限（与 Go drainTimeout / Rust DRAIN_TIMEOUT 同一
-  // 意图与数值）才收错误响应。因此 security 套件对"未发体"用例的等待预算须按
-  // 2.5s 计（test/gateway-security.test.ts），这是与零字节缺陷修复一起做的有意
-  // 契约化：错误响应保证**完整**且**有界**送达，不再承诺"立即"。
-  // Expect: 100-continue 的 417 例外：契约 §Expect 明文"禁止的处置是'忽略 Expect 又
-  // 阻塞读体'"——发完头等 100 的合规客户端不会发体，读空再响应就是互等死锁。
-  // 417 立即写出；此刻体通常尚未到达（客户端在等 100），无残留即无 RST。
+  // 等待 100 Continue 的客户端不会发体，417 必须直接送达，避免双方互等。
   if (status === 417) {
     response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
     response.end(payload);
     return;
   }
-  // 排空有两条出路，都必须先给响应：
-  // 1. 体读空（'end'）——常规路径，响应立刻写出；
-  // 2. 2s 时限到而体没发完（慢速/拒发体客户端）——**同样先写响应再销毁**。若在
-  //    这里只 destroy，客户端拿到的是断链而非错误状态码，违反契约"同样必须给出
-  //    错误状态码而非断链"。响应的 12 KiB 前早就流到了客户端（若客户端仍在读），
-  //    destroy 丢的只是尚未确认的尾部——用 response.end() 而非 socket.destroy()
-  //    可以让 Node 尽量推完再关。
+  // 排空结束或 2 秒绝对期限到达后发送响应，持续滴入字节不能延长期限。
   let settled = false;
   const respond = () => {
     if (settled || response.destroyed) return;
@@ -233,17 +208,32 @@ function publicDevice(device: GatewayDevice) {
   };
 }
 
-export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepIntervalMs = 1_000, c5Registry = new C5Registry(), p4Bridge = new P4Bridge() }: {
+export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepIntervalMs = 1_000,
+  c5Registry = new C5Registry(), p4Bridge = new P4Bridge(), staticAssetFiles, staticAssetCache = true }: {
   heartbeatTimeoutMs?: number;
   sweepIntervalMs?: number;
   c5Registry?: C5Registry;
   p4Bridge?: P4Bridge;
+  staticAssetFiles?: ReadonlyMap<string, URL>;
+  staticAssetCache?: boolean;
 } = {}): Server {
   const devices = new Map<string, GatewayDevice>();
   const sessions = new Map<string, GatewaySession>();
   const adapters = new C5Adapters(c5Registry);
   let activeRequests = 0;
+  const staticAssets = new Map<string, { modifiedAtNs: bigint; changedAtNs: bigint; inode: bigint; size: bigint; content: Buffer }>();
 
+  async function readStaticAsset(pathname: string, file: URL): Promise<Buffer> {
+    const details = await stat(file, { bigint: true });
+    const cached = staticAssets.get(pathname);
+    if (cached?.modifiedAtNs === details.mtimeNs && cached.changedAtNs === details.ctimeNs
+      && cached.inode === details.ino && cached.size === details.size) return cached.content;
+
+    const content = await readFile(file);
+    staticAssets.set(pathname, { modifiedAtNs: details.mtimeNs, changedAtNs: details.ctimeNs,
+      inode: details.ino, size: details.size, content });
+    return content;
+  }
   function removeDevice(id: string): boolean {
     const device = devices.get(id);
     if (!device) return false;
@@ -290,8 +280,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     if (request.headers['content-encoding'] !== undefined && request.headers['content-encoding'] !== 'identity') {
       fail(415, 'unsupported_content_encoding', 'Compressed request bodies are not supported.');
     }
-    // 契约「校验优先级」第 4 步：体积上限在路由（第 5 步）、媒体类型（第 6 步）与
-    // 空体校验（第 7 步）**之前**，且适用于所有端点——包括无体端点与 404/405 路径。
+    // 体积上限先于路由、媒体类型与空体校验，适用于所有端点，包括 404/405 路径。
     // 因此既超限又错 Content-Type 的请求是 413（不是 415），超限打到未知路径是 413
     // （不是 404），超限打到无体端点是 413（不是 400 unexpected_body）。
     // 按声明的 Content-Length 判定，无需读体：既不为注定失败的请求缓冲 16 KiB，
@@ -335,8 +324,8 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
     const staticFile = STATIC_FILES.get(pathname);
     if (request.method === 'GET' && staticFile) {
       const [relativePath, contentType] = staticFile;
-      const file = new URL(relativePath, import.meta.url);
-      const content = await readFile(file);
+      const file = staticAssetFiles?.get(pathname) ?? new URL(relativePath, import.meta.url);
+      const content = staticAssetCache ? await readStaticAsset(pathname, file) : await readFile(file);
       response.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
       response.end(content);
       return;
@@ -491,10 +480,10 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
         return;
       }
       console.error(error);
-      json(response, 500, { error: { code: 'internal_error', message: 'Gateway request failed.' } });
+      json(response, 500, { error: { code: 'internal_error', message: 'Gateway request failed.' } }, request);
     }).finally(async () => { await responseDone; activeRequests--; });
   }
-  server = createServer(dispatch);
+  server = createServer({ connectionsCheckingInterval: 1000, requestTimeout: 200000, headersTimeout: 10000 }, dispatch);
   server.on('checkContinue', dispatch);
   server.on('checkExpectation', dispatch);
   // 连接数上限见 gateway-http.md「输入与资源限制」：最多 128 条连接，超额不再接受
@@ -540,8 +529,32 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
   }, Math.max(10, Math.min(sweepIntervalMs, heartbeatTimeoutMs)));
   timer.unref();
   server.once('close', () => { clearInterval(timer); adapters.close(); c5Registry.close(); p4Bridge.close(); });
-  server.requestTimeout = 200000; server.headersTimeout = 10000;
   return server;
+}
+
+export function installShutdownHandlers(
+  server: Server,
+  signalTarget: Pick<EventEmitter, 'once' | 'off'> = process,
+  shutdownGraceMs = SHUTDOWN_GRACE_MS,
+): void {
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    signalTarget.off('SIGINT', shutdown);
+    signalTarget.off('SIGTERM', shutdown);
+    const deadline = setTimeout(() => server.closeAllConnections(), shutdownGraceMs);
+    deadline.unref();
+    server.once('close', () => clearTimeout(deadline));
+    server.close((error) => {
+      if (error) {
+        console.error(`Graceful shutdown failed: ${error.message}`);
+        process.exitCode = 1;
+      }
+    });
+  };
+  signalTarget.once('SIGINT', shutdown);
+  signalTarget.once('SIGTERM', shutdown);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
@@ -555,6 +568,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     server.listen(port, '127.0.0.1', () => {
       console.log(`TetherBench prototype: http://127.0.0.1:${port}`);
     });
+    installShutdownHandlers(server);
     server.once('listening', () => { registry.refresh().catch((error) => console.error(error.message)); });
   }
 }

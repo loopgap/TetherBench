@@ -2,7 +2,9 @@
 
 ## 状态与边界
 
-本仓库包含本机模拟 API 和独立的 C5 固件协议，两者不能混用。Gateway 按模块化单体组织。2026-11-29 已验证电脑经 P4 HS USB、AP C5 SPI、双 C5 Wi-Fi 到从机的身份、租约、DAP INFO、pyOCD INFO 与重连；目标 MCU 事务和原生 USB CMSIS-DAP 枚举仍待验证。图中的虚线表示尚未完成硬件验收的路径。设备实时 SWD/JTAG、UART 和其他总线事务在拥有引脚的探针上执行。
+本仓库包含本机模拟 API 和独立的 C5 固件协议，两者不能混用。Gateway 按模块化单体组织。2026-11-29 已验证电脑经 P4 HS USB、AP C5 SPI、双 C5 Wi-Fi 到从机的身份、租约、DAP INFO、pyOCD INFO 与重连。
+
+2026-12-13 的 F405 实测进一步覆盖 SWD/DAP、CPU 调试控制、硬件断点、DWT 观察点、SRAM 访问与恢复。OpenOCD 和 pyOCD 经 C5 DAP TCP 后端完成了有限的只读目标访问。目标 Flash 擦写、真实 NRST 复位、完整 GDB、UART/SPI/I2C 外部总线、目标 OTA 和原生 USB CMSIS-DAP 枚举仍待验收。图中的虚线表示待验收或部分验收的路径。设备实时 SWD、UART 和其他总线事务在拥有引脚的探针上执行。具体验收范围与路线见 [C5 验收记录](../../firmware/probe-c5/docs/validation.md)。
 
 ```mermaid
 flowchart LR
@@ -25,7 +27,7 @@ flowchart LR
   AP --> P[ESP32-C5 无线从机]
   AD --> GW
   P -.-> MCU[STM32F405 参考目标
-  规划]
+  部分 SWD/DAP 与 SRAM 已验收]
 ```
 
 Gateway 存在三个实现（TypeScript 参考、Go、Rust），行为由
@@ -41,14 +43,14 @@ flowchart LR
   TOOLS[IDE / CLI / Agent] --> GW[电脑 Gateway]
   GW -->|UDP 发现 / TLS TBC5 RPC| C5[Wi-Fi C5 探针]
   TOOLS -->|标准调试后端适配：待验证| GW
-  C5 -->|本地 SWD/JTAG / UART| MCU[目标 MCU]
+  C5 -->|本地 SWD / UART / SPI / I2C| MCU[目标 MCU]
 ```
 
-这条路线独立验证电脑 Gateway 直接管理 C5：C5 自己执行 SWD/JTAG、UART、SPI 和 I2C 事务，电脑只承担发现、认证、租约和协议适配。双 C5 AP/STA 的关联、DHCP、HE20 和断连证据只能证明无线链路状态；RPC、DAP、目标 MCU OTA 和掉电恢复仍需在同一条路线中分别验收。
+该路线由电脑 Gateway 直接管理 C5，设计上由 C5 执行 SWD、UART、SPI 和 I2C 事务，电脑承担发现、认证、租约和协议适配。当前默认固件构建受未完成的静态板级 profile 门禁约束。F405 实机 SWD/DAP 验收使用运行时引脚，不能证明静态 profile 或纯 C5 路线已经完整。UART、SPI、I2C 与目标 OTA 尚待验收。CMSIS-DAP 当前配置为 `DAP_SWD=1`、`DAP_JTAG=0`，JTAG 当前禁用且尚未验收。双 C5 AP/STA 的关联、DHCP、HE20 和断连证据只证明无线链路状态，RPC、DAP 和掉电恢复也需在同一条路线中分别验收。配置见 [DAP_config.h](../../firmware/probe-c5/components/probe_dap/private/DAP_config.h)。
 
 ## P4 + C5 USB 桥接路线
 
-这条路线由 P4 HS USB 数据端点、P4↔AP C5 SPI、AP C5 到 STA C5 的 TLS peer RPC，以及 STA C5 拥有的目标引脚组成。P4 全速 USB 只用于烧录和板级调试。电脑端 OpenOCD/pyOCD 经 Gateway 的本机 DAP TCP 适配器选择 `p4-peer` 路由，再由 P4 TBLK/TBC5 承载 DAP RPC。Windows Hub IOCTL 已确认 P4 以 High-Speed 连接，应用层链路也已通过硬件检查。P4 CDC 仍不是原生 CMSIS-DAP v2 Bulk 设备；目标 SWD、外部总线与更新需要各自的硬件验收。
+这条路线由 P4 HS USB 数据端点、P4↔AP C5 SPI、AP C5 到 STA C5 的 TLS peer RPC，以及 STA C5 拥有的目标引脚组成。P4 全速 USB 只用于烧录和板级调试。电脑端 OpenOCD/pyOCD 经 Gateway 的本机 DAP TCP 适配器选择 `p4-peer` 路由，再由 P4 TBLK/TBC5 承载 DAP RPC。Windows Hub IOCTL 已确认 P4 以 High-Speed 连接，应用层链路也已通过硬件检查。P4 CDC 仍不是原生 CMSIS-DAP v2 Bulk 设备；完整 P4 中转路线的目标 SWD、外部总线与更新需要各自的硬件验收。
 
 ```mermaid
 flowchart LR

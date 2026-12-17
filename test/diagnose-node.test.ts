@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { test } from 'node:test';
+import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../firmware/bridge-p4/tools/diagnose-node.ps1', import.meta.url));
@@ -18,9 +19,8 @@ interface ExitRecord {
 }
 
 async function runFixture(source: string, args: string[] = [], nodePath = process.execPath, nodeFlags: string[] = []) {
-  const root = resolve('build', `diagnostics-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}`, 'wrapper-tests');
-  await mkdir(root, { recursive: true });
-  const folder = await mkdtemp(join(root, 'node fixture '));
+  const folder = await mkdtemp(join(await realpath(tmpdir()), 'tetherbench node fixture '));
+  after(() => rm(folder, { recursive: true, force: true, maxRetries: 3 }));
   const fixture = join(folder, 'child with spaces.mjs');
   await writeFile(fixture, source);
   const command = `Set-Location -LiteralPath ${quote(folder)}; & ${quote(script)} -NodePath ${quote(nodePath)} -OutputRoot ${quote(folder)} -NodeArguments @(${[...nodeFlags, fixture, ...args].map(quote).join(',')}); exit $LASTEXITCODE`;

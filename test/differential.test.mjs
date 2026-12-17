@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import { createGatewayServer } from '../apps/gateway/server.ts';
+import { exchangeAfterRevocation } from './pending-exchange.mjs';
 
 // 差分测试：把同一批输入分别喂给 Node 参考实现与一个移植实现，逐一比对
 // 状态码、error.code、规范化响应体与安全头。固定向量（conformance.test.mjs）
@@ -112,6 +114,26 @@ function rawRequest(port, requestText) {
   });
 }
 
+function rawExchange(port, requestText, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    const socket = net.connect(port, '127.0.0.1');
+    let data = '';
+    let timedOut = false;
+    socket.setEncoding('latin1');
+    socket.on('connect', () => socket.write(requestText));
+    socket.on('data', (chunk) => { data += chunk; });
+    socket.on('error', () => {});
+    const timer = setTimeout(() => {
+      timedOut = true;
+      socket.destroy();
+    }, timeoutMs);
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve({ data, closed: !timedOut });
+    });
+  });
+}
+
 function rawStatusAndBody(responseText) {
   const status = Number((responseText.match(/^HTTP\/[\d.]+ (\d{3})/) ?? [])[1]);
   const separator = responseText.indexOf('\r\n\r\n');
@@ -200,6 +222,10 @@ const CORPUS = [
   // M6：U+FEFF 属 JS trim 的空白集，但不属 Go strings.TrimSpace。
   ['name-bom-wrap', 'POST', '/api/v1/devices', { body: { id: 'diff-bom', name: '﻿ab﻿', capabilities: [] } }],
   ['name-nbsp-wrap', 'POST', '/api/v1/devices', { body: { id: 'diff-nbsp', name: ' ab ', capabilities: [] } }],
+  // ECMAScript trim 不裁 U+0085/NEL，Go 必须存储与 Node 相同的原字符串。
+  ['name-nel-wrap', 'POST', '/api/v1/devices', {
+    body: { id: 'diff-nel', name: vectors.nameTrim.nelWrapped.input, capabilities: [] },
+  }],
   // M3(b)：合法十六进制但非法 UTF-8 的转义（与畸形十六进制不同，两者都到得了应用层）。
   ['invalid-utf8-escape-fffe', 'DELETE', '/api/v1/devices/%FF%FE', {}],
   ['invalid-utf8-escape-overlong', 'DELETE', '/api/v1/devices/%C0%80', {}],
@@ -335,8 +361,14 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     // 注册两个设备，比对列表顺序语义（Node Map 为插入序）。
     const ids = ['diff-order-b', 'diff-order-a'];
     for (const id of ids) {
-      await probe(referenceUrl, '/api/v1/devices', { method: 'POST', body: { ...vectors.device, id } });
-      await probe(targetUrl, '/api/v1/devices', { method: 'POST', body: { ...vectors.device, id } });
+      const referenceRegistration = await probe(referenceUrl, '/api/v1/devices', {
+        method: 'POST', body: { ...vectors.device, id },
+      });
+      const targetRegistration = await probe(targetUrl, '/api/v1/devices', {
+        method: 'POST', body: { ...vectors.device, id },
+      });
+      assert.deepEqual(targetRegistration.shape, referenceRegistration.shape,
+        `registration response diverges for ${id}`);
     }
     const refList = await probe(referenceUrl, '/api/v1/devices');
     const targetList = await probe(targetUrl, '/api/v1/devices');
@@ -345,9 +377,66 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
       targetList.shape.devices.map((device) => device.id),
       'device list ordering diverges',
     );
+
+    const activeId = ids[0];
+    const referenceHeartbeat = await probe(referenceUrl, `/api/v1/devices/${activeId}/heartbeat`, { method: 'POST' });
+    const targetHeartbeat = await probe(targetUrl, `/api/v1/devices/${activeId}/heartbeat`, { method: 'POST' });
+    assert.deepEqual(targetHeartbeat.shape, referenceHeartbeat.shape,
+      'inactive-device heartbeat response diverges from registration shape');
+    assert.equal(targetHeartbeat.shape.sessionActive, false);
+
+    const referenceSession = await probe(referenceUrl, `/api/v1/devices/${activeId}/sessions`, { method: 'POST' });
+    const targetSession = await probe(targetUrl, `/api/v1/devices/${activeId}/sessions`, { method: 'POST' });
+    assert.deepEqual(targetSession.shape, referenceSession.shape, 'session creation response diverges');
+
+    for (const [baseUrl, session] of [
+      [referenceUrl, JSON.parse(referenceSession.raw)],
+      [targetUrl, JSON.parse(targetSession.raw)],
+    ]) {
+      const exchange = await probe(baseUrl, `/api/v1/sessions/${session.id}/exchange`, {
+        method: 'POST', body: { data: vectors.exchange.loneSurrogate },
+      });
+      assert.equal(exchange.status, 200);
+      assert.equal(exchange.shape.byteLength, 3);
+      assert.ok([vectors.exchange.loneSurrogate, '\ufffd'].includes(exchange.shape.data),
+        'Gateway may preserve an unpaired surrogate or replace it with U+FFFD');
+    }
+
+    const referenceActiveHeartbeat = await probe(referenceUrl, `/api/v1/devices/${activeId}/heartbeat`, { method: 'POST' });
+    const targetActiveHeartbeat = await probe(targetUrl, `/api/v1/devices/${activeId}/heartbeat`, { method: 'POST' });
+    assert.deepEqual(targetActiveHeartbeat.shape, referenceActiveHeartbeat.shape,
+      'active-device heartbeat response diverges from registration shape');
+    assert.equal(targetActiveHeartbeat.shape.sessionActive, true);
+
     for (const id of ids) {
       await probe(referenceUrl, `/api/v1/devices/${id}`, { method: 'DELETE' });
       await probe(targetUrl, `/api/v1/devices/${id}`, { method: 'DELETE' });
+    }
+  });
+
+  it('agrees on rejecting pending exchanges after session or device removal', async () => {
+    const vector = vectors.exchangeSessionRevocation;
+    for (const action of vector.actions) {
+      const results = [];
+      for (const base of [referenceUrl, targetUrl]) {
+        const id = `pending-${randomUUID().slice(0, 8)}`;
+        assert.equal((await probe(base, '/api/v1/devices', { method: 'POST',
+          body: { ...vectors.device, id } })).status, 201);
+        try {
+          const acquired = await probe(base, `/api/v1/devices/${id}/sessions`, { method: 'POST' });
+          assert.equal(acquired.status, 201);
+          const sessionId = JSON.parse(acquired.raw).id;
+          const result = await exchangeAfterRevocation(base, sessionId, vector.data, async () => {
+            const path = action === 'release-session' ? `/api/v1/sessions/${sessionId}` : `/api/v1/devices/${id}`;
+            assert.equal((await probe(base, path, { method: 'DELETE' })).status, 200);
+          });
+          assert.equal(result.status, vector.status, `${base} ${action}`);
+          assert.equal(result.body.error.code, vector.errorCode, `${base} ${action}`);
+          assert.equal((await probe(base, `/api/v1/sessions/${sessionId}`)).status, 404);
+          results.push(result);
+        } finally { await probe(base, `/api/v1/devices/${id}`, { method: 'DELETE' }); }
+      }
+      assert.deepEqual(results[0], results[1], action);
     }
   });
 
@@ -406,6 +495,110 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     const target = rawStatusAndBody(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build)));
     assert.equal(ref.status, 400, 'reference must reject a duplicated Host with 400');
     assert.equal(target.status, ref.status, `duplicate-Host divergence: reference ${ref.status}, target ${target.status} (accepting the first Host is a DNS-rebinding bypass)`);
+  });
+
+  it('rejects whitespace between a header field name and its colon in every Gateway', async () => {
+    const malformed = vectors.malformedHeaders.whitespaceBeforeColon;
+    const build = ({ port }) => [
+      'GET /api/v1/health HTTP/1.1',
+      `${malformed.fieldName}: 127.0.0.1:${port}`,
+      'Connection: close',
+      '',
+      '',
+    ];
+    const ref = rawStatusAndBody(await rawRequest(portOf(referenceUrl), rawRequestFor(referenceUrl, build)));
+    const target = rawStatusAndBody(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build)));
+    assert.equal(ref.status, malformed.status, 'reference must reject whitespace before the header colon');
+    assert.equal(target.status, ref.status,
+      `header-name divergence: reference ${ref.status}, target ${target.status}`);
+  });
+
+  it('rejects malformed Content-Length syntax with statusOnly transport comparison', { timeout: 15_000 }, async () => {
+    const requestFor = (baseUrl, value) => [
+      'GET /api/v1/health HTTP/1.1',
+      `Host: 127.0.0.1:${portOf(baseUrl)}`,
+      `Content-Length: ${value}`,
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n');
+    const checkClosedBadRequest = (result, label) => {
+      assert.ok(result.closed, `${label}: malformed framing must close the connection`);
+      const status = Number((result.data.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1]);
+      assert.equal(status, vectors.malformedContentLength.status, `${label}: expected transport 400`);
+      assert.match(result.data.split('\r\n\r\n', 1)[0], /connection:\s*close/i,
+        `${label}: the rejected framing must not leave a reusable connection`);
+    };
+
+    for (const malformed of vectors.malformedContentLength.invalidValues) {
+      const [ref, target] = await Promise.all([
+        rawExchange(portOf(referenceUrl), requestFor(referenceUrl, malformed.value)),
+        rawExchange(portOf(targetUrl), requestFor(targetUrl, malformed.value)),
+      ]);
+      checkClosedBadRequest(ref, `reference ${malformed.name}`);
+      checkClosedBadRequest(target, `target ${malformed.name}`);
+      // Parser-layer error bodies vary by stack, so this is statusOnly plus the
+      // framing requirement that both implementations close the connection.
+      assert.equal(
+        Number((ref.data.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1]),
+        Number((target.data.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1]),
+        `${malformed.name}: reference and target status must match`,
+      );
+    }
+
+    const validRequests = await Promise.all([
+      rawExchange(portOf(referenceUrl), requestFor(referenceUrl, vectors.malformedContentLength.validOuterOws)),
+      rawExchange(portOf(targetUrl), requestFor(targetUrl, vectors.malformedContentLength.validOuterOws)),
+    ]);
+    for (const [label, result] of [['reference', validRequests[0]], ['target', validRequests[1]]]) {
+      assert.ok(result.closed, `${label}: valid OWS request must close cleanly`);
+      assert.equal(Number((result.data.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1]), 200,
+        `${label}: HTTP OWS around decimal digits must be accepted`);
+    }
+  });
+
+  it('matches Origin to each request Host, including empty Origin rejection', async () => {
+    for (const host of vectors.originBoundary.hosts) {
+      const otherHost = vectors.originBoundary.hosts.find((candidate) => candidate !== host);
+      for (const base of [referenceUrl, targetUrl]) {
+        for (const originHost of ['', 'null', otherHost, host]) {
+          const origin = originHost === '' || originHost === 'null' ? originHost : `http://${originHost}:${portOf(base)}`;
+          const response = rawStatusAndBody(await rawRequest(portOf(base), [
+            'GET /api/v1/health HTTP/1.1', `Host: ${host}:${portOf(base)}`, `Origin: ${origin}`,
+            'Connection: close', '', '',
+          ].join('\r\n')));
+          assert.equal(response.status, originHost === host ? 200 : vectors.originBoundary.status, `${base}: ${host} / ${origin}`);
+          if (originHost !== host) assert.match(response.body, new RegExp(vectors.originBoundary.errorCode));
+        }
+      }
+    }
+  });
+
+  it('never executes a request embedded in a rejected encoded body in any Gateway', async () => {
+    const vector = vectors.unsupportedEncodingBody;
+    for (const framing of vector.framings) {
+      for (const base of [referenceUrl, targetUrl]) {
+        const id = `diff-encoded-${framing}`;
+        assert.equal((await probe(base, '/api/v1/devices', { method: 'POST', body: { ...vectors.device, id } })).status, 201);
+        try {
+          const host = `Host: 127.0.0.1:${portOf(base)}`;
+          const hidden = [`DELETE /api/v1/devices/${id} HTTP/1.1`, host, 'Connection: keep-alive', '', ''].join('\r\n');
+          const body = framing === 'chunked' ? `${Buffer.byteLength(hidden).toString(16)}\r\n${hidden}\r\n0\r\n\r\n` : hidden;
+          const response = await rawExchange(portOf(base), [
+            'POST /api/v1/devices HTTP/1.1', host, `Content-Encoding: ${vector.encoding}`,
+            framing === 'chunked' ? 'Transfer-Encoding: chunked' : `Content-Length: ${Buffer.byteLength(hidden)}`,
+            '', body + ['GET /api/v1/health HTTP/1.1', host, 'Connection: close', '', ''].join('\r\n'),
+          ].join('\r\n'));
+          assert.ok(response.closed, `${base} ${framing}: response must complete without a timeout`);
+          const statuses = [...response.data.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((match) => Number(match[1]));
+          assert.ok(JSON.stringify(statuses) === JSON.stringify([vector.status])
+            || JSON.stringify(statuses) === JSON.stringify([vector.status, 200]), `${base} ${framing}: unexpected responses ${statuses}`);
+          assert.match(response.data, new RegExp(vector.errorCode));
+          const listed = await probe(base, '/api/v1/devices');
+          assert.ok(listed.shape.devices.some((device) => device.id === id), `${base} ${framing}: hidden DELETE must never run`);
+        } finally { await probe(base, `/api/v1/devices/${id}`, { method: 'DELETE' }); }
+      }
+    }
   });
 
   it('never smuggles a second request hidden after a CL+TE body', async () => {
@@ -476,6 +669,102 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     const targetRaw = await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build));
     checkConformant(refRaw, 'reference');
     checkConformant(targetRaw, 'target');
+  });
+
+  it('keeps CL+TE framing rejection ahead of Expect and Content-Encoding', { timeout: 15_000 }, async () => {
+    // 契约允许两种一致策略：(a) 传输层先拒绝 CL+TE，两例都是 400；(b) TE 优先，
+    // 再依次检查应用头，未知 Expect 是 417、不支持的 Content-Encoding 是 415。
+    // 两种路径都把伪装成 chunked 请求体的 DELETE 留在体内；只有体结束后的 health
+    // 请求可以在服务器选择排空并复用连接时得到 200。
+    const vector = vectors.clTeCombinedPriority;
+    const statusSequence = (text) => [...text.matchAll(/HTTP\/1\.[01] (\d{3})/g)]
+      .map((match) => Number(match[1]));
+    const responseBlocks = (text) => text.split(/(?=HTTP\/1\.[01] \d{3})/).filter(Boolean);
+    const idFor = (label, scenario) => `diff-clte-${label}-${scenario}`;
+
+    for (const [label, base] of [['reference', referenceUrl], ['target', targetUrl]]) {
+      const ids = ['expect', 'encoding'].map((scenario) => idFor(label, scenario));
+      try {
+        for (const id of ids) {
+          assert.equal(
+            (await fetchJson(base, '/api/v1/devices', {
+              method: 'POST', body: { ...vectors.device, id },
+            })).status,
+            201,
+            `${label}: setup must register ${id}`,
+          );
+        }
+
+        const runCombinedRequest = async (scenario, id) => {
+          const hiddenDelete = [
+            `DELETE /api/v1/devices/${id} HTTP/1.1`,
+            `Host: 127.0.0.1:${portOf(base)}`,
+            'Connection: keep-alive',
+            '',
+            '',
+          ].join('\r\n');
+          const chunkPrefix = `${Buffer.byteLength(hiddenDelete).toString(16)}\r\n`;
+          const chunkedBody = `${chunkPrefix}${hiddenDelete}\r\n0\r\n\r\n`;
+          const requestText = [
+            'POST /api/v1/devices HTTP/1.1',
+            `Host: 127.0.0.1:${portOf(base)}`,
+            `Content-Length: ${Buffer.byteLength(chunkPrefix)}`,
+            'Transfer-Encoding: chunked',
+            ...(scenario === 'expect'
+              ? [`Expect: ${vector.unknownExpectation}`]
+              : [`Content-Encoding: ${vector.unsupportedEncoding}`]),
+            'Connection: keep-alive',
+            '',
+            `${chunkedBody}GET /api/v1/health HTTP/1.1\r\n`
+              + `Host: 127.0.0.1:${portOf(base)}\r\nConnection: close\r\n\r\n`,
+          ].join('\r\n');
+          return rawExchange(portOf(base), requestText, 3500);
+        };
+
+        const [expectResponse, encodingResponse] = await Promise.all([
+          runCombinedRequest('expect', ids[0]),
+          runCombinedRequest('encoding', ids[1]),
+        ]);
+        const expectStatuses = statusSequence(expectResponse.data);
+        const encodingStatuses = statusSequence(encodingResponse.data);
+        const pair = [expectStatuses[0], encodingStatuses[0]];
+
+        assert.ok(expectResponse.closed, `${label}: unknown Expect connection must finish`);
+        assert.deepEqual(expectStatuses, [pair[0]],
+          `${label}: unknown Expect must reject once and close, got [${expectStatuses}]`);
+        assert.match(responseBlocks(expectResponse.data)[0] ?? '', /connection:\s*close/i,
+          `${label}: unknown Expect leaves its framed body unread and must close`);
+        assert.ok(encodingResponse.closed, `${label}: Content-Encoding connection must finish`);
+        assert.ok(
+          encodingStatuses.join(',') === '400'
+            || encodingStatuses.join(',') === '415'
+            || encodingStatuses.join(',') === '415,200',
+          `${label}: Content-Encoding response must be 400 fail-closed, or 415 with optional `
+            + `health 200 after draining the body, got [${encodingStatuses}]`,
+        );
+        if (encodingStatuses.length === 1) {
+          assert.match(responseBlocks(encodingResponse.data)[0] ?? '', /connection:\s*close/i,
+            `${label}: a one-response Content-Encoding rejection must close`);
+        }
+        if (encodingStatuses.length === 2) {
+          assert.equal(encodingStatuses[1], 200,
+            `${label}: only the request after the complete chunked body may be reused`);
+        }
+        assert.ok(
+          [vector.directRejectStatuses, vector.transferEncodingPriorityStatuses]
+            .some((allowed) => JSON.stringify(pair) === JSON.stringify(allowed)),
+          `${label}: CL+TE priority pair must be [400, 400] or [417, 415], got [${pair}]`,
+        );
+
+        const listed = await fetchJson(base, '/api/v1/devices');
+        for (const id of ids) {
+          assert.ok(listed.value.devices.some((device) => device.id === id),
+            `${label}: hidden DELETE for ${id} must never run`);
+        }
+      } finally {
+        for (const id of ids) await fetchJson(base, `/api/v1/devices/${id}`, { method: 'DELETE' });
+      }
+    }
   });
 
   it('answers oversized headers with a status line, never zero bytes', async () => {
@@ -638,9 +927,9 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     //
     // 唯一的不变式是"不能死锁"。两种处置都不死锁，均合规（契约"Expect"条 +
     // gateway-http.md §Expect）：
-    //   (a) 接受路径：先发 100 Continue，再读体、再回 201（Node llhttp、Go、Rust）。
+    //   (a) 接受路径：Go/Rust 先发 100 Continue，再读体、再回 201。
     //   (b) 拒绝路径：直接回 417 且不读体——客户端拿到终态后不再等 100，无死锁。
-    //       codex 的 server.ts 取 (b)：`if (headers.expect !== undefined) fail(417, ...)`。
+    //       Node 参考实现对所有 Expect 取 (b)。
     // 禁止的是"忽略 Expect 又阻塞读体"。
     const payload = JSON.stringify({ ...vectors.device, id: 'diff-expect' });
     const waitForContinue = (baseUrl, timeoutMs = 3000) => new Promise((resolve) => {
@@ -681,7 +970,7 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     const ref = await waitForContinue(referenceUrl);
     const target = await waitForContinue(targetUrl);
     // 契约允许 (a) 与 (b) 两种处置，故**不比对两端是否同处置**（参考实现走 417 拒绝路径、
-    // Rust 走 100+201 接受路径，两者都合规），只钉死"不得死锁"这一条真正的不变式，
+    // Go/Rust 走 100+201 接受路径，两者都合规），只钉死"不得死锁"这一条真正的不变式，
     // 再各自验证所选处置内部自洽。强行要求一致会把一个合规实现判为缺陷——见 ADR 0010 原则 3。
     assert.ok(!ref.timedOut && !target.timedOut, 'a server that ignores Expect and blocks reading the body deadlocks the client');
     for (const [label, result] of [['reference', ref], ['target', target]]) {
@@ -690,15 +979,52 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
         assert.equal(result.finalStatus, '201',
           `${label}: after a 100 Continue, a valid registration must succeed, got ${result.finalStatus}`);
       } else {
-        // 处置 (b)：未发 100，必须直接给一个 4xx 拒绝（417 或其它），绝不能是 2xx
-        // （没读体就声称成功会留下未消费字节）。
-        assert.ok(result.finalStatus >= '400' && result.finalStatus < '500',
-          `${label}: without a 100 Continue the final status must be a 4xx rejection, got ${result.finalStatus}`);
+        // 处置 (b)：未发 100 时直接回 417，客户端不会继续等待。
+        assert.equal(result.finalStatus, String(vectors.expectation.status),
+          `${label}: without a 100 Continue the final status must be 417, got ${result.finalStatus}`);
       }
     }
 
     for (const base of [referenceUrl, targetUrl]) {
       await fetchJson(base, '/api/v1/devices/diff-expect', { method: 'DELETE' });
+    }
+  });
+
+  it('returns 417 for unknown and repeated Expect values without deadlock', { timeout: 15_000 }, async () => {
+    const payload = JSON.stringify({ ...vectors.device, id: 'diff-expect-rejected' });
+    const cases = [
+      ['unknown value', [vectors.expectation.unknown], Buffer.byteLength(payload)],
+      ['repeated field lines', vectors.expectation.duplicateLines, Buffer.byteLength(payload)],
+      ['valid and unknown field lines', vectors.expectation.mixedLines, Buffer.byteLength(payload)],
+      ['comma-list value', [vectors.expectation.commaList], Buffer.byteLength(payload)],
+      ['100-continue without a body', [vectors.expectation.validContinue], 0],
+    ];
+    const requestFor = (baseUrl, values, contentLength) => [
+      'POST /api/v1/devices HTTP/1.1',
+      `Host: 127.0.0.1:${portOf(baseUrl)}`,
+      'Content-Type: application/json',
+      `Content-Length: ${contentLength}`,
+      ...values.map((value) => `Expect: ${value}`),
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n');
+
+    for (const [label, values, contentLength] of cases) {
+      const [ref, target] = await Promise.all([
+        rawExchange(portOf(referenceUrl), requestFor(referenceUrl, values, contentLength), 3500),
+        rawExchange(portOf(targetUrl), requestFor(targetUrl, values, contentLength), 3500),
+      ]);
+      for (const [implementation, result] of [['reference', ref], ['target', target]]) {
+        const responseHead = result.data.split('\r\n\r\n', 1)[0];
+        assert.ok(result.closed, `${label} ${implementation}: connection must close cleanly`);
+        assert.equal(Number((result.data.match(/^HTTP\/1\.[01] (\d{3})/) ?? [])[1]), vectors.expectation.status,
+          `${label} ${implementation}: expected 417`);
+        assert.doesNotMatch(responseHead, /HTTP\/1\.[01] 100 Continue/i,
+          `${label} ${implementation}: must not acknowledge an unsupported expectation`);
+        assert.match(responseHead, /connection:\s*close/i,
+          `${label} ${implementation}: unread request body requires connection close`);
+      }
     }
   });
 

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "app_main.cpp"
+    SRCS "app_main.cpp" "board_profile.c"
     INCLUDE_DIRS "."
     REQUIRES log probe_service
 )

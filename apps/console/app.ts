@@ -1,3 +1,5 @@
+import { errorText } from './control-model.ts';
+
 interface Probe {
   id: string;
   name: string;
@@ -10,35 +12,33 @@ interface Exchange { byteLength: number; data: string }
 interface ApiErrorBody { error?: { message?: string } }
 interface ApiRequestError extends Error { status: number }
 interface RequestOptions { method?: string; body?: unknown }
-type ElementId = 'project-version' | 'refresh-button' | 'connect-button'
-  | 'device-count' | 'device-list' | 'selected-name' | 'selected-id' | 'session-state' | 'acquire-button'
-  | 'release-button' | 'disconnect-button' | 'exchange-form' | 'exchange-data' | 'exchange-button'
-  | 'exchange-result' | 'announcer' | 'prototype-error';
 
 const api = '/api/v1';
-const elementIds: ElementId[] = [
+const elementIds = [
   'project-version', 'refresh-button', 'connect-button', 'device-count', 'device-list',
   'selected-name', 'selected-id', 'session-state', 'acquire-button', 'release-button', 'disconnect-button',
   'exchange-form', 'exchange-data', 'exchange-button', 'exchange-result', 'announcer',
   'prototype-error',
-];
+] as const;
 const elements = Object.fromEntries(elementIds.map((id) => {
   const element = document.getElementById(id);
   if (!element) throw new Error('Console element #' + id + ' is missing.');
   return [id, element];
-})) as Record<ElementId, HTMLElement>;
+})) as Record<typeof elementIds[number], HTMLElement>;
 const exchangeInput = elements['exchange-data'] as HTMLInputElement;
+const acquireButton = elements['acquire-button'] as HTMLButtonElement;
 let devices: Probe[] = [];
 let selectedDeviceId: string | null = null;
 let session: Session | null = null;
 let browserProbeId: string | null = null;
 let savedSessionId: string | null = null;
 let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
-let refreshPromise: Promise<void> | null = null;
+let refreshPromise: Promise<boolean> | null = null;
+let refreshRevision = 0;
 let busy = false;
 
 function announce(message: string): void { elements.announcer.textContent = message; }
-function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+const storageError = '浏览器存储不可用，刷新页面后无法恢复会话。';
 function errorStatus(error: unknown): number | undefined {
   return typeof error === 'object' && error !== null && 'status' in error && typeof error.status === 'number' ? error.status : undefined;
 }
@@ -46,17 +46,18 @@ try {
   savedSessionId = sessionStorage.getItem('tetherbench.session');
   browserProbeId = sessionStorage.getItem('tetherbench.browserProbe');
 } catch {
-  announce('浏览器存储不可用，刷新页面后无法恢复会话。');
+  announce(storageError);
 }
 function remember(key: string, value: string | null): void {
   try {
     if (value) sessionStorage.setItem(key, value);
     else sessionStorage.removeItem(key);
   } catch {
-    announce('浏览器存储不可用，刷新页面后无法恢复会话。');
+    announce(storageError);
   }
 }
 function setSession(value: Session | null): void {
+  if (session && !value) elements['exchange-result'].textContent = '暂无收发数据。';
   session = value;
   savedSessionId = value?.id ?? null;
   remember('tetherbench.session', savedSessionId);
@@ -66,6 +67,13 @@ function clearBrowserProbe(): void {
   remember('tetherbench.browserProbe', null);
   if (heartbeatTimer) clearTimeout(heartbeatTimer);
   heartbeatTimer = null;
+}
+function removeProbe(id: string): void {
+  devices = devices.filter((device) => device.id !== id);
+  if (browserProbeId === id) clearBrowserProbe();
+  if (session?.deviceId === id) setSession(null);
+  if (selectedDeviceId === id) selectedDeviceId = null;
+  renderDevices();
 }
 async function request<T>(path: string, { method = 'GET', body }: RequestOptions = {}): Promise<T> {
   const response = await fetch(api + path, {
@@ -84,25 +92,30 @@ async function request<T>(path: string, { method = 'GET', body }: RequestOptions
 }
 function heartbeat(): void {
   if (!browserProbeId || heartbeatTimer) return;
-  heartbeatTimer = setTimeout(async () => {
-    const id = browserProbeId;
-    if (!id) return;
+  const id = browserProbeId;
+  const timer = setTimeout(async () => {
     try {
       await request<void>('/devices/' + encodeURIComponent(id) + '/heartbeat', { method: 'POST' });
     } catch (error) {
-      if (errorStatus(error) === 404 && browserProbeId === id) {
-        clearBrowserProbe();
-        if (session?.deviceId === id) setSession(null);
-        render();
+      if (heartbeatTimer !== timer) return;
+      if (errorStatus(error) === 404) {
+        refreshRevision++;
+        removeProbe(id);
+        unavailable('浏览器模拟探针已断开，可以重新添加。');
+        return;
       }
-      announce('测试设备心跳失败：' + errorMessage(error));
-    } finally {
+      announce('测试设备心跳失败：' + errorText(error));
+    }
+    // A reconnect can replace the timer while the previous heartbeat is in flight.
+    if (heartbeatTimer === timer) {
       heartbeatTimer = null;
       heartbeat();
     }
   }, 5000);
+  heartbeatTimer = timer;
 }
-function render(): void {
+function renderDevices(): void {
+  const focusedProbeId = document.activeElement?.getAttribute('data-probe-id');
   elements['device-count'].textContent = devices.length + ' 台已连接';
   elements['device-list'].replaceChildren();
   if (devices.length === 0) {
@@ -115,8 +128,7 @@ function render(): void {
     const row = document.createElement('button');
     row.className = 'device-row';
     row.type = 'button';
-    row.disabled = busy;
-    row.setAttribute('aria-pressed', String(device.id === selectedDeviceId));
+    row.setAttribute('data-probe-id', device.id);
     const main = document.createElement('span');
     main.className = 'device-main';
     for (const [className, value] of [
@@ -139,52 +151,84 @@ function render(): void {
         return;
       }
       selectedDeviceId = device.id;
-      render();
+      updateControls();
     });
     elements['device-list'].append(row);
+    if (device.id === focusedProbeId) row.focus({ preventScroll: true });
+  }
+  updateControls();
+}
+function updateControls(): void {
+  for (const row of elements['device-list'].children) {
+    if (!(row instanceof HTMLButtonElement)) continue;
+    row.disabled = busy;
+    row.setAttribute('aria-pressed', String(row.getAttribute('data-probe-id') === selectedDeviceId));
   }
   const selected = devices.find((device) => device.id === selectedDeviceId);
   if (!selected) selectedDeviceId = null;
-  if (session && !devices.some((device) => device.id === session?.deviceId)) setSession(null);
   elements['selected-name'].textContent = selected?.name ?? '请选择设备';
   elements['selected-id'].textContent = selected?.id ?? '尚未选择设备';
   elements['session-state'].textContent = session ? '会话进行中 · ' + session.deviceId
     : selected?.sessionActive ? '设备由其他客户端占用' : '当前没有活动会话';
   elements['session-state'].classList.toggle('active', Boolean(session));
-  (elements['acquire-button'] as HTMLButtonElement).disabled = busy || !selected || Boolean(session) || Boolean(selected?.sessionActive);
+  acquireButton.disabled = busy || !selected || Boolean(session) || selected.sessionActive;
   (elements['release-button'] as HTMLButtonElement).disabled = busy || !session;
   (elements['disconnect-button'] as HTMLButtonElement).disabled = busy || !selected;
   (elements['exchange-button'] as HTMLButtonElement).disabled = busy || !session;
   (elements['connect-button'] as HTMLButtonElement).disabled = busy || Boolean(browserProbeId);
 }
-async function loadDevices(): Promise<void> {
+async function loadDevices(revision: number): Promise<boolean> {
+  const requestedSessionId = savedSessionId;
   const health = await request<Health>('/health');
-  devices = (await request<{ devices: Probe[] }>('/devices')).devices;
-  if (savedSessionId) {
+  let nextSession: Session | null = null;
+  if (requestedSessionId) {
     try {
-      setSession(await request<Session>('/sessions/' + encodeURIComponent(savedSessionId)));
-      selectedDeviceId = session?.deviceId ?? null;
+      nextSession = await request<Session>('/sessions/' + encodeURIComponent(requestedSessionId));
     } catch (error) {
       if (errorStatus(error) !== 404) throw error;
-      setSession(null);
     }
+  }
+  const nextDevices = (await request<{ devices: Probe[] }>('/devices')).devices;
+  if (revision !== refreshRevision) return false;
+  devices = nextDevices;
+  if (requestedSessionId) {
+    if (nextSession) {
+      selectedDeviceId = nextSession.deviceId;
+      if (!devices.find((device) => device.id === selectedDeviceId)?.sessionActive) nextSession = null;
+    }
+    setSession(nextSession);
   }
   if (browserProbeId && !devices.some((device) => device.id === browserProbeId)) clearBrowserProbe();
   heartbeat();
   elements['project-version'].textContent = health.version;
-  render();
+  renderDevices();
+  return true;
 }
-function refresh(): Promise<void> {
-  refreshPromise ??= loadDevices()
-    .then(() => { clearPrototypeError(); }) // 网关恢复后清陈旧错误
+function refresh(): Promise<boolean> {
+  const revision = refreshRevision;
+  refreshPromise ??= loadDevices(revision)
+    .then((applied) => {
+      if (!applied || revision !== refreshRevision) return false;
+      clearPrototypeError();
+      return true;
+    })
+    .catch((error: unknown) => {
+      if (revision !== refreshRevision) return false;
+      unavailable(error);
+      throw error;
+    })
     .finally(() => { refreshPromise = null; });
   return refreshPromise;
 }
+async function refreshAfterMutation(): Promise<void> {
+  const olderRefresh = refreshPromise;
+  refreshRevision++;
+  if (olderRefresh) await olderRefresh.catch(() => undefined);
+  await refresh();
+}
 function unavailable(error: unknown): void {
-  // 双写：#announcer 供屏幕阅读器，但视觉上被裁剪成 1x1——视力正常的用户在
-  // Gateway 停止等失败下原先看不到任何提示（MEDIUM 审计项）。可见节点复用
-  // .inline-message.error 样式。
-  const message = errorMessage(error);
+  // The screen-reader announcer alone cannot show connection failures visually.
+  const message = errorText(error);
   const node = elements['prototype-error'];
   node.textContent = message;
   node.hidden = false;
@@ -198,21 +242,32 @@ function clearPrototypeError(): void {
 }
 async function mutate(action: () => Promise<void>): Promise<void> {
   if (busy) return;
+  const trigger = document.activeElement;
   busy = true;
-  render();
+  refreshRevision++;
+  clearPrototypeError();
+  updateControls();
+  const restoreFocus = trigger instanceof HTMLButtonElement && trigger.disabled;
   try {
     await action();
-    clearPrototypeError(); // 成功后清掉上一次的可见错误，避免陈旧提示滞留
   } catch (error) {
-    const message = errorMessage(error);
-    const node = elements['prototype-error'];
-    node.textContent = message;
-    node.hidden = false;
-    announce(message);
-  } finally { busy = false; render(); }
+    refreshRevision++;
+    unavailable(error);
+  } finally {
+    busy = false;
+    updateControls();
+    // Disabling the trigger blurs it. Respect any focus moved during the request.
+    if (restoreFocus && document.activeElement === document.body) {
+      if (!trigger.disabled) trigger.focus();
+      else if (session) exchangeInput.focus();
+      else if (!acquireButton.disabled) acquireButton.focus();
+      else if (selectedDeviceId || browserProbeId) elements['refresh-button'].focus();
+      else elements['connect-button'].focus();
+    }
+  }
 }
 elements['refresh-button'].addEventListener('click', () => refresh()
-  .then(() => announce('设备列表已刷新。')).catch(unavailable));
+  .then((applied) => { if (applied) announce('设备列表已刷新。'); }).catch(() => undefined));
 elements['connect-button'].addEventListener('click', () => mutate(async () => {
   if (browserProbeId) return;
   const device = await request<Probe>('/devices', {
@@ -223,44 +278,71 @@ elements['connect-button'].addEventListener('click', () => mutate(async () => {
   remember('tetherbench.browserProbe', browserProbeId);
   selectedDeviceId = device.id;
   heartbeat();
-  await refresh();
+  await refreshAfterMutation();
   announce('浏览器测试探针已连接。');
 }));
-elements['acquire-button'].addEventListener('click', () => mutate(async () => {
+acquireButton.addEventListener('click', () => mutate(async () => {
   if (!selectedDeviceId || session) return;
-  setSession(await request<Session>('/devices/' + encodeURIComponent(selectedDeviceId) + '/sessions', { method: 'POST' }));
+  const id = selectedDeviceId;
+  try {
+    const acquired = await request<Session>('/devices/' + encodeURIComponent(id) + '/sessions', { method: 'POST' });
+    if (selectedDeviceId !== id) return;
+    setSession(acquired);
+  } catch (error) {
+    const status = errorStatus(error);
+    if (status === 404) removeProbe(id);
+    if (status === 409) await refreshAfterMutation();
+    throw error;
+  }
   elements['exchange-result'].textContent = '会话已获取；当前没有连接实际硬件。';
-  await refresh();
-  announce('调试会话已获取。');
+  await refreshAfterMutation();
+  if (session) announce('调试会话已获取。');
 }));
 elements['release-button'].addEventListener('click', () => mutate(async () => {
   if (!session) return;
-  try { await request<{ released: boolean }>('/sessions/' + encodeURIComponent(session.id), { method: 'DELETE' }); }
-  catch (error) { if (errorStatus(error) !== 404) throw error; }
+  const { id, deviceId } = session;
+  try {
+    await request<{ released: boolean }>('/sessions/' + encodeURIComponent(id), { method: 'DELETE' });
+    const device = devices.find((probe) => probe.id === deviceId);
+    if (device) device.sessionActive = false;
+  } catch (error) { if (errorStatus(error) !== 404) throw error; }
+  if (session?.id !== id) return;
   setSession(null);
-  await refresh();
+  await refreshAfterMutation();
   announce('调试会话已释放。');
 }));
 elements['disconnect-button'].addEventListener('click', () => mutate(async () => {
   if (!selectedDeviceId) return;
   const id = selectedDeviceId;
-  await request<{ disconnected: boolean }>('/devices/' + encodeURIComponent(id), { method: 'DELETE' });
-  if (id === browserProbeId) clearBrowserProbe();
-  if (session?.deviceId === id) setSession(null);
-  selectedDeviceId = null;
-  elements['exchange-result'].textContent = '暂无收发数据。';
-  await refresh();
+  try { await request<{ disconnected: boolean }>('/devices/' + encodeURIComponent(id), { method: 'DELETE' }); }
+  catch (error) { if (errorStatus(error) !== 404) throw error; }
+  removeProbe(id);
+  await refreshAfterMutation();
   announce('探针已断开，相关会话已释放。');
 }));
 elements['exchange-form'].addEventListener('submit', (event) => {
   event.preventDefault();
   return mutate(async () => {
     if (!session) return;
-    const result = await request<Exchange>('/sessions/' + encodeURIComponent(session.id) + '/exchange', {
-      method: 'POST', body: { data: exchangeInput.value },
-    });
+    const data = exchangeInput.value;
+    const size = new TextEncoder().encode(data).byteLength;
+    if (size > 4096) throw new Error(`测试数据为 ${size} 字节，请缩短至 4096 字节以内。`);
+    const id = session.id;
+    let result: Exchange;
+    try {
+      result = await request<Exchange>('/sessions/' + encodeURIComponent(id) + '/exchange', {
+        method: 'POST', body: { data },
+      });
+    } catch (error) {
+      if (session?.id !== id) return;
+      if (errorStatus(error) !== 404) throw error;
+      setSession(null);
+      await refreshAfterMutation();
+      throw new Error('会话已失效，发送失败。');
+    }
+    if (session?.id !== id) return;
     elements['exchange-result'].textContent = '回显（' + result.byteLength + ' 字节）：' + result.data;
     announce('模拟数据交换完成。');
   });
 });
-void refresh().catch(unavailable);
+void refresh().catch(() => undefined);

@@ -1,7 +1,7 @@
 /*
- * Compiled-in board profile. The board is NOT identified, so this file holds
- * only sentinels. See board_profile.h for the rules; AGENTS.md forbids
- * inventing pins from the chip name.
+ * Compiled-in static feature profile. The board model is known, but the
+ * complete static debug-port wiring is not validated, so fields remain
+ * sentinels. See board_profile.h and AGENTS.md for the evidence requirement.
  *
  * No ESP-IDF includes: this translation unit stays host-checkable
  * (clang -fsyntax-only -std=c11).
@@ -9,8 +9,8 @@
 #include "board_profile.h"
 
 static const probe_board_profile_t s_profile = {
-    .name = "",                       /* TODO(board): vendor + revision from the identified board */
-    .identified = 0,                  /* TODO(board): 1 only when every pin below is real */
+    .name = "",                       /* TODO(profile): publish the model with a complete profile */
+    .identified = 0,                  /* TODO(profile): 1 only after required fields are verified */
     .swdio_pin = PROBE_PIN_UNSET,     /* TODO(board) */
     .swclk_pin = PROBE_PIN_UNSET,     /* TODO(board) */
     .swo_pin = PROBE_PIN_UNSET,       /* TODO(board) */

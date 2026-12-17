@@ -29,14 +29,17 @@ import (
 )
 
 const (
-	defaultPort      = 4175
-	maxBodyBytes     = 16 * 1024
-	maxDevices       = 64
-	maxCapabilities  = 16
-	maxDataBytes     = 4096
-	maxNameLen       = 64
-	heartbeatTimeout = 15 * time.Second
-	sweepInterval    = 1 * time.Second
+	defaultPort        = 4175
+	maxBodyBytes       = 16 * 1024
+	maxDevices         = 64
+	maxConnections     = 128
+	maxRequests        = 64
+	maxCapabilities    = 16
+	maxDataBytes       = 4096
+	maxNameLen         = 64
+	heartbeatTimeout   = 15 * time.Second
+	sweepInterval      = 1 * time.Second
+	requestBodyTimeout = 10 * time.Second
 	// drainTimeout bounds the post-response body drain: a client that declares a
 	// huge Content-Length and dribbles bytes can otherwise pin the connection for
 	// Server.ReadTimeout (measured 30s). Mirrors Rust's DRAIN_TIMEOUT.
@@ -94,16 +97,84 @@ type session struct {
 }
 
 type gateway struct {
-	port           int
-	version        string
-	rootDir        string // repository root; staticFiles are relative to it
-	allowedHosts   []string
-	allowedOrigins []string
+	port         int
+	version      string
+	rootDir      string // repository root; staticFiles are relative to it
+	allowedHosts []string
 
 	mu       sync.Mutex // guards all state below; changes are serialized (spec invariant 5)
 	devices  map[string]*device
 	order    []string // insertion order, so GET /api/v1/devices matches Node's Map ordering
 	sessions map[string]*session
+	requests requestLimiter
+}
+
+type requestLimiter struct {
+	slots chan struct{}
+}
+
+func newRequestLimiter(limit int) requestLimiter {
+	return requestLimiter{slots: make(chan struct{}, limit)}
+}
+
+func (l requestLimiter) tryAcquire() bool {
+	select {
+	case l.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l requestLimiter) release() {
+	<-l.slots
+}
+
+type limitedListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func limitConnections(listener net.Listener, limit int) net.Listener {
+	return &limitedListener{Listener: listener, slots: make(chan struct{}, limit)}
+}
+
+func (l *limitedListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			return &limitedConn{Conn: conn, slots: l.slots}, nil
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+type limitedConn struct {
+	net.Conn
+	slots chan struct{}
+	once  sync.Once
+	err   error
+}
+
+func (c *limitedConn) Close() error {
+	c.once.Do(func() {
+		c.err = c.Conn.Close()
+		<-c.slots
+	})
+	return c.err
+}
+
+func (c *limitedConn) CloseWrite() error {
+	closeWriter, ok := c.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	return closeWriter.CloseWrite()
 }
 
 // utf16Len mirrors JavaScript's String.length (UTF-16 code units).
@@ -114,10 +185,9 @@ func utf16Len(s string) int {
 // isJSTrimSpace reports whether r is in ECMAScript's WhiteSpace + LineTerminator
 // set. strings.TrimSpace cannot be used here: it follows the Unicode White_Space
 // property, which differs from JS in two places that matter for contract parity.
-// Go trims U+0085 (NEL), which JS does not; JS trims U+FEFF (BOM), which Go does
-// not. The BOM difference was measured as a real divergence: for a device name of
-// not. The BOM difference was measured as a real divergence: a device name of
-// "U+FEFF" + "ab" + "U+FEFF" stores "ab" in the reference but kept the BOM here.
+// Go trims U+0085 (NEL), which JS does not; JS trims U+FEFF (BOM), which Go does not.
+// The BOM difference was measured: a name of "U+FEFF" + "ab" + "U+FEFF" stores
+// "ab" in the reference but kept the BOM here.
 func isJSTrimSpace(r rune) bool {
 	switch r {
 	case '\t', '\n', '\v', '\f', '\r', ' ', 0xA0, 0xFEFF:
@@ -153,11 +223,6 @@ type healthResponse struct {
 
 type deviceListResponse struct {
 	Devices []publicDevice `json:"devices"`
-}
-
-type heartbeatResponse struct {
-	ID         string `json:"id"`
-	LastSeenAt string `json:"lastSeenAt"`
 }
 
 type disconnectResponse struct {
@@ -244,7 +309,7 @@ func newSessionID() string {
 // 超限体不会走到这里：ServeHTTP 在路由前已按 Content-Length 拒绝（契约规定
 // 413 优先于 415）。此处的 LimitReader 仍保留，用于兜住 chunked（无
 // Content-Length，无法在路由前判定）的请求。
-func readJSON(r *http.Request) (any, *httpError) {
+func readJSON(w http.ResponseWriter, r *http.Request) (any, *httpError) {
 	// 媒体类型先判，与参考实现一致：无需读体即可判定，故对 chunked 超限 + 错误
 	// 媒体类型的请求也返回 415（而非 413），逐字节对齐 Node readJson。
 	ct := r.Header.Get("Content-Type")
@@ -254,6 +319,11 @@ func readJSON(r *http.Request) (any, *httpError) {
 	if strings.ToLower(strings.TrimSpace(ct)) != "application/json" {
 		return nil, fail(415, "unsupported_media_type", "Content-Type must be application/json.")
 	}
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(requestBodyTimeout)); err != nil {
+		return nil, fail(500, "internal_error", "Gateway request failed.")
+	}
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
 		return nil, fail(400, "invalid_json", "Request body is not valid JSON.")
@@ -352,7 +422,7 @@ func validateDevice(v any) (deviceInput, *httpError) {
 		}
 		seen[c] = true
 	}
-	in.id, in.name, in.capabilities = id, strings.TrimSpace(name), caps
+	in.id, in.name, in.capabilities = id, name, caps
 	return in, nil
 }
 
@@ -409,11 +479,27 @@ func (g *gateway) sweep() {
 
 // ---------- HTTP ----------
 
+func rejectsExpectation(r *http.Request) bool {
+	values := r.Header.Values("Expect")
+	if len(values) == 0 {
+		return false
+	}
+	if len(values) != 1 || strings.Contains(values[0], ",") ||
+		!strings.EqualFold(strings.Trim(values[0], " \t"), "100-continue") {
+		return true
+	}
+	return r.ContentLength == 0 && len(r.TransferEncoding) == 0
+}
+
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	requestAcquired := g.requests.tryAcquire()
+	if requestAcquired {
+		defer g.requests.release()
+	}
 	// 排空必须在**任何**提前返回之前注册，包括下面的 boundary 与体积检查：契约
 	// "超限体的处理"要求 413/415/403 完整送达，且不得断链或零字节。接收缓冲里残留
 	// 未读字节时关闭连接，TCP 会发 RST 并丢弃发送缓冲——实测症状正是
@@ -427,29 +513,41 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		defer func() {
 			rc := http.NewResponseController(w)
-			// 先把已写好的响应推出去，再排空。net/http 在 ServeHTTP 返回后才 flush，
-			// 而 defer 跑在返回之前——不显式 Flush 的话排空会**推迟**响应送达：
-			// 实测停滞客户端（声明超限 CL 后一个字节都不发）不 Flush 时要等满排空
-			// 时限 2003ms 才收到 413，Flush 后是 1ms。
-			_ = rc.Flush()
-			// SetReadDeadline 是排空的**总时限**：谎报巨大 Content-Length 再无限滴灌
-			// 的客户端只能钉住这条连接 2s，而不是 Server.ReadTimeout 的 30s（实测值）。
-			// deadline 只影响本请求剩余读取，响应已经送达，不丢数据。
+			// net/http 在 Flush 响应头时也可能先处理未读请求体。先设置期限，
+			// 让这一步和下面的显式排空共用同一个绝对 2 秒预算。
 			_ = rc.SetReadDeadline(time.Now().Add(drainTimeout))
+			_ = rc.Flush()
 			// chunked（ContentLength < 0）边界不可预知，只排到契约上限即止；
 			// net/http 已把定长 Body 的读取封顶在 ContentLength，故无需再限一次。
 			if r.ContentLength >= 0 {
-				io.Copy(io.Discard, r.Body) //nolint:errcheck // 排空失败即断开，无需处置
+				io.Copy(io.Discard, r.Body) //nolint:errcheck // 排空失败时 net/http 关闭连接
 			} else {
 				io.Copy(io.Discard, io.LimitReader(r.Body, maxBodyBytes+1)) //nolint:errcheck
 			}
 		}()
 	}
-	// Host/Origin 边界检查先于体积检查（契约"校验优先级"第 2、3 步在第 4 步之前）：
+	if !requestAcquired {
+		h.Set("Connection", "close")
+		writeJSON(w, 429, errorEnvelope{Error: errorPayload{Code: "request_limit", Message: "Gateway supports at most 64 active HTTP requests."}})
+		return
+	}
+	// Host/Origin 边界检查先于体积检查：
 	// 来自不允许的 Origin/Host 的请求，连它的请求体大小都不该被检视。放在 413 之后
 	// 会让"既超限又跨源"的请求返回 413 而非 403/421，与参考实现分歧。
 	if herr := g.boundary(r); herr != nil {
 		writeJSON(w, herr.status, errorEnvelope{Error: errorPayload{Code: herr.code, Message: herr.message}})
+		return
+	}
+	// net/http sends 100 Continue on the first body read and rejects unknown
+	// values before this handler. Reject repeated fields and comma lists here,
+	// before the deferred drain can read the body or acknowledge the expectation.
+	if rejectsExpectation(r) {
+		h.Set("Connection", "close")
+		writeJSON(w, 417, errorEnvelope{Error: errorPayload{Code: "expectation_not_supported", Message: "Expect requests are not supported."}})
+		return
+	}
+	if values := r.Header.Values("Content-Encoding"); len(values) > 0 && strings.Join(values, ", ") != "identity" {
+		writeJSON(w, 415, errorEnvelope{Error: errorPayload{Code: "unsupported_content_encoding", Message: "Compressed request bodies are not supported."}})
 		return
 	}
 	// 契约不变式 2：超限体在任何端点、路由之前一律 413，且不得断链。用声明的
@@ -515,7 +613,7 @@ func normalizePath(p string) string {
 	return strings.Join(out, "/")
 }
 
-// boundary 执行 Host/Origin 白名单检查（契约"校验优先级"第 2、3 步）。
+// boundary 执行 Host/Origin 白名单检查。
 // 由 ServeHTTP 在体积检查之前调用，故跨源/错 Host 的请求连体大小都不被检视。
 // 重复 Host 与缺失 Host 由 net/http 在到达此处之前按 RFC 9112 §3.2 拒绝（400）。
 func (g *gateway) boundary(r *http.Request) *httpError {
@@ -525,23 +623,15 @@ func (g *gateway) boundary(r *http.Request) *httpError {
 	// Header.Get 只返回第一个 Origin：把恶意值放在第二个头即可绕过这道
 	// DNS-rebinding/CSRF 防线。参考实现读到的是逗号拼接串（必然不在允许集合，
 	// 403 fail-closed），这里用 Values+Join 逐字节对齐。
-	if origin := strings.Join(r.Header.Values("Origin"), ", "); origin != "" && !slices.Contains(g.allowedOrigins, origin) {
+	if origins := r.Header.Values("Origin"); len(origins) > 0 && strings.Join(origins, ", ") != "http://"+r.Host {
 		return fail(403, "origin_not_allowed", "Cross-origin requests are not allowed.")
 	}
-	// 校验优先级第 4 步：Sec-Fetch-Site。浏览器对跨站/同站请求可能不带 Origin，
+	// Sec-Fetch-Site 检查：浏览器对跨站/同站请求可能不带 Origin，
 	// 只查 Origin 会让这类请求长驱直入（实测 DELETE 能一路走到资源查询）。
 	// same-origin 与 none 放行，与参考实现 server.ts 逐条对齐。
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "cross-site", "same-site":
 		return fail(403, "origin_not_allowed", "Cross-origin requests are not allowed.")
-	}
-	// 校验优先级第 6 步：Content-Encoding。压缩体不解析，只接受单个 identity。
-	// Header.Get 只返回首个值，会把 `identity, identity` 误判为合法；参考实现读到
-	// 的是逗号折叠串并对整串做大小写敏感的精确比对，故这里用 Values+Join 逐字节
-	// 对齐（`IDENTITY`、重复值、任何压缩编码都拒绝）。放在体积检查（第 7 步）之前，
-	// 故既压缩又超限的请求是 415 而非 413。
-	if values := r.Header.Values("Content-Encoding"); len(values) > 0 && strings.Join(values, ", ") != "identity" {
-		return fail(415, "unsupported_content_encoding", "Compressed request bodies are not supported.")
 	}
 	return nil
 }
@@ -554,7 +644,7 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 
 	// 无体方法一律要求空请求体（契约 gateway-http.md §输入与资源限制），与参考实现
 	// 同在路由之前判定：连 404/405 路径也先给 400 unexpected_body。体积检查已在
-	// ServeHTTP 里先跑过，故超限体仍是 413（契约"校验优先级"第 4 步先于第 7 步）。
+	// ServeHTTP 里先跑过，故超限体仍是 413。
 	if method == "GET" || method == "HEAD" || method == "DELETE" {
 		if herr := emptyBody(r); herr != nil {
 			return herr
@@ -593,7 +683,7 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 	}
 
 	if method == "POST" && pathname == "/api/v1/devices" {
-		body, herr := readJSON(r)
+		body, herr := readJSON(w, r)
 		if herr != nil {
 			return herr
 		}
@@ -637,7 +727,7 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 			return fail(404, "device_not_found", "Device is not registered.")
 		}
 		d.lastSeen = time.Now()
-		resp := heartbeatResponse{ID: d.id, LastSeenAt: isoTime(d.lastSeen)}
+		resp := d.public()
 		g.mu.Unlock()
 		writeJSON(w, 200, resp) // 锁外写响应，见 POST /devices 的 M4 说明
 		return nil
@@ -699,7 +789,7 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 		if s == nil {
 			return fail(404, "session_not_found", "Session is not active.")
 		}
-		body, herr := readJSON(r)
+		body, herr := readJSON(w, r)
 		if herr != nil {
 			return herr
 		}
@@ -716,6 +806,12 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 		}
 		if len(data) > maxDataBytes { // UTF-8 bytes, not runes (spec invariant 7)
 			return fail(413, "data_too_large", "Simulated data exceeds 4096 bytes.")
+		}
+		g.mu.Lock()
+		active := g.sessions[id] == s
+		g.mu.Unlock()
+		if !active {
+			return fail(404, "session_not_found", "Session is not active.")
 		}
 		writeJSON(w, 200, exchangeResponse{Data: data, ByteLength: len(data)})
 		return nil
@@ -801,13 +897,49 @@ func repoRoot() string {
 	return ""
 }
 
+func gatewayExitCode(shutdownErr, serveErr error) int {
+	if shutdownErr != nil || (serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed)) {
+		return 1
+	}
+	return 0
+}
+
+func serveUntilStopped(ctx context.Context, srv *http.Server, listener net.Listener, shutdownTimeout time.Duration) (error, error) {
+	serveErrors := make(chan error, 1)
+	go func() { serveErrors <- srv.Serve(listener) }()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		if shutdownErr != nil {
+			if closeErr := srv.Close(); closeErr != nil {
+				shutdownErr = errors.Join(shutdownErr, fmt.Errorf("force closing active connections failed: %w", closeErr))
+			}
+		}
+		return shutdownErr, <-serveErrors
+	case serveErr := <-serveErrors:
+		if !errors.Is(serveErr, http.ErrServerClosed) {
+			if closeErr := srv.Close(); closeErr != nil {
+				serveErr = fmt.Errorf("%w (closing active connections failed: %v)", serveErr, closeErr)
+			}
+		}
+		return nil, serveErr
+	}
+}
+
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	port := defaultPort
 	if v, defined := os.LookupEnv("TETHERBENCH_PORT"); defined {
 		p, err := strconv.Atoi(strings.TrimSpace(v))
 		if err != nil || p < 1 || p > 65535 {
 			fmt.Fprintln(os.Stderr, "TETHERBENCH_PORT must be an integer between 1 and 65535.")
-			os.Exit(2)
+			return 2
 		}
 		port = p
 	}
@@ -815,29 +947,29 @@ func main() {
 	root := repoRoot()
 	if root == "" {
 		fmt.Fprintln(os.Stderr, "Cannot locate the repository root (VERSION + apps/console).")
-		os.Exit(2)
+		return 2
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "VERSION"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Cannot read VERSION: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 
 	g := &gateway{
-		port:           port,
-		version:        strings.TrimSpace(string(raw)),
-		rootDir:        root,
-		allowedHosts:   []string{"127.0.0.1:" + strconv.Itoa(port), "localhost:" + strconv.Itoa(port)},
-		allowedOrigins: []string{"http://127.0.0.1:" + strconv.Itoa(port), "http://localhost:" + strconv.Itoa(port)},
-		devices:        make(map[string]*device),
-		sessions:       make(map[string]*session),
+		port:         port,
+		version:      strings.TrimSpace(string(raw)),
+		rootDir:      root,
+		allowedHosts: []string{"127.0.0.1:" + strconv.Itoa(port), "localhost:" + strconv.Itoa(port)},
+		devices:      make(map[string]*device),
+		sessions:     make(map[string]*session),
+		requests:     newRequestLimiter(maxRequests),
 	}
 
 	// Loopback only, per spec — never 0.0.0.0.
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Cannot listen on 127.0.0.1:%d: %v\n", port, err)
-		os.Exit(1)
+		return 1
 	}
 
 	srv := &http.Server{
@@ -869,20 +1001,14 @@ func main() {
 	fmt.Printf("TetherBench prototype: http://127.0.0.1:%d\n", port)
 
 	// Shutdown 的第一个动作是关闭 listener，Serve 随即返回 ErrServerClosed；
-	// 若在 Serve 返回处直接退出，Shutdown 对在途请求的有界排空就被丢弃（违反
-	// 不变式 8）。故 Serve 放到 goroutine，主流程等待 Shutdown 返回（net/http
-	// 文档明确要求），再回收 Serve 的错误。
-	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(ln) }()
-
-	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		fmt.Fprintf(os.Stderr, "Graceful shutdown failed: %v\n", err)
+	// 收到信号时先等待有界排空。Serve 若先因其他原因退出，则立即关闭剩余连接并
+	// 返回错误码，避免主协程无限等待信号。
+	shutdownErr, serveErr := serveUntilStopped(ctx, srv, limitConnections(ln, maxConnections), 5*time.Second)
+	if shutdownErr != nil {
+		fmt.Fprintf(os.Stderr, "Graceful shutdown failed: %v\n", shutdownErr)
 	}
-	if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintf(os.Stderr, "Gateway stopped: %v\n", err)
-		os.Exit(1)
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		fmt.Fprintf(os.Stderr, "Gateway stopped: %v\n", serveErr)
 	}
+	return gatewayExitCode(shutdownErr, serveErr)
 }

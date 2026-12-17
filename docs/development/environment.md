@@ -8,7 +8,7 @@
 
 跑 `npm run check` 与各黑盒套件只需要：
 
-- **Node.js 24+**（`package.json` 的 `engines` 约束；Node 24 以类型擦除直接运行 `.ts`，
+- **Node.js 24.24.0+**（`package.json` 的 `engines` 约束；Node 24 以类型擦除直接运行 `.ts`，
   Gateway 本身无构建步），`npm ci` 装锁定的 `typescript` 与 `serialport`。
 - 控制台静态文件是构建产物：先 `npm run build:web` 生成 `build/console/`，否则三个
   Gateway 的静态文件断言会失败。
@@ -33,12 +33,13 @@
 | `TETHERBENCH_INTEGRATION_PORT` / `_TARGET` | integration | 集成端口（默认 18900）；外部实现启动命令，如 Go/Rust 二进制 |
 | `TETHERBENCH_SOAK=high` | stability | 加深负载档（worker 24→60，轮 5→12） |
 | `TETHERBENCH_CONCURRENCY` | stability、workload | 并发池宽度（默认 32） |
-| `TETHERBENCH_URL` / `_DEVICE_ID` / `_DURATION_MS` | simulator | 探针连的 Gateway、设备 id、有界自停毫秒 |
+| `TETHERBENCH_URL` / `_DEVICE_ID` / `_DURATION_MS` | simulator | 探针连接的 Gateway、设备 id、自停毫秒（0 表示禁用，正值最大为 2,147,483,647） |
 | `TETHERBENCH_C5_CONFIG` | Gateway | C5 设备列表 JSON 路径（默认 `firmware/probe-c5/.local/gateway.json`） |
 | `TETHERBENCH_DEBUG=1` | CLI selftest | 非预期失败时把堆栈打到 stderr |
 | `TETHERBENCH_BENCH_OUT` | bench/compare | 结果 JSON 输出路径（默认 `bench/results/latest.json`，不入库） |
 | `TETHERBENCH_LABEL` | bench/workload | 结果里标识被测实现（compare.mjs 内部自动设置） |
 | `TETHERBENCH_REPEATS` / `_IDLE_SAMPLE_MS` | bench | 重复次数与空闲采样窗，见 [`../adr/0001-gateway-runtime.md`](../adr/0001-gateway-runtime.md) |
+| `TETHERBENCH_STATIC_ROUNDS` / `TETHERBENCH_STATIC_REQUESTS_PER_ASSET` / `TETHERBENCH_STATIC_CONCURRENCY` | `bench/static-assets.mjs` | 缓存与直读的配对负载轮数（默认 6）、每资源请求数（默认 2,000）与并发宽度（默认 32），见 [ADR 0013](../adr/0013-node-static-asset-cache.md) |
 | `TETHERBENCH_ALLOW_REMOTE=1` | CLI | 放行非回环目标（默认拒绝并提示该 API 无认证，见 [`../../SECURITY.md`](../../SECURITY.md)） |
 
 ## 固件构建（Probe C5 / Bridge P4）
@@ -51,6 +52,14 @@
 构建 C5 需要一个支持 `esp32c5` 的 ESP-IDF（P4 需要 `esp32p4`）。`components/soc/esp32c5`
 存在不等于工具链已装好——按 Espressif 官方说明确认目标与对应工具链后再构建，并如实记录
 构建结果；没有受支持的环境就报告未构建，不据主机模拟宣称硬件能力。
+
+C5 还需要先运行 [provision.py](../../firmware/probe-c5/tools/provision.py)，生成本机
+`firmware/probe-c5/.local/device_config.h`。[构建脚本](../../firmware/probe-c5/tools/build.ps1)
+会拒绝缺少该文件的情况。ESP-IDF 构建同时检查
+[board_profile.h](../../firmware/probe-c5/main/board_profile.h) 中的完整静态板级 profile。当前
+`PROBE_BOARD_IDENTIFIED=0`，默认构建会在这一编译门禁停止。已确认的 WT9932C5-TINY
+板型与运行时 F405 SWD 接线尚未补齐全部静态字段，未验证引脚继续保持 `PROBE_PIN_UNSET`。
+当前结果见 [2026-12-14 C5 默认构建与板卡保护记录](../../firmware/probe-c5/docs/validation.md#2026-12-14-c5-默认构建与板卡保护)。
 
 ## 硬件在环记录（历史证据，带日期）
 
@@ -80,3 +89,26 @@ CDC。Windows Hub IOCTL 报告 COM10 实际为 High-Speed（480 Mbit/s），不�
 - Gateway 语言选型仍未锁定：等价实验数据见 [ADR 0001](../adr/0001-gateway-runtime.md)
   与 [`../TASK_BOARD.md`](../TASK_BOARD.md)。只有同负载测量证明存在主机性能瓶颈时才启动
   新的语言对照实验；不预装候选工具链或全局切换环境。
+
+### 本机便携工具链的激活方式
+
+本机可用的便携运行时存放于被 Git 忽略的 `build/toolchains/`。在 PowerShell 中点源
+[`tools/activate-toolchains.ps1`](../../tools/activate-toolchains.ps1)，即可将脚本指定的运行时
+加到当前会话的 `PATH`。脚本在改动会话环境前检查每个可执行文件的版本；工具缺失或版本不符
+时会报错退出。它把 Go、Cargo/Rustup 数据目录、npm 与 Python 缓存定向到工作区 `build/`，不修改
+用户或系统环境变量。脚本优先使用便携 Python 的 `Scripts` 目录。可用 `pip --version` 和
+`python -m pip --version` 比对安装路径。便携环境缺少 `pip.exe` 时，请用 `python -m pip`，
+避免调用系统 Python 的 pip。`rustc` 与 `cargo` 指向工作区固定版本；`rustup.exe` 仍使用用户级
+命令，脚本不安装或更新 Rust toolchain。
+
+脚本将 npm 12.2.3 放在 Node 前面的 `PATH` 中，让嵌套 `npm run` 也解析到该版本。仓库的
+`allowScripts` 只批准锁定版本 `@serialport/bindings-cpp@13.0.0` 的安装脚本。干净安装使用
+`npm ci --strict-allow-scripts`，让任何新增或未批准的依赖安装脚本都以错误结束。升级该依赖时，
+应先复核脚本来源，再同步更新精确版本许可。
+
+此入口依赖本机已有的便携目录，不会下载或安装工具链，也不表示其他克隆具有这些目录。
+固件构建应使用独立的 PowerShell 会话，不要在点源此工作区脚本后再运行 ESP-IDF 的
+`export.ps1`：工作区脚本会把自己的 Python 放到 `PATH` 前部，而 ESP-IDF 在启动时用当前
+`python` 选择 SDK 虚拟环境。请在未激活工作区工具链的新会话中激活 ESP-IDF，或在固件
+`build.ps1` 中显式传入 `-IdfPath`、`-ToolsPath` 和 `-PythonEnv`。网关开发和固件构建需要
+同时进行时，分别使用两个 PowerShell 会话。

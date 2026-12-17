@@ -102,6 +102,14 @@ def ap_network(wifi, local):
 
 
 def provision(local=LOCAL, wifi_path=None, use_ap=False, peer_path=None):
+    device_file = local / "device.json"
+    device = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {"token": secrets.token_hex(32)}
+    if not isinstance(device, dict):
+        raise SystemExit("Device configuration must be a JSON object.")
+    token = device.get("token")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", token):
+        raise SystemExit("Device token must contain exactly 32 bytes as hexadecimal.")
+
     local.mkdir(exist_ok=True)
     source = wifi_path or local / "wifi.json"
     wifi = json.loads(source.read_text(encoding="utf-8-sig")) if source.exists() else {}
@@ -127,8 +135,6 @@ def provision(local=LOCAL, wifi_path=None, use_ap=False, peer_path=None):
     cert = x509.load_pem_x509_certificate((local / "server.crt").read_bytes())
     if cert.public_key().public_numbers() != key.public_key().public_numbers():
         raise SystemExit("server.crt does not match server.key.")
-    device_file = local / "device.json"
-    device = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {"token": secrets.token_hex(32)}
     device["certificate_sha256"] = cert.fingerprint(hashes.SHA256()).hex()
     device["board"] = "esp32c5-n4"
     device_file.write_text(json.dumps(device, indent=2) + "\n", encoding="utf-8")

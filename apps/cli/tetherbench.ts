@@ -2,27 +2,29 @@
 // TetherBench CLI — command-line client for the local TetherBench Gateway
 // simulation/management API (contracts/gateway-conformance.md).
 //
-// Zero npm dependencies; Node >= 18.3 built-ins only. This tool talks to the
+// Zero npm dependencies; Node >= 24.24 built-ins only. This tool talks to the
 // local simulator API over loopback HTTP — it has NO hardware capability: no
 // real probes, no flashing, no SWD/JTAG.
 //
-// Usage: node apps/cli/tetherbench.mjs [global flags] <command> [command flags]
+// Usage: node apps/cli/tetherbench.ts [global flags] <command> [command flags]
 
 import process from 'node:process';
 import {
   CliError, DEFAULT_URL, DEFAULT_TIMEOUT_MS, EXIT_USAGE,
-  resolveBaseUrl, parseTimeoutMs, repoVersion, gatewayRequest, emitJson,
-} from './lib.mjs';
-import { COMMAND_SPECS, commandHelp, parseCommandArgs } from './commands.mjs';
-import { SELFTEST_SPEC, runSelftest } from './selftest.mjs';
+  resolveBaseUrl, parseTimeoutMs, repoVersion, gatewayRequest, emitJson, sanitizeTerminalText,
+} from './lib.ts';
+import type { SelftestContext } from './lib.ts';
+import { COMMAND_SPECS, commandHelp, parseCommandArgs } from './commands.ts';
+import type { CommandSpec } from './commands.ts';
+import { SELFTEST_SPEC, runSelftest } from './selftest.ts';
 
-const SPECS = { ...COMMAND_SPECS, selftest: SELFTEST_SPEC };
-const ALIASES = { ls: 'devices', rm: 'unregister' };
+const SPECS: Record<string, CommandSpec> = { ...COMMAND_SPECS, selftest: SELFTEST_SPEC };
+const ALIASES: Record<string, string> = { ls: 'devices', rm: 'unregister' };
 
 const USAGE = `tetherbench ${repoVersion()} — CLI client for the local TetherBench Gateway simulation API.
 
 Usage: tetherbench [global flags] <command> [command flags]
-       (run as: node apps/cli/tetherbench.mjs ...)
+       (run as: node apps/cli/tetherbench.ts ...)
 
 Commands:
   health                          Gateway state, version, device/session counts
@@ -74,9 +76,11 @@ Examples:
 // rest to the command parser (parseArgs handles both layers). --help/-h only
 // counts as the global help BEFORE the command name; after it, it stays in
 // rest so the command prints its own help.
-function extractGlobals(argv) {
+interface GlobalOptions { json?: boolean; version?: boolean; help?: boolean; url?: string; timeout?: string }
+
+function extractGlobals(argv: string[]): { globals: GlobalOptions; rest: string[] } {
   const rest = [];
-  const globals = {};
+  const globals: GlobalOptions = {};
   let commandSeen = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -95,18 +99,18 @@ function extractGlobals(argv) {
   return { globals, rest };
 }
 
-function requireValue(argv, index, flag) {
+function requireValue(argv: string[], index: number, flag: string): string {
   if (index >= argv.length) throw new CliError(`Missing value for ${flag}.`, EXIT_USAGE);
   return argv[index];
 }
 
 // jsonMode 必须在任何可能抛错的解析之前确定：extractGlobals 的 requireValue
 // 缺值会抛 CliError，若此时 jsonMode 仍为 false，--json 调用者会收到 stderr
-// 散文而非 stdout JSON 文档，违反 lib.mjs 顶部"failures still emit exactly
+// 散文而非 stdout JSON 文档，违反 lib.ts 顶部"failures still emit exactly
 // one JSON document"的承诺。先扫一遍 argv 即可，成本 O(n)。
 let jsonMode = process.argv.slice(2).includes('--json');
 
-async function main() {
+async function main(): Promise<number> {
   const { globals, rest } = extractGlobals(process.argv.slice(2));
   jsonMode = Boolean(globals.json);
 
@@ -160,18 +164,18 @@ async function main() {
   process.once('SIGINT', onSigint);
   process.once('SIGTERM', onSigint);
 
-  const ctx = {
+  const ctx: SelftestContext = {
     baseUrl,
     timeoutMs,
     json: jsonMode,
     signal: controller.signal,
-    send: (method, path, body) => gatewayRequest({ baseUrl, timeoutMs, signal: controller.signal }, method, path, body),
+    send: (method: string, path: string, body?: unknown) => gatewayRequest({ baseUrl, timeoutMs, signal: controller.signal }, method, path, body),
   };
 
   try {
     const { document, exitCode } = commandName === 'selftest'
       ? await runSelftest(ctx)
-      : await spec.run(ctx, parsed);
+      : await spec.run!(ctx, parsed);
     if (ctx.json) emitJson(ctx, document);
     return exitCode ?? 0;
   } finally {
@@ -183,15 +187,21 @@ async function main() {
 // In --json mode failures still emit exactly one JSON document (on stdout);
 // humans get a one-line message on stderr, never a stack trace for expected
 // conditions (TETHERBENCH_DEBUG=1 reveals the stack for unexpected ones).
-function reportFailure(error) {
+function reportFailure(error: unknown): number {
   const expected = error instanceof CliError;
-  const message = expected ? error.message : `unexpected error: ${error?.message ?? error}`;
+  const message = expected
+    ? error.message
+    : `unexpected error: ${error instanceof Error ? error.message : String(error)}`;
   const exitCode = expected ? error.exitCode : 1;
   if (jsonMode) {
     emitJson(null, { error: { message, exitCode, expected } });
   } else {
-    process.stderr.write(`tetherbench: ${message}\n`);
-    if (!expected && process.env.TETHERBENCH_DEBUG === '1') process.stderr.write(`${error?.stack ?? ''}\n`);
+    process.stderr.write(`tetherbench: ${sanitizeTerminalText(message)}\n`);
+    if (!expected && process.env.TETHERBENCH_DEBUG === '1') {
+      const stack = error instanceof Error ? String(error.stack ?? '') : '';
+      const sanitizedStack = stack.split(/\r?\n/).map((line) => sanitizeTerminalText(line)).join('\n');
+      process.stderr.write(`${sanitizedStack}\n`);
+    }
   }
   return exitCode;
 }
@@ -206,8 +216,8 @@ function reportFailure(error) {
 // （UV_HANDLE_CLOSING），此刻强拆事件循环会命中 async.c 的 Assertion failed
 // 并以 127 abort（selftest 实测约 3/5 概率）。宽限期让关闭自然完成，消除竞态；
 // 句柄本就干净时循环会先自然排空，兜底定时器（unref）根本不触发。
-function flush(stream) {
-  return new Promise((resolve) => stream.write('', resolve));
+function flush(stream: NodeJS.WriteStream): Promise<void> {
+  return new Promise((resolve) => stream.write('', () => resolve()));
 }
 
 try {

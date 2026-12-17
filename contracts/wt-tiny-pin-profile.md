@@ -50,13 +50,15 @@ profile 名称：`wt-c5-swd-target-v1`。它用于 C5 直接驱动目标 SWD，�
 
 | 信号 | C5 GPIO / 排针 | 目标端 |
 |---|---:|---|
-| `SWCLK` | GPIO8 / 右8 | SWCLK/TCK |
-| `SWDIO` | GPIO9 / 右7 | SWDIO/TMS |
+| `SWDIO` | GPIO8 / 右8 | SWDIO/TMS |
+| `SWCLK` | GPIO9 / 右7 | SWCLK/TCK |
 | `nRESET` | GPIO10 / 右6 | NRST（可选开漏） |
 | 电平核对 | C5 3V3 / 左9 或左10，仅作测量参考 | 本 profile 未定义独立 VTREF 输入；不连接两板的 3V3 输出 |
 | `GND` | C5 GND / 左12 或右15 | GND |
 
-C5 的 3V3 不是目标 MCU 供电承诺；目标板必须有自己的受控电源。两板分别供电、只共地，用仪表分别测量各自 3V3/目标 I/O 电源相对 GND 的电压；不要用导线把两个稳压输出连起来，也不要把目标 VTREF 当作本 profile 已支持的电压检测或电平转换输入。未核对目标的 3.3 V I/O 兼容性前停止接入。SWD 频率先从 1 MHz 开始，确认波形和复位极性后再提高。不要把 P4 的 SPI 线同时接到这组三线，避免两个物理驱动源争用。人工接入与分阶段验收见[目标板接入指南](../docs/development/target-hardware-acceptance.md)。
+C5 GPIO8→F405 PA13/SWDIO、GPIO9→PA14/SWCLK 的接线已通过实体只读 SWD/DAP 验收，软件配置 `[SWCLK,SWDIO]=[9,8]` 并读回一致；记录见 [C5 验收日志](../firmware/probe-c5/docs/validation.md#2026-12-01-stm32f405-只读-swd-验收)。验收未测量引脚波形或实际 SWD 时钟，也未验证 NRST、电源控制、JTAG 或目标 UART。GPIO10 仍是未验证的可选建议，不能作为已支持的复位功能使用。
+
+C5 的 3V3 不是目标 MCU 供电承诺；目标板必须有自己的受控电源。两板分别供电、只共地，用仪表分别测量各自 3V3/目标 I/O 电源相对 GND 的电压；不要用导线把两个稳压输出连起来，也不要把目标 VTREF 当作本 profile 已支持的电压检测或电平转换输入。未核对目标的 3.3 V I/O 兼容性前停止接入。不要把 P4 的 SPI 线同时接到这组三线，避免两个物理驱动源争用。人工接入与分阶段验收见[目标板接入指南](../docs/development/target-hardware-acceptance.md)。
 
 ## 备用 UART profile
 

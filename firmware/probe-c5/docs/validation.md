@@ -373,3 +373,75 @@ attempt11 的硬件过程完成且两台生产固件恢复通过，但原运行�
 第 351–355 行记录的是较早阶段的失败状态，后续实测已补齐非默认参数。默认 `0x00` 随全量 DAP 验收通过；`0x04` 在 `swd-config-variants-attempt4-ap.log` 中收到成功响应，随后普通 DAP Transfer 仍读到 F405 DP IDCODE `0x2ba01477`。该次入口后来在独立的 WCR 写入步骤失败，因此整次入口仍保留失败状态，不将其计作整套测试通过。
 
 `swd-backend-attempt11-verified.json` 基于 attempt11 保存的实机报文核验了 2、3、4 周期 turnaround 与 DataPhase 关闭/开启的六种组合，并确认每组 WCR 恢复为默认值。连同默认 `0x00` 和前述 `0x04`，8 个有效 `SWD_Configure` 参数均有 F405 实测覆盖。attempt11 原运行器的失败仍按第 367 行记录；独立离线重核通过，未把原运行器失败改写为成功。
+
+## 2026-12-14 C5 默认构建与板卡保护
+
+使用 ESP-IDF 6.1.1 在隔离构建目录执行完整构建。首次构建发现 `main/CMakeLists.txt` 未编译 `board_profile.c`，因此在完整静态 profile 未配置的情况下仍生成了应用镜像。该镜像已删除且未烧录。现已把 `board_profile.c` 加入主组件源文件，并移除没有连接到编译保护宏的 Kconfig 开关；新增主机回归确认默认构建入口包含板级保护，并验证未完成 profile 会触发编译错误。WT9932C5-TINY 板型与 GPIO8/9 的 F405 SWD/DAP 路径已确认，但完整静态 profile 中未验证的 UART、NRST、JTAG 和电源控制字段仍保持未配置。
+
+修正后的默认构建在 `board_profile.h` 的 `board profile not configured` 编译错误处停止，没有生成可用的 C5 应用镜像。ESP-IDF 配套 RISC-V 编译器对当前 `board_profile.c` 的定向构建也在同一门禁处停止。COM7/COM8 各被动读取 5 秒，DTR/RTS 关闭、未发送数据，均未收到串口输出；C5 UDP discovery 返回零设备。未设置或猜测 GPIO，没有烧录或执行目标操作。`python firmware/probe-c5/tools/test_core.py` 的 Python 回归通过 **70/70**，包括主套件 54 项、pyOCD 传输 7 项和只读 SWD 工具 9 项；7 个主机 C 自检通过。该结果验证了默认构建门禁，不代表 C5 固件镜像或硬件验收通过。
+
+同一轮修正了 ESP-IDF 组件边界：`probe_io_dap.h` 现在通过 `probe_io` 的 include 接口供 `probe_dap` 使用，后者把仅供实现使用的依赖声明为私有依赖。重配后不再出现 TetherBench 组件引用 `probe_io/private` 的告警；ESP-IDF 自身组件仍有上游依赖告警。
+
+## 2026-12-16 单从机 C5 USB Serial/JTAG 直接调试
+
+本轮按用户要求直接操作唯一连接的从机，不依赖主机 C5 或 P4。当前 COM8 的 USB 序列号为 `CC:68:C7:2D:AA:B4`，串口与 JTAG 设备状态均为 OK；esptool 5.6.0 识别为 ESP32-C5HF4 revision 1.2、4 MiB XMC，基准 MAC 为 `cc:68:c7:2d:aa:b4`。芯片身份读取成功，但第一次命令的 watchdog-reset 在 USB 重枚举时触发串口配置错误，命令退出 1；该次整体操作不计作通过。
+
+本机 OpenOCD `v0.12.0-esp32-20260831` 通过 `board/esp32c5-builtin.cfg` 识别 USB JTAG、TAP ID `0x00017c25` 和 32 位 RISC-V 核。默认 GDB 连接因内存保护触发复位，并在尚未运行应用时读到无效描述；该失败记录保留。改用 OpenOCD 已有的 `ESP_FLASH_SIZE=0` 关闭 Flash 驱动、`ESP_RTOS=none` 关闭任务解析后，GDB 17.1 成功读取运行中的应用内存。最终步骤未执行 `load`、Flash 擦写或软件断点。
+
+运行中的 256 B `esp_app_desc` 为 `tetherbench_probe_c5`、`0.0.1-alpha`、ESP-IDF `v6.1.1`；其中完整 ELF SHA-256 为 `76b5a2405d5bed0c5744083e18110a9f1b2c14292296b0accb34f5c8878693df`，与忽略目录中的正式 STA v6 清单及 `sta-production-v6.elf` 实际哈希一致。GDB 能读取 PC/SP/RA，调用栈包含 `esp_cpu_wait_for_intr`、`esp_vApplicationIdleHook`、`prvIdleTask` 和 `vPortTaskWrapper`。硬件断点命中 `esp_cpu_wait_for_intr` 的 `0x4080a05c`；单指令步进后 PC 为 `0x4080a05e`，随后删除断点并 detach，最终 GDB 退出 0。初始化时出现一次 program-buffer 读警告，后续应用描述、寄存器、回溯和断点操作成功，未据此宣称全部内存访问路径通过。
+
+复用时先把 OpenOCD 和 GDB 所在目录加入当前终端 PATH，并把 `$staElf` 设为与运行镜像匹配的本地 ELF 路径；先重新确认 USB 序列号。第一个终端运行：
+
+```powershell
+openocd -c 'set ESP_FLASH_SIZE 0' -c 'set ESP_RTOS none' `
+  -f board/esp32c5-builtin.cfg -c 'adapter serial CC:68:C7:2D:AA:B4' `
+  -c 'bindto 127.0.0.1' -c 'gdb port 3333' `
+  -c 'tcl port disabled' -c 'telnet port disabled'
+```
+
+第二个终端运行下列命令连接；可使用 `bt`、`info registers`、`hbreak esp_cpu_wait_for_intr`、`continue`、`stepi` 和 `detach`。`ESP_FLASH_SIZE=0` 用于本次不刷写的运行态调试，不启用 Flash 下载。
+
+```powershell
+riscv32-esp-elf-gdb --nx $staElf `
+  -ex 'set trust-readonly-sections off' `
+  -ex 'target extended-remote 127.0.0.1:3333'
+```
+
+最终执行 OpenOCD `reset run` 和 `shutdown` 退出 0。串口采集复用了既有生产 HIL 的重连方式，避免 USB 重枚举使采集中止；完整采集 **45.006 秒、1814 B**，退出 0。新日志确认 `mode : sta (cc:68:c7:2d:aa:b4)`、HTTPS 443、TLS RPC 与 UDP discovery 服务启动、目标引脚未分配，且 `app_main()` 正常返回；本段未观察到 panic。调试服务已退出。原始证据保存在忽略目录 `build/`：`hardware-com8-20261216-gdb-final.log`、`hardware-com8-20261216-openocd-no-flash.log`、`hardware-com8-20261216-app-desc.bin`、`hardware-com8-20261216-final-reset.log`、`hardware-com8-20261216-capture-startup.log`，首次失败及空采集记录继续保留。
+
+本轮验证的是从机 C5 自身的直接调试。没有更改 Wi-Fi、分配 GPIO、烧录或擦除 Flash，也没有发送外部目标请求。当前生产固件没有 COM 串口 RPC；从机的目标 DAP、租约和引脚配置通过认证 TLS 提供。因此本次不代表 STA 联网、实际 TLS RPC、经单从机调试外部 F405、目标总线或当前源码镜像构建已验收。
+
+## 2026-12-16 单 STA 连接本机热点实测
+
+本轮继续使用唯一连接的 COM8 从机 C5，尝试通过电脑热点建立认证 TLS 路径，不依赖主机 C5 或 P4。复用 WinRT 热点配置接口，将临时热点的 SSID 和密码设为 `work-sta` 正式 v6 镜像编译时使用的配网值。设备保留原正式镜像，测试过程中执行一次 C5 重启，没有烧录、擦除 Flash、分配目标 GPIO 或发送外部目标操作。
+
+| 热点与采集 | 实际记录 | 结论 |
+|---|---|---|
+| Auto，55 秒、3079 B，采集退出 0 | C5 在 5 GHz 信道 40、BW20 完成初始关联，日志为 `11an`、`he:0`；随后明确输出 `Access point did not negotiate Wi-Fi 6; connection rejected`，并以 reason 8 断开 | 本次热点连接未协商 HE20，固件按现有要求拒绝连接 |
+| 2.4 GHz，65 秒、198 B，采集退出 0 | 仅有残缺 VHT 行和 reason 201 重试记录 | 未取得完整关联与协商证据，不据此判定协商通过或失败 |
+| 2.4 GHz，重启后采集 45.0042036 秒、4019 B，采集退出 0 | C5 在信道 11、BW20 初始关联，日志为 `11bgn`、`he:0`；随后明确拒绝未协商 Wi-Fi 6 的连接，并以 reason 8 断开 | 本次 2.4 GHz 热点同样未协商 HE20 |
+
+三份串口记录均未出现 `PHY_HE20` 或 `he:1`；对应 UDP discovery 结果均为 `[]`。Windows 虚拟热点适配器事件中的 `802.11ax` 记录不能替代 C5 自身的 HE 协商结果。由于 C5 没有建立满足固件要求的 HE20/IPv4 链路，本轮没有执行实际 TLS RPC、租约、DAP INFO、pyOCD、外部目标或 OTA 验收。
+
+最终使用 Windows PowerShell 5.1 执行只读网络复核，退出 0。`network-verified.json` 确认原物理 WLAN 的配置文件、IPv4 地址和默认路由均未变，上游连通性为 `InternetAccess`，原网关可达。采集区间的物理 WLAN 连接事件为 0，热点虚拟适配器事件为 6；这些快照与事件记录未显示物理 WLAN 断开，但没有连续测量每个时刻的网络可用性。恢复检查在内存中精确比较原热点 SSID、密码、频段和开关状态，结果 `hotspotRestored=true`，最终热点为 Off、Auto；凭据未写入公开结果。
+
+原始证据保存在忽略目录 `build/`，文件均以 `hotspot-c5-20261216-` 为前缀：`auto-serial.log`、`24ghz-serial.log`、`24ghz-restart.log`、`auto-discovery.json`、`24ghz-discovery.json`、`24ghz-restart-discovery.json`、`auto-state.json`、`24ghz-state.json`、`restore-state.json`、`network-before.json`、`network-during.json`、`network-after.json`、`wlan-events.json`、`wlan-events-final.json` 和 `network-verified.json`。`verify.py` 从日志和网络快照重新断言两频段 HE20 拒绝、发现为空、物理 WLAN 不变及恢复结果，并确认 COM8 可独占打开再关闭；退出 0，带证据哈希的 `result.json` 明确标为 `blocked`，不把证据自检通过写成无线业务通过。本轮没有修改生产源码，Node **647/647** 沿用前次已完成的软件验证，本次没有重复运行。
+
+## 2026-12-17 双 C5 主机接入复核（无线链路通过，应用层验收未完成）
+
+Windows 当前枚举到 COM7 `USB-Enhanced-SERIAL CH343` 和 COM8 `Espressif USB serial/JTAG`。esptool **5.6.0** 通过 COM7 的常规复位流程识别出 ESP32-C5HF4 v1.0、4 MiB XMC，基准 MAC 为 `d0:cf:13:e7:8a:98`，随后通过 RTS 硬复位设备；未读写或擦除 Flash。
+
+使用 `python firmware/probe-c5/tools/hil_two_c5.py --ap-port COM7 --sta-port COM8 --seconds 60` 被动同步采集两次，串口读取时 DTR/RTS 均关闭。两次都因缺少 AP 的 802.11ax/20 MHz 关联记录而失败，四份串口日志全为 **0 B**：`build/c5-link-20261217/two-c5-20261217T063120.672522Z-ap.log`、`build/c5-link-20261217/two-c5-20261217T063120.672522Z-sta.log`、`build/c5-link-after-host-reset-20261217/two-c5-20261217T064022.148812Z-ap.log` 和 `build/c5-link-after-host-reset-20261217/two-c5-20261217T064022.148812Z-sta.log`。这两次空日志不能说明射频链路失败或通过。
+
+之后分别执行单端采集：COM8 使用 `python firmware/probe-c5/tools/serial_log.py --port COM8 --seconds 60 --output build/c5-link-triggered-20261217/sta.log`，记录 **0 B**；随后 COM7 使用 `python firmware/probe-c5/tools/serial_log.py --port COM7 --seconds 60 --reset --output build/c5-link-triggered-20261217/ap.log`，记录 **8,989 B**。两次采集没有重叠：COM8 日志于 14:57:03 关闭，COM7 日志于 14:59:35 关闭，因此不能把它们作为配对采集结果。COM7 日志确认运行镜像为 `tetherbench_probe_c5` **0.0.1-alpha**、ESP-IDF **v6.1.1**，并记录 AP 地址 `192.168.4.1`。AP 观察到 MAC `cc:68:c7:2d:aa:b4` 的 STA 以 `11ax`、`he:1`、`CBW20` 加入；第一次 join 后出现一次 leave reason 49，随后第二次 join，DHCP 分配 `192.168.4.2`。第二次 join 后直到 60 秒 AP 日志结束没有再记录 leave。该结果是 AP 侧 HE20/20 MHz 关联与 DHCP 租约证据；COM8 的 0 B 日志发生在 AP 复位之前，不能证明 STA 在 AP 关联期间的状态。
+
+最终使用以下两个 `serial_log.py` 命令同步采集 60 秒：
+
+```powershell
+python firmware/probe-c5/tools/serial_log.py --port COM7 --seconds 60 --reset --output build/c5-link-synchronized-20261217/ap.log
+python firmware/probe-c5/tools/serial_log.py --port COM8 --seconds 60 --output build/c5-link-synchronized-20261217/sta.log
+```
+
+COM7/AP 使用 RTS 复位；COM8/STA 被动采集。两份文件时间均为本地 **15:05:58–15:06:58**，确认采集窗口重叠；本次没有 Flash 读写/擦除，也没有目标 GPIO 或 SWD 操作。`python firmware/probe-c5/tools/verify_two_c5_link.py --ap-log build/c5-link-synchronized-20261217/ap.log --sta-log build/c5-link-synchronized-20261217/sta.log` 退出 0，报告 `passed`：STA MAC `cc:68:c7:2d:aa:b4`、IP `192.168.4.2`、信道 6、20 MHz、HE20，且就绪后无断连。AP 日志记录启动地址 `192.168.4.1` 和 STA 的 `ax, 20` join；STA 日志记录连接到 `TetherBench-C5-912D58`、信道 6/BW20 及 `PHY=HE20`。STA 在 ready 前有一次 `Disconnected (reason=201)` 并重试；验证器确认从 HE20 就绪后到采集结束没有再次断连。该结果仅通过两台 C5 之间的 AP/STA Wi-Fi 链路检查。
+
+电脑 WLAN 地址为 `192.168.31.155/24`；向对应广播地址 `192.168.31.255` 发送 C5 UDP discovery 返回 `[]`。这只能说明当前电脑网络未发现 C5，不能据此称设备离线。未取得电脑可达的 C5 地址，因此本轮没有运行设备 INFO、TLS RPC、租约、Gateway 会话或 DAP/目标操作。C5 主机回归 `python firmware/probe-c5/tools/test_core.py` 通过 **54/54**。旧的 Windows 热点 `he:0` 记录继续作为历史受阻结果保留；本轮通过的 AP/STA 链路不替代电脑到设备的应用层验收。

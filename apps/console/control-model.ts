@@ -2,6 +2,8 @@ export const VIEWS = Object.freeze({ overview: '概览', pins: '引脚配置', t
 export type DeviceView = keyof typeof VIEWS;
 export type ProtocolId = 1 | 2 | 3 | 4;
 
+export function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+
 export const PROTOCOLS = Object.freeze({
   1: { name: 'SWD', roles: ['SWCLK', 'SWDIO', 'nRESET（可选）'], minimum: 2, maximum: 4000000, hz: 1000000 },
   2: { name: 'UART', roles: ['TX', 'RX', 'RTS（可选）', 'CTS（可选）'], minimum: 2, maximum: 5000000, hz: 115200 },
@@ -27,7 +29,7 @@ export function parseRoute(hash: string): Route {
 
 export function hexText(value: FormDataEntryValue | string | null, maximum = 1024): string {
   if (typeof value !== 'string' || value.length > maximum * 4) throw new Error('输入超过事务长度限制。');
-  const text = [...value].filter((character) => character.charCodeAt(0) > 32).join('');
+  const text = value.replace(/[\x00-\x20]/g, '');
   if (text.length > maximum * 2 || !/^(?:[0-9a-fA-F]{2})*$/.test(text)) throw new Error('请输入完整的十六进制字节，可使用空格分隔。');
   return text.toLowerCase();
 }

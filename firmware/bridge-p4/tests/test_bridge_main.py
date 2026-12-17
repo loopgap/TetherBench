@@ -15,11 +15,13 @@ class BridgeMainTests(unittest.TestCase):
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+static unsigned error_log_calls, tinyusb_init_calls;
 #include "main.c"
 
 struct mock_queue { unsigned count, item_size; uint8_t data[4][1200]; };
 static struct mock_queue queues[2];
-static unsigned queue_count, ticks, wait_calls, transfer_calls, request_transfers;
+static unsigned queue_count, queue_create_calls, queue_deletes, fail_queue_at;
+static unsigned ticks, wait_calls, transfer_calls, request_transfers;
 static unsigned requested_timeout[3], wait_delays[3], respond_on = 2;
 static unsigned online_checks;
 static bool first_wait_fails, transfer_fails, change_epoch_on_wait;
@@ -32,11 +34,14 @@ static size_t output_size;
 static struct tb_link_frame expected;
 
 QueueHandle_t xQueueCreate(unsigned count, unsigned item_size) {
-    assert(count == 4 && queue_count < 2 && item_size <= 1200);
+    assert(count == 4 && item_size <= 1200);
+    if (++queue_create_calls == fail_queue_at) return NULL;
+    assert(queue_count < 2);
     struct mock_queue *queue = &queues[queue_count++];
     queue->item_size = item_size;
     return queue;
 }
+void vQueueDelete(QueueHandle_t handle) { assert(handle); ++queue_deletes; }
 int xQueueSend(QueueHandle_t handle, const void *item, unsigned timeout) {
     struct mock_queue *queue = handle;
     assert(timeout == 0);
@@ -56,8 +61,8 @@ int xQueueReceive(QueueHandle_t handle, void *item, unsigned timeout) {
 int xQueueReset(QueueHandle_t handle) { ((struct mock_queue *)handle)->count = 0; return pdTRUE; }
 unsigned xTaskGetTickCount(void) { return ticks; }
 void vTaskDelay(unsigned delay) { ticks += delay; }
-int tinyusb_driver_install(const tinyusb_config_t *config) { (void)config; return ESP_OK; }
-int tinyusb_cdcacm_init(const tinyusb_config_cdcacm_t *config) { (void)config; return ESP_OK; }
+int tinyusb_driver_install(const tinyusb_config_t *config) { (void)config; ++tinyusb_init_calls; return ESP_OK; }
+int tinyusb_cdcacm_init(const tinyusb_config_cdcacm_t *config) { (void)config; ++tinyusb_init_calls; return ESP_OK; }
 bool tinyusb_cdcacm_initialized(int itf) { assert(itf == 0); return true; }
 int tinyusb_cdcacm_read(int itf, uint8_t *data, size_t size, size_t *received) {
     (void)itf; (void)data; (void)size; *received = 0; return ESP_OK;
@@ -120,6 +125,19 @@ static struct tb_link_frame response(void) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (!strcmp(argv[1], "first-queue-allocation-failure")) {
+        fail_queue_at = 1;
+        app_main();
+        assert(!request_queue && !error_queue && queue_count == 0 && queue_deletes == 0);
+        assert(error_log_calls == 1 && tinyusb_init_calls == 0);
+        return 0;
+    } else if (!strcmp(argv[1], "queue-allocation-failure")) {
+        fail_queue_at = 2;
+        app_main();
+        assert(!request_queue && !error_queue && queue_count == 1 && queue_deletes == 1);
+        assert(error_log_calls == 1 && tinyusb_init_calls == 0);
+        return 0;
+    }
     request_queue = xQueueCreate(4, sizeof(struct queued_request));
     error_queue = xQueueCreate(4, sizeof(struct queued_error));
     atomic_store(&connection_epoch, 1); active_epoch = 1;
@@ -254,8 +272,13 @@ int main(int argc, char **argv) {
 #pragma once
 #include <stdarg.h>
 static inline void mock_log(const char *tag, const char *format, ...) { (void)tag; (void)format; }
+static inline void mock_error_log(const char *tag, const char *format, ...) {
+    (void)tag;
+    if (!strcmp(format, "Failed to allocate CDC request queues")) ++error_log_calls;
+}
 #define ESP_LOGW mock_log
 #define ESP_LOGI mock_log
+#define ESP_LOGE mock_error_log
 #define ESP_ERROR_CHECK(value) assert((value) == 0)
 ''',
             "freertos/FreeRTOS.h": r'''
@@ -269,6 +292,7 @@ typedef unsigned TickType_t;
 #pragma once
 typedef void *QueueHandle_t;
 QueueHandle_t xQueueCreate(unsigned, unsigned);
+void vQueueDelete(QueueHandle_t);
 int xQueueSend(QueueHandle_t, const void *, unsigned);
 int xQueueReceive(QueueHandle_t, void *, unsigned);
 int xQueueReset(QueueHandle_t);
@@ -309,6 +333,7 @@ int tinyusb_cdcacm_read(int, uint8_t *, size_t, size_t *);
         scenarios = [
             "first-wait", "offline", "poll", "last-poll", "deadline", "ready-at-deadline", "poll-ready-at-deadline",
             "queue-deadline", "queue-budget", "queue-budget-wrap",
+            "first-queue-allocation-failure", "queue-allocation-failure",
             "transfer-failure", "connection-during-wait",
             "partial-output", "blocked-output", "reconnect", "full-queue", "response-as-request",
         ]

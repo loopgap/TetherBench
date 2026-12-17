@@ -46,6 +46,20 @@ static struct queued_request active_request;
 static struct tb_link_frame link_received;
 static uint8_t link_tx[TB_LINK_FRAME_BYTES], link_rx[TB_LINK_FRAME_BYTES];
 
+static bool create_queues(void)
+{
+    request_queue = xQueueCreate(REQUEST_QUEUE_DEPTH, sizeof(struct queued_request));
+    if (!request_queue)
+        return false;
+    error_queue = xQueueCreate(REQUEST_QUEUE_DEPTH, sizeof(struct queued_error));
+    if (!error_queue) {
+        vQueueDelete(request_queue);
+        request_queue = NULL;
+        return false;
+    }
+    return true;
+}
+
 static bool connection_current(void)
 {
     return active_epoch == atomic_load(&connection_epoch) && !atomic_load(&cdc_tx_fault);
@@ -264,9 +278,10 @@ static void process_link(const struct tb_link_frame *request, TickType_t queued_
 
 void app_main(void)
 {
-    request_queue = xQueueCreate(REQUEST_QUEUE_DEPTH, sizeof(struct queued_request));
-    error_queue = xQueueCreate(REQUEST_QUEUE_DEPTH, sizeof(struct queued_error));
-    if (!request_queue || !error_queue) return;
+    if (!create_queues()) {
+        ESP_LOGE(TAG, "Failed to allocate CDC request queues");
+        return;
+    }
 
     tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
     tusb_cfg.port = TINYUSB_PORT_HIGH_SPEED_0;

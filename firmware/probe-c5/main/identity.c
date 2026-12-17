@@ -1,6 +1,6 @@
 /*
- * Identity reporting implementation. Values are derived from the board
- * profile so an unidentified board can never present itself as a real one.
+ * Identity reporting implementation. Board identity is reported only with a
+ * complete static profile. Runtime PINS validation is a separate mechanism.
  */
 #include "identity.h"
 

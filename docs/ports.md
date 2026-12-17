@@ -10,7 +10,7 @@
 
 | 端口 | 用途 | 来源 |
 |---|---|---|
-| 4173 | Node 参考 Gateway 默认端口 | `apps/gateway/server.ts`、`apps/cli/lib.mjs`、`apps/simulator/probe.ts` 默认值 |
+| 4173 | Node 参考 Gateway 默认端口 | `apps/gateway/server.ts`、`apps/cli/lib.ts`、`apps/simulator/probe.ts` 默认值 |
 | 4174 | Rust Gateway（CI 作业） | `gateway-rs/src/main.rs`、`.github/workflows/ci.yml` |
 | 4175 | Go Gateway（CI 作业） | `gateway-go/main.go`、`.github/workflows/ci.yml` |
 | 4310 | 端到端集成套件（CI 作业） | `.github/workflows/ci.yml` |
@@ -47,5 +47,7 @@ CI 用固定端口，因为每个作业是独立 runner，不存在竞争。Wind
 4. **Windows 信号语义**：`child.kill('SIGTERM')` 在 Windows 上是 `TerminateProcess`，
    目标进程的 SIGTERM handler **不会运行**。验证优雅关闭必须用 Linux CI，或用
    进程内调用 `server.close()`，或让被测程序用自己的 `--duration` 退出路径。
+   `.github/scripts/run-conformance.sh` 在 Linux 检查 SIGTERM 后的零退出码；在 Windows
+   只等待并确认被测进程退出，因为该平台的终止方式不验证 Gateway 的关闭处理程序。
 5. 排查端口占用：`netstat -ano | grep :<port>` 取 PID，`tasklist //FI "PID eq <pid>"`
    确认是谁的进程，再决定是否终止——**不要杀掉不属于自己任务的进程**。
