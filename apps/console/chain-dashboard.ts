@@ -30,10 +30,10 @@ export interface ChainDashboardState {
   gatewayOnline?: boolean | null;
 }
 
-const escape = (value: unknown): string => String(value ?? '—').replace(/[&<>"']/g,
+export const escape = (value: unknown): string => String(value ?? '—').replace(/[&<>"']/g,
   (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character] ?? character);
 const badge = (text: string, online = false): string => `<span class="badge${online ? ' online' : ''}">${escape(text)}</span>`;
-const facts = (rows: ReadonlyArray<readonly [string, unknown]>): string => '<dl class="facts">'
+export const facts = (rows: ReadonlyArray<readonly [string, unknown]>): string => '<dl class="facts">'
   + rows.map(([label, value]) => `<dt>${escape(label)}</dt><dd>${escape(value)}</dd>`).join('') + '</dl>';
 const routes: Record<Transport, string> = {
   wifi: 'Gateway 直连 C5 Wi-Fi',

@@ -14,7 +14,7 @@ const enabled = process.env.TETHERBENCH_INTEGRATION === '1';
 const externalTarget = process.env.TETHERBENCH_INTEGRATION_TARGET;
 const PORT = Number(process.env.TETHERBENCH_INTEGRATION_PORT ?? 18900);
 const URL_BASE = `http://127.0.0.1:${PORT}`;
-const CLI = ['apps/cli/tetherbench.mjs', '--url', URL_BASE, '--timeout', '8000'];
+const CLI = ['apps/cli/tetherbench.ts', '--url', URL_BASE, '--timeout', '8000'];
 
 function run(command, args, options = {}) {
   return new Promise((resolve) => {

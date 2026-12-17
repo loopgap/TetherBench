@@ -12,6 +12,9 @@ export interface DapTcpServer {
 }
 
 interface UsbUartConfiguration { count: number; hz: number; pins: number[] }
+const DAP_HEADER_BYTES = 8;
+const MAX_DAP_PACKET_BYTES = 1024;
+const MAX_DAP_BUFFERED_BYTES = 16 * (DAP_HEADER_BYTES + MAX_DAP_PACKET_BYTES);
 const UsbModel = C5UsbModel as unknown as new (kind: string, identity: string, command: (op: number, payload: Buffer) => Promise<Buffer>, uart: UsbUartConfiguration | null) => unknown;
 const listenUsbIp = startUsbIp as unknown as (modelFactory: () => unknown, identity: string, kind: string) => Promise<DapTcpServer>;
 
@@ -21,22 +24,28 @@ export function startDapTcp(command: (payload: Buffer) => Promise<Buffer>): Prom
   const server = createServer((socket: Socket) => {
     if (client || stopped) { socket.destroy(); return; }
     client = socket; sockets.add(socket); socket.setNoDelay(true);
-    let buffered = Buffer.alloc(0), processing = false;
+    let input: Buffer | null = null;
+    let readOffset = 0, writeOffset = 0, processing = false;
     socket.on('error', () => {});
-    socket.on('close', () => { sockets.delete(socket); if (client === socket) client = null; });
+    socket.on('close', () => { input = null; sockets.delete(socket); if (client === socket) client = null; });
     socket.on('timeout', () => socket.destroy());
     async function pump() {
-      if (processing || socket.destroyed) return; processing = true;
+      const buffer = input;
+      if (processing || socket.destroyed || !buffer) return; processing = true;
       try {
-        while (buffered.length >= 8) {
-          const count = buffered.readUInt16LE(4);
-          if (buffered.readUInt32LE() !== 0x00504144 || buffered[6] !== 1 || buffered[7] !== 0 || count < 1 || count > 1024) throw new Error('Invalid OpenOCD TCP frame.');
-          if (buffered.length < 8 + count) break;
-          const request = Buffer.from(buffered.subarray(8, 8 + count)); buffered = buffered.subarray(8 + count);
+        while (writeOffset - readOffset >= DAP_HEADER_BYTES) {
+          const count = buffer.readUInt16LE(readOffset + 4);
+          if (buffer.readUInt32LE(readOffset) !== 0x00504144 || buffer[readOffset + 6] !== 1 || buffer[readOffset + 7] !== 0 || count < 1 || count > MAX_DAP_PACKET_BYTES) throw new Error('Invalid OpenOCD TCP frame.');
+          const frameBytes = DAP_HEADER_BYTES + count;
+          if (writeOffset - readOffset < frameBytes) break;
+          const payloadStart = readOffset + DAP_HEADER_BYTES;
+          const request = Buffer.from(buffer.subarray(payloadStart, payloadStart + count));
+          readOffset += frameBytes;
+          if (readOffset === writeOffset) readOffset = writeOffset = 0;
           const response = await command(request);
-          if (!Buffer.isBuffer(response) || response.length > 1024 || !response.length) throw new Error('Invalid CMSIS-DAP response.');
+          if (!Buffer.isBuffer(response) || response.length > MAX_DAP_PACKET_BYTES || !response.length) throw new Error('Invalid CMSIS-DAP response.');
           if (socket.destroyed || stopped) return;
-          const header = Buffer.alloc(8); header.writeUInt32LE(0x00504144); header.writeUInt16LE(response.length, 4); header[6] = 2;
+          const header = Buffer.alloc(DAP_HEADER_BYTES); header.writeUInt32LE(0x00504144); header.writeUInt16LE(response.length, 4); header[6] = 2;
           if (!socket.write(Buffer.concat([header, response]))) {
             socket.setTimeout(10000);
             await new Promise<void>((resolve, reject) => {
@@ -52,7 +61,7 @@ export function startDapTcp(command: (payload: Buffer) => Promise<Buffer>): Prom
             if (socket.destroyed || stopped) return;
           }
         }
-        socket.setTimeout(buffered.length ? 10000 : 0);
+        socket.setTimeout(writeOffset > readOffset ? 10000 : 0);
       } catch { socket.destroy(); }
       finally { processing = false; }
     }
@@ -60,8 +69,17 @@ export function startDapTcp(command: (payload: Buffer) => Promise<Buffer>): Prom
     socket.on('readable', () => {
       const chunk: Buffer | null = socket.read();
       if (!chunk) return;
-      if (buffered.length + chunk.length > 16 * 1032) { socket.destroy(); return; }
-      buffered = Buffer.concat([buffered, chunk]); pump();
+      const bufferedBytes = writeOffset - readOffset;
+      if (bufferedBytes + chunk.length > MAX_DAP_BUFFERED_BYTES) { socket.destroy(); return; }
+      input ??= Buffer.allocUnsafe(MAX_DAP_BUFFERED_BYTES);
+      if (writeOffset + chunk.length > input.length) {
+        input.copy(input, 0, readOffset, writeOffset);
+        writeOffset = bufferedBytes;
+        readOffset = 0;
+      }
+      chunk.copy(input, writeOffset);
+      writeOffset += chunk.length;
+      pump();
     });
   });
   return new Promise<DapTcpServer>((resolve, reject) => {
@@ -112,8 +130,9 @@ export class C5Adapters {
         let uart: UsbUartConfiguration | null = null;
         if (type === 'usb-uart') {
           const data = transport
-            ? await transport(OP.CONFIG, Buffer.alloc(0), 0n)
-            : await this.registry.client(record).rpc(OP.CONFIG, Buffer.alloc(0), 0n);
+            ? await transport(OP.CONFIG, Buffer.alloc(0), 0n, entry.controller.signal)
+            : await this.registry.client(record).rpc(OP.CONFIG, Buffer.alloc(0), 0n, entry.controller.signal);
+          if (entry.controller.signal.aborted) throw entry.controller.signal.reason;
           if (data.length !== 48 || !data[13]) throw new ControlError(409, 'uart_unconfigured', 'Configure UART pins before starting CDC ACM.');
           uart = { count: data[13], hz: data.readUInt32LE(16), pins: [0,1,2,3].map((index) => data.readInt8(20 + index)) };
         }
@@ -127,7 +146,7 @@ export class C5Adapters {
       const configuration = type === 'openocd' ? ['adapter driver cmsis-dap', 'cmsis-dap backend tcp', 'cmsis-dap tcp host 127.0.0.1', 'cmsis-dap tcp port ' + server.port, 'cmsis-dap tcp min_timeout 150', 'transport select swd', 'adapter speed 1000', '', 'pyOCD 0.46.1:', 'python firmware/probe-c5/tools/pyocd_probe.py --endpoint ' + id + '=' + server.port + ' -- list'].join(String.fromCharCode(10))
         : 'USB/IP 127.0.0.1:' + server.port + ', busid 1-1' + String.fromCharCode(10) + '需要安装支持指定端口的 USB/IP 客户端驱动。仅本机访问；挂载与系统枚举仍需验证。';
       return { ...this.list(id)[0], configuration };
-    }); } catch (error) {
+    }, { signal: entry.controller.signal }); } catch (error) {
       if (this.entries.get(id) === entry) this.stop(id);
       throw error;
     }

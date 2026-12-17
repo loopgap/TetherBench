@@ -190,6 +190,76 @@ test('DAP TCP listener shutdown discards buffered commands after an in-flight re
   } finally { release(); socket.destroy(); adapter.close(); }
 });
 
+test('DAP TCP preserves a full bounded input queue across fragmented reads during an in-flight request', { timeout: 10000 }, async (t) => {
+  const queued = Array.from({ length: 16 }, (_, index) => Buffer.alloc(1024, index + 1));
+  const queuedWire = Buffer.concat(queued.map((payload) => frame(payload)));
+  const seen: Buffer[] = [];
+  let entered!: () => void, release!: () => void, queueRead!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const fullQueueRead = new Promise<void>((resolve) => { queueRead = resolve; });
+  const adapter = await startDapTcp(async (payload) => {
+    seen.push(Buffer.from(payload));
+    if (seen.length === 1) { entered(); await pending; }
+    return response(payload);
+  });
+  t.after(() => { release(); adapter.close(); });
+
+  const originalRead = Socket.prototype.read;
+  let collectingQueue = false, bytesReadWhilePending = 0;
+  t.mock.method(Socket.prototype, 'read', function (this: Socket, ...args: Parameters<Socket['read']>) {
+    const isAcceptedSocket = this.localPort === adapter.port;
+    const chunkSize = isAcceptedSocket
+      ? collectingQueue ? Math.max(1, Math.min(32, this.readableLength)) : 13
+      : args[0];
+    const bytes = Reflect.apply(originalRead, this, [chunkSize]) as Buffer | null;
+    if (isAcceptedSocket && collectingQueue && bytes) {
+      bytesReadWhilePending += bytes.length;
+      if (bytesReadWhilePending === queuedWire.length) queueRead();
+      if (this.readableLength) queueMicrotask(() => { if (!this.destroyed && this.readableLength) this.emit('readable'); });
+    }
+    return bytes;
+  });
+
+  const socket = await open(adapter.port);
+  t.after(() => socket.destroy());
+  try {
+    await write(socket, Buffer.concat([frame(packets[0]), queuedWire.subarray(0, 4)]));
+    await started;
+    collectingQueue = true;
+    bytesReadWhilePending = 4;
+    await write(socket, queuedWire.subarray(4));
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([fullQueueRead, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('The complete bounded DAP input queue was not read.')), 5000); })]);
+    } finally { if (timeout) clearTimeout(timeout); }
+    assert.equal(bytesReadWhilePending, 16 * 1032);
+    assert.deepEqual(seen, [packets[0]]);
+
+    release();
+    const expected = Buffer.concat([frame(response(packets[0]), 2), ...queued.map((payload) => frame(response(payload), 2))]);
+    assert.deepEqual(await receive(socket, expected.length), expected);
+    assert.deepEqual(seen, [packets[0], ...queued]);
+  } finally { release(); socket.destroy(); adapter.close(); }
+});
+
+test('DAP TCP disconnects when input exceeds its bounded queue during an in-flight request', { timeout: 5000 }, async (t) => {
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const adapter = await startDapTcp(async () => { entered(); await pending; return Buffer.from([0]); });
+  t.after(() => { release(); adapter.close(); });
+  const socket = await open(adapter.port);
+  t.after(() => socket.destroy());
+  try {
+    await write(socket, frame(Buffer.from([1])));
+    await started;
+    const closed = once(socket, 'close');
+    await write(socket, Buffer.concat([Buffer.alloc(16 * 1032, 0x44), Buffer.from([0x45])]));
+    await closed;
+  } finally { release(); socket.destroy(); adapter.close(); }
+});
+
 for (const completion of ['drain', 'close', 'error', 'stop', 'timeout'] as const) {
   test('DAP TCP waits for response backpressure until ' + completion, { timeout: 5000 }, async (t) => {
     const seen: Buffer[] = [];

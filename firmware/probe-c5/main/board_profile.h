@@ -1,14 +1,15 @@
 /*
  * Board profile surface for the ESP32-C5 probe.
  *
- * AGENTS.md rule: keep board pin assignments in an identified board profile;
- * do not invent pins from the chip name. The probe board is NOT identified,
- * so every pin here is the sentinel PROBE_PIN_UNSET (-1). Do not replace a
- * sentinel with a guessed number.
+ * Board identity is confirmed as WT9932C5-TINY N4. This compiled-in profile
+ * is still incomplete: its SWD, UART, reset, JTAG, and power fields describe
+ * static debug-port wiring, while current F405 SWD validation uses runtime
+ * PINS. Keep unverified static assignments at PROBE_PIN_UNSET (-1).
  *
- * PROBE_BOARD_PROFILE_REQUIRED=1 makes any build fail until a real profile is
- * filled in. To develop against the scaffold before hardware arrives, build
- * with -DPROBE_BOARD_PROFILE_REQUIRED=0; runtime guards then report
+ * ESP-IDF firmware requires a complete static profile. The legacy
+ * PROBE_BOARD_IDENTIFIED gate below represents profile completeness, not
+ * whether the physical board model is known. Host-only checks can set
+ * PROBE_BOARD_PROFILE_REQUIRED=0 to exercise runtime guards, which report
  * ESP_ERR_INVALID_STATE instead of compiling out.
  *
  * This header is deliberately free of ESP-IDF includes so it stays
@@ -32,20 +33,18 @@ extern "C" {
 #endif
 
 /*
- * TODO(board): identify the actual probe board (vendor, revision, schematic),
- * then fill every pin from that document. Flip identified to 1 ONLY after
- * every field below comes from the identified board, not from the chip
- * datasheet's default/strapping suggestions.
+ * TODO(profile): complete the static wiring map from verified board-level
+ * evidence. Do not use chip datasheet defaults or infer untested features.
  */
 #define PROBE_BOARD_IDENTIFIED 0
 
-#if PROBE_BOARD_PROFILE_REQUIRED && !PROBE_BOARD_IDENTIFIED
-#error "board profile not configured: identify the probe board and fill main/board_profile.c (see AGENTS.md), or build with -DPROBE_BOARD_PROFILE_REQUIRED=0 for host-side development"
+#if !PROBE_BOARD_IDENTIFIED && (defined(ESP_PLATFORM) || PROBE_BOARD_PROFILE_REQUIRED)
+#error "complete static board profile not configured: verify and fill main/board_profile.c (see AGENTS.md), or build with -DPROBE_BOARD_PROFILE_REQUIRED=0 for host-side development"
 #endif
 
 typedef struct {
-    const char *name;        /* human-readable board name; "" until identified */
-    int identified;          /* 0 = not identified; must stay 0 while any pin is a sentinel */
+    const char *name;        /* human-readable model; empty until the static profile is complete */
+    int identified;          /* 0 = profile incomplete; 1 only when required fields are assigned */
     /* SWD (CMSIS-DAP v1 bit-bang) lines to the target. TODO(board) */
     int swdio_pin;
     int swclk_pin;

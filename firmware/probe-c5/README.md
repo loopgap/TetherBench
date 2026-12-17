@@ -4,7 +4,7 @@
 
 跨工程入口：[C5 契约](../../contracts/probe-c5.md)。详细字段和恢复行为：[协议](docs/protocol.md)。Wireless-Tag TINY 排针与 P4/SWD 接线：[板级引脚配置](../../contracts/wt-tiny-pin-profile.md)。编程及格式规范：[C5 编程规范](docs/coding-standards.md)。验证结果：[验收记录](docs/validation.md)。第三方版本及补丁：[CMSIS-DAP 来源](third_party/CMSIS-DAP/UPSTREAM.md)。
 
-`main/` 仅保留 ESP-IDF 应用入口；`components/` 按核心协议、Wi-Fi、总线、CMSIS-DAP、C5 OTA 和 RPC 装配分层，每个组件自行声明依赖；`third_party/` 保存固定上游源码；`tools/`、`tests/` 和 `docs/` 分别保存工程工具、回归和契约记录。`.local/` 的凭据、私钥、Flash 备份和本机配置，以及 `build/` 的编译输出均不提交。当前板卡按 `WT9932C5-TINY` N4 profile 管理，默认仍不映射目标引脚；实际排针位置和互斥的 P4/SWD profile 以[板级引脚配置](../../contracts/wt-tiny-pin-profile.md)为准，实机连续性和波形仍待验收。
+`main/` 仅保留 ESP-IDF 应用入口；`components/` 按核心协议、Wi-Fi、总线、CMSIS-DAP、C5 OTA 和 RPC 装配分层，每个组件自行声明依赖；`third_party/` 保存固定上游源码；`tools/`、`tests/` 和 `docs/` 分别保存工程工具、回归和契约记录。`.local/` 的凭据、私钥、Flash 备份和本机配置，以及 `build/` 的编译输出均不提交。当前板卡为 `WT9932C5-TINY` N4。GPIO8→SWDIO、GPIO9→SWCLK 的 F405 只读 SWD/DAP 已验收；源码中的完整静态 profile 仍因 UART、NRST、JTAG 和电源控制未完成验证而保留未配置状态。P4/SWD profile 与验收边界以[板级引脚配置](../../contracts/wt-tiny-pin-profile.md)为准；P4/SPI 波形和误帧率仍待验收。
 
 STA 模式先读取并启动 Windows 已配置的热点，再生成本机凭据和构建。AP 模式直接运行 `provision.py --ap`，不要求热点配置。WinRT 热点脚本需要 Windows PowerShell 5。下面 `<你的 IDF Python>` 指本机 ESP-IDF 的 Python 解释器（激活 IDF 后由 `IDF_PYTHON_ENV_PATH` 决定，见 [`docs/development/environment.md`](../../docs/development/environment.md)）；仓库不记录任何机器的安装路径：
 

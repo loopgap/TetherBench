@@ -25,12 +25,14 @@ ADR 0001（生产运行时选型 Rust vs Go vs Node）的等价性实验。行�
 ## 构建（Windows）
 
 Git Bash 的 GNU `link.exe` 会遮蔽 MSVC 链接器，需在 vcvars64 环境中构建。
-已提供包装脚本（其中 VS BuildTools 路径按本机安装位置写死，换机器需改路径）：
+`cargo-vcvars.bat` 依次使用 `vswhere`、已知 VS BuildTools 路径回退和裸 `cargo` 定位构建环境；
+不同机器可用各自安装的 Visual Studio，通常不必修改脚本。当前源码的 Rust 检查结果见
+[`docs/TASK_BOARD.md`](../docs/TASK_BOARD.md#前后端续检与修复验收)。
 
 ```bash
 cd gateway-rs
 cmd //c cargo-vcvars.bat build --release     # 产物: target/release/tetherbench-gateway-rs.exe
-cmd //c cargo-vcvars.bat test   # 13 个单元测试（含真实套接字冒烟与优雅关闭）
+cmd //c cargo-vcvars.bat test   # 当前源码包含 19 个单元测试
 cmd //c cargo-vcvars.bat clippy --release -- -D warnings
 ```
 
@@ -94,5 +96,5 @@ TETHERBENCH_TARGET_URL='http://127.0.0.1:4184' node --test test/conformance.test
 - 会话 ID 为 v4 形状 UUID，熵源为进程内 getrandom 播种的 std RandomState +
   计数器 + 时钟 + 栈地址，非加密强度（本机回环原型足够，与 Node 的
   `randomUUID` 密码学强度不同，但对测试与契约不可观测）。
-- `Content-Length` 非法（非数字）时返回 400 后关闭连接；Node 由 llhttp 直接
-  400 关连接，等价。
+- `Content-Length` 仅接受首尾 SP/HTAB 与一个或多个 ASCII 数字；空值、正号和
+  Unicode 空白返回 400 并关闭连接。Node/Go 在 HTTP 解析层也以 400 关闭连接。

@@ -4,7 +4,14 @@
 // FAIL so CI can use it as a smoke test via --url.
 
 import process from 'node:process';
-import { emitText, repoVersion, MAX_DATA_BYTES } from './lib.mjs';
+import { emitText, repoVersion, MAX_DATA_BYTES } from './lib.ts';
+import type { CommandResult, GatewayResponse, SelftestContext } from './lib.ts';
+import type { CommandSpec } from './commands.ts';
+
+interface SelftestStep { step: string; result: 'PASS' | 'FAIL' | 'NOTE'; detail: string }
+interface SelftestObservation extends GatewayResponse { note?: string }
+type Expectation = (result: SelftestObservation) => boolean;
+type SelftestAction = () => Promise<GatewayResponse>;
 
 const enc = encodeURIComponent;
 
@@ -12,15 +19,16 @@ const enc = encodeURIComponent;
 // Step runner
 // ---------------------------------------------------------------------------
 
-function createRunner(ctx, steps) {
+function createRunner(ctx: SelftestContext, steps: SelftestStep[]) {
   let failures = 0;
   // expectation(result) returns true on pass; on fail it may set result.note.
-  async function step(name, expectation, action) {
-    let observed;
+  async function step(name: string, expectation: Expectation, action: SelftestAction): Promise<SelftestObservation | null> {
+    let observed: SelftestObservation;
     try {
       observed = await action();
     } catch (error) {
-      observed = { status: 0, note: `threw: ${error?.message ?? error}` };
+      const message = error instanceof Error ? error.message : String(error);
+      observed = { status: 0, code: null, body: null, elapsedMs: 0, note: `threw: ${message}` };
     }
     const ok = expectation(observed);
     if (!ok) failures += 1;
@@ -30,12 +38,13 @@ function createRunner(ctx, steps) {
   }
   // Reported but never fails the run: behaviors the contract leaves
   // implementation-defined (e.g. 404-vs-405 latitude).
-  async function note(name, check, action) {
-    let observed;
+  async function note(name: string, check: Expectation, action: SelftestAction): Promise<SelftestObservation> {
+    let observed: SelftestObservation;
     try {
       observed = await action();
     } catch (error) {
-      observed = { status: 0, note: `threw: ${error?.message ?? error}` };
+      const message = error instanceof Error ? error.message : String(error);
+      observed = { status: 0, code: null, body: null, elapsedMs: 0, note: `threw: ${message}` };
     }
     const ok = check(observed);
     steps.push({ step: name, result: ok ? 'PASS' : 'NOTE', detail: ok ? '' : (observed?.note ?? '') });
@@ -48,7 +57,7 @@ function createRunner(ctx, steps) {
   };
 }
 
-const statusIs = (expected, code) => (r) => {
+const statusIs = (expected: number, code?: string): Expectation => (r) => {
   if (r?.status === expected && (code === undefined || r?.code === code)) return true;
   // Preserve a transport-level note (e.g. "threw: Gateway unreachable") if set.
   r.note = r.note ?? `expected ${expected}${code ? ` ${code}` : ''}, got ${r?.status ?? 'nothing'}${r?.code ? ` ${r.code}` : ''}`;
@@ -60,13 +69,13 @@ const statusIs = (expected, code) => (r) => {
 // unregister, plus the contract error paths around each step.
 // ---------------------------------------------------------------------------
 
-export async function runSelftest(ctx) {
-  const steps = [];
+export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> {
+  const steps: SelftestStep[] = [];
   const runner = createRunner(ctx, steps);
   const { step, note } = runner;
   const id = `cli-selftest-${process.pid}`;
   const dev = (sub = '') => `/api/v1/devices/${enc(id)}${sub}`;
-  const sess = (sessionId, sub = '') => `/api/v1/sessions/${enc(sessionId)}${sub}`;
+  const sess = (sessionId: string, sub = '') => `/api/v1/sessions/${enc(sessionId)}${sub}`;
 
   emitText(ctx, `selftest against ${ctx.baseUrl} (CLI ${repoVersion()})`);
 
@@ -172,7 +181,7 @@ export async function runSelftest(ctx) {
         () => ctx.send('POST', dev('/sessions')));
       await step('device list shows sessionActive=true without leaking session id',
         (r) => {
-          const d = r.body?.devices?.find((x) => x.id === id);
+          const d = r.body?.devices?.find((x: GatewayResponse['body']) => x?.id === id);
           if (!d) { r.note = 'device missing from list'; return false; }
           if (d.sessionActive !== true) { r.note = `sessionActive is ${d.sessionActive}`; return false; }
           if (Object.keys(d).some((k) => /session[Ii]d/.test(k))) { r.note = 'leaks internal session id'; return false; }
@@ -191,7 +200,7 @@ export async function runSelftest(ctx) {
             }
             return true;
           },
-          () => ctx.send('POST', sess(session.body.id, '/exchange'), { data: 'ping' }));
+          () => ctx.send('POST', sess(session.body!.id, '/exchange'), { data: 'ping' }));
         await step('exchange multibyte: byteLength counts UTF-8 bytes, not chars',
           (r) => {
             // "é" = 2 bytes, "€" = 3 bytes -> 5 bytes for 2 characters.
@@ -199,23 +208,23 @@ export async function runSelftest(ctx) {
             r.note = `expected 200 byteLength=5, got ${r.status} ${JSON.stringify(r.body ?? null).slice(0, 120)}`;
             return false;
           },
-          () => ctx.send('POST', sess(session.body.id, '/exchange'), { data: 'é€' }));
+          () => ctx.send('POST', sess(session.body!.id, '/exchange'), { data: 'é€' }));
         await step(`exchange ${MAX_DATA_BYTES + 1} bytes -> 413 data_too_large`, statusIs(413, 'data_too_large'),
-          () => ctx.send('POST', sess(session.body.id, '/exchange'), { data: 'a'.repeat(MAX_DATA_BYTES + 1) }));
+          () => ctx.send('POST', sess(session.body!.id, '/exchange'), { data: 'a'.repeat(MAX_DATA_BYTES + 1) }));
         await step('exchange non-string data -> 400 invalid_data', statusIs(400, 'invalid_data'),
-          () => ctx.send('POST', sess(session.body.id, '/exchange'), { data: 42 }));
+          () => ctx.send('POST', sess(session.body!.id, '/exchange'), { data: 42 }));
         await step('session still usable after 413 (invariant 6)', statusIs(200),
-          () => ctx.send('POST', sess(session.body.id, '/exchange'), { data: 'ok' }));
+          () => ctx.send('POST', sess(session.body!.id, '/exchange'), { data: 'ok' }));
 
         // 6. Release + ownership invariant 4.
         await step('release session -> 200 released', statusIs(200),
-          () => ctx.send('DELETE', sess(session.body.id)));
+          () => ctx.send('DELETE', sess(session.body!.id)));
         await step('release again -> 404 session_not_found', statusIs(404, 'session_not_found'),
-          () => ctx.send('DELETE', sess(session.body.id)));
+          () => ctx.send('DELETE', sess(session.body!.id)));
         const reacquired = await step('re-acquire after release -> 201 (invariant 4)', statusIs(201),
           () => ctx.send('POST', dev('/sessions')));
         if (reacquired) await step('release re-acquired session -> 200', statusIs(200),
-          () => ctx.send('DELETE', sess(reacquired.body.id)));
+          () => ctx.send('DELETE', sess(reacquired.body!.id)));
       }
       await step('exchange on unknown session -> 404 session_not_found', statusIs(404, 'session_not_found'),
         () => ctx.send('POST', sess('no-such-session', '/exchange'), { data: 'x' }));
@@ -244,7 +253,7 @@ export async function runSelftest(ctx) {
         () => ctx.send('DELETE', dev()));
       registered = false;
       if (live) await step('session of deleted device -> 404 session_not_found', statusIs(404, 'session_not_found'),
-        () => ctx.send('POST', sess(live.body.id, '/exchange'), { data: 'x' }));
+        () => ctx.send('POST', sess(live.body!.id, '/exchange'), { data: 'x' }));
     }
   }
 
@@ -277,7 +286,7 @@ export async function runSelftest(ctx) {
   };
 }
 
-export const SELFTEST_SPEC = {
+export const SELFTEST_SPEC: CommandSpec = {
   usage: 'selftest',
   summary: 'Run the full lifecycle (register, heartbeat, acquire, exchange, release, unregister) plus contract error paths against the gateway. PASS/FAIL per step; exits 1 on any failure.',
   detail: 'Usable as a CI smoke test against any conforming implementation (Node, Go, Rust) via --url. Uses device id cli-selftest-<pid> and always cleans up after itself.',

@@ -158,16 +158,18 @@ export class C5Client {
     };
   }
   close() { if (this.closed) return; this.closed = true; for (const socket of this.handshakes) socket.destroy(); this.agent.destroy(); }
-  async rpc(op: number, payload: Buffer = Buffer.alloc(0), lease: bigint = this.lease): Promise<Buffer> {
+  async rpc(op: number, payload: Buffer = Buffer.alloc(0), lease: bigint = this.lease, signal?: AbortSignal): Promise<Buffer> {
     if (this.closed) throw new Error('C5 client is closed.');
+    if (signal?.aborted) throw signal.reason ?? new Error('C5 request was aborted.');
     if (this.busy) throw new ProbeError(3);
     this.busy = true;
     try {
       this.id = (this.id + 1) >>> 0;
       const id = this.id, frame = encodeFrame(op, id, lease, payload);
       return await new Promise((resolve, reject) => {
+        const timeout = AbortSignal.timeout(this.timeout);
         const outgoing = request({ hostname: this.host, port: this.port, path: '/v1/rpc', method: 'POST',
-          agent: this.agent, signal: AbortSignal.timeout(this.timeout), headers: {
+          agent: this.agent, signal: signal ? AbortSignal.any([timeout, signal]) : timeout, headers: {
             Authorization: 'Bearer ' + this.token, 'Content-Type': 'application/octet-stream', 'Content-Length': frame.length,
           } }, (response) => {
           const chunks: Buffer[] = []; let size = 0;
@@ -179,13 +181,14 @@ export class C5Client {
           response.once('error', reject);
           response.once('end', () => {
             try {
+              if (!response.complete) throw new Error('C5 HTTP response was incomplete.');
               if (response.statusCode !== 200) throw new Error(`C5 HTTP status ${response.statusCode}.`);
               if (response.headers['content-type']?.split(';')[0] !== 'application/octet-stream') throw new Error('Invalid C5 content type.');
               resolve(decodeResponse(Buffer.concat(chunks), op, id, lease));
             } catch (error) { reject(error); }
           });
         });
-        outgoing.once('error', (error: Error) => reject(error)); outgoing.end(frame);
+        outgoing.once('error', (error: Error) => reject(signal?.aborted ? signal.reason ?? error : error)); outgoing.end(frame);
       });
     } finally { this.busy = false; }
   }

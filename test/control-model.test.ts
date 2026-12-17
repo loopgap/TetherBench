@@ -18,5 +18,8 @@ test('Pin selection rejects unavailable GPIO, duplicate pins, optional holes and
 });
 test('Hex input accepts byte separators and rejects odd, malformed and oversized input', () => {
   assert.equal(hexText('01 02 AA'), '0102aa');
+  const separators = String.fromCharCode(...Array.from({ length: 33 }, (_, code) => code));
+  assert.equal(hexText('01' + separators + 'AA'), '01aa');
+  for (const separator of ['\u00a0', '\u2003', '\u2028']) assert.throws(() => hexText('01' + separator + 'aa'));
   for (const value of ['0', '01xx', 'ab'.repeat(1025)]) assert.throws(() => hexText(value));
 });

@@ -17,6 +17,13 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     "-I", str(CORE / "include"), str(CORE / "probe_core.c"),
                     str(ROOT / "tests/core_test.c"), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
+    io = ROOT / "components/probe_io"
+    io_stubs = ROOT / "tests/probe_io_stubs"
+    subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-I", str(io_stubs), "-I", str(io / "include"), "-I", str(CORE / "include"),
+                    str(CORE / "probe_core.c"), str(io / "probe_io.c"),
+                    str(ROOT / "tests/probe_io_host_test.c"), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True, timeout=15)
     service = ROOT / "components/probe_service"
     subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                     "-I", str(ROOT.parents[1] / "contracts" / "include"),

@@ -78,6 +78,8 @@ void tb_io_release(void)
 }
 enum tb_status tb_io_configure(const struct tb_pins *p)
 {
+    if (!p)
+        return TB_INVALID;
     uint32_t occupied = 0;
     for (unsigned i = 1; i < TB_PROTOCOL_COUNT; i++) {
         if (i == p->protocol)
@@ -139,17 +141,19 @@ enum tb_status tb_io_configure(const struct tb_pins *p)
 }
 enum tb_status tb_io_bus(const uint8_t *input, size_t size, uint8_t *output, size_t *length)
 {
-    if (size < 12)
+    if (!length)
+        return TB_INVALID;
+    *length = 0;
+    if (!input || size < 12)
         return TB_INVALID;
     unsigned protocol = input[0], flags = input[1], address = tb_u16(input + 2);
     unsigned tx = tb_u16(input + 4), rx = tb_u16(input + 6), timeout = tb_u16(input + 8);
     if (flags || tb_u16(input + 10) || tx > 1024 || rx > 1024 || size != 12 + tx || !timeout || timeout > 100 ||
-        protocol < TB_UART || protocol > TB_I2C || (!tx && !rx))
+        protocol < TB_UART || protocol > TB_I2C || (!tx && !rx) || (rx && !output))
         return TB_INVALID;
     if (!pin_config[protocol].count)
         return TB_STATE;
     const uint8_t *data = input + 12;
-    *length = 0;
     if (protocol == TB_UART) {
         if (address)
             return TB_INVALID;

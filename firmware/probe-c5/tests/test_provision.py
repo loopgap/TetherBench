@@ -77,6 +77,65 @@ class ProvisionTests(unittest.TestCase):
             mask = sum(1 << pin for pin in (0, 1, 8, 9, 10, 24))
             self.assertIn(f"#define TB_ALLOWED_GPIO_MASK {mask}u", config)
 
+    def test_device_token_rejects_invalid_existing_configuration_without_rewriting_outputs(self):
+        for invalid_device in (
+            {"token": "short"},
+            {"token": "G" * 64},
+            {"token": 123},
+            [],
+        ):
+            with self.subTest(invalid_device=invalid_device), tempfile.TemporaryDirectory() as folder:
+                local = pathlib.Path(folder)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    provision.provision(local, use_ap=True)
+                device_file = local / "device.json"
+                ap_network_file = local / "ap-network.json"
+                ap_network_file.write_bytes(
+                    b'{\r\n    "password": "noncanonical-password",\r\n'
+                    b'    "ssid": "manual-ap"\r\n}\r\n'
+                )
+                device_file.write_text(json.dumps(invalid_device), encoding="utf-8")
+                existing_outputs = {
+                    name: (local / name).read_bytes()
+                    for name in (
+                        "ap-network.json",
+                        "device.json",
+                        "device_config.h",
+                        "server.key",
+                        "server.crt",
+                        "update.key",
+                    )
+                }
+
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    with self.assertRaises(SystemExit) as error:
+                        provision.provision(local, use_ap=True)
+
+                self.assertRegex(str(error.exception), r"Device (configuration|token)")
+                self.assertEqual(
+                    {name: (local / name).read_bytes() for name in existing_outputs},
+                    existing_outputs,
+                )
+                self.assertNotIn("G" * 64, output.getvalue())
+
+    def test_existing_uppercase_device_token_is_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            local = pathlib.Path(folder)
+            with contextlib.redirect_stdout(io.StringIO()):
+                provision.provision(local, use_ap=True)
+            device_file = local / "device.json"
+            device = json.loads(device_file.read_text(encoding="utf-8"))
+            device["token"] = "AB" * 32
+            device_file.write_text(json.dumps(device), encoding="utf-8")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                provision.provision(local, use_ap=True)
+
+            self.assertEqual(json.loads(device_file.read_text(encoding="utf-8"))["token"], "AB" * 32)
+            config = (local / "device_config.h").read_text(encoding="utf-8")
+            self.assertIn(",".join(str(value) for value in ("AB" * 32).encode()), config)
+
     def test_peer_credentials_generate_trusted_compile_time_config_without_logging_secrets(self):
         with tempfile.TemporaryDirectory() as folder:
             local = pathlib.Path(folder)

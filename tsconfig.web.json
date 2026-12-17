@@ -4,6 +4,7 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "noEmit": false,
+    "removeComments": true,
     "allowImportingTsExtensions": false,
     "rewriteRelativeImportExtensions": true,
     "rootDir": "./apps/console",

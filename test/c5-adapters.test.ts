@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { connect } from 'node:net';
-import type { Socket } from 'node:net';
 import { Duplex } from 'node:stream';
+import type { Socket } from 'node:net';
+import type { TLSSocket } from 'node:tls';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { test } from 'node:test';
 import { C5Registry } from '../apps/gateway/c5.ts';
@@ -53,6 +54,32 @@ function usbAdapterFixture(uartConfigured = true) {
   } as unknown as InstanceType<typeof C5Client>) });
   const adapters = new C5Adapters(registry);
   return { registry, adapters, calls, expire() { now += 61000; adapters.sweep(); } };
+}
+
+class HangingTlsSocket extends Duplex {
+  private readonly onRequest: () => void;
+  constructor(onRequest: () => void) { super(); this.onRequest = onRequest; }
+  getPeerCertificate() { return { raw: Buffer.from('certificate') }; }
+  setTimeout(_timeout: number) { return this; }
+  setNoDelay() { return this; }
+  setKeepAlive() { return this; }
+  _read(): void {}
+  _write(_chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    this.onRequest(); callback();
+  }
+}
+
+function directHttpsFixture(profile: C5Profile) {
+  let requestStarted!: () => void;
+  const request = new Promise<void>((resolve) => { requestStarted = resolve; });
+  const socket = new HangingTlsSocket(requestStarted);
+  const client = new C5Client({ host: profile.host ?? '127.0.0.1', token: profile.token, certificate: profile.certificate, timeout: 3000, tlsConnect: () => {
+    setImmediate(() => socket.emit('secureConnect'));
+    return socket as unknown as TLSSocket;
+  } });
+  client.info = async () => deviceInfo();
+  client.acquire = async () => { client.lease = 42n; };
+  return { client, socket, request };
 }
 
 test('OpenOCD TCP handles segmentation, rejects a second client and closes malformed requests', async () => {
@@ -142,6 +169,46 @@ test('usb-uart rejects an unconfigured UART before publishing a listener or reta
   } finally { adapters.close(); registry.close(); }
 });
 
+test('stopping or closing usb-uart aborts a direct HTTPS CONFIG request and releases the client', { timeout: 5000 }, async () => {
+  for (const action of ['stop', 'close'] as const) {
+    const profile: C5Profile = { id: 'test', name: 'C5', host: '127.0.0.1', fingerprint: 'a'.repeat(64), token: 'b'.repeat(64), certificate: Buffer.from('certificate') };
+    const { client, socket, request } = directHttpsFixture(profile);
+    const registry = new C5Registry([profile], { discovery: async () => [], clientFactory: () => client });
+    const record = registry.record('test'); record.client = client; record.connected = true; record.info = deviceInfo();
+    const adapters = new C5Adapters(registry);
+    try {
+      const session = await registry.acquire('test');
+      const started = adapters.start('test', session.id, 'usb-uart');
+      await request;
+      if (action === 'close') adapters.close(); else adapters.stop('test', session.id);
+      await assert.rejects(started, { code: 'adapter_stopped' });
+      assert.equal(client.busy, false); assert.equal(socket.destroyed, true);
+      assert.deepEqual(adapters.list('test'), []); assert.equal(record.adapter, null);
+    } finally { adapters.close(); registry.close(); }
+  }
+});
+
+test('stopping or closing a direct adapter cancels its in-flight HTTPS RPC', { timeout: 5000 }, async () => {
+  for (const action of ['stop', 'close'] as const) {
+    const profile: C5Profile = { id: 'test', name: 'C5', host: '127.0.0.1', fingerprint: 'a'.repeat(64), token: 'b'.repeat(64), certificate: Buffer.from('certificate') };
+    const { client, socket, request } = directHttpsFixture(profile);
+    const registry = new C5Registry([profile], { discovery: async () => [], clientFactory: () => client });
+    const record = registry.record('test'); record.client = client; record.connected = true; record.info = deviceInfo();
+    const adapters = new C5Adapters(registry);
+    try {
+      const session = await registry.acquire('test');
+      await adapters.start('test', session.id, 'openocd');
+      const entry = record.adapter; assert.ok(entry);
+      const command = registry.command('test', session.id, OP.DAP, Buffer.from([0, 0xf0]), { adapter: entry, wait: true });
+      await request;
+      if (action === 'close') adapters.close(); else adapters.stop('test', session.id);
+      await assert.rejects(command, { code: 'adapter_stopped' });
+      assert.equal(client.busy, false); assert.equal(socket.destroyed, true);
+      assert.deepEqual(adapters.list('test'), []); assert.equal(record.adapter, null);
+    } finally { adapters.close(); registry.close(); }
+  }
+});
+
 test('stopping or closing an adapter during startup cannot publish a late listener', async () => {
   for (const waitingForMaintenance of [false, true]) for (const action of ['stop', 'close'] as const) {
     let delayInfo = false, finishInfo!: () => void, infoStarted!: () => void;
@@ -160,8 +227,14 @@ test('stopping or closing an adapter during startup cannot publish a late listen
       if (waitingForMaintenance) { delayInfo = true; maintenance = registry.maintain(); await entered; }
       const started = adapters.start('test', session.id, 'openocd').then((value) => { result = value; return value; });
       if (action === 'close') adapters.close(); else adapters.stop('test', session.id);
+      if (waitingForMaintenance) {
+        await assert.rejects(started, { code: 'adapter_stopped' });
+        assert.equal(registry.record('test').busy, true);
+        assert.equal(registry.record('test').waiter, false);
+        assert.deepEqual(adapters.list('test'), []);
+      }
       finishInfo(); await maintenance;
-      await assert.rejects(started, { code: 'adapter_stopped' });
+      if (!waitingForMaintenance) await assert.rejects(started, { code: 'adapter_stopped' });
       assert.deepEqual(adapters.list('test'), []);
       assert.equal(registry.record('test').adapter, null);
       if (action === 'close') await assert.rejects(adapters.start('test', session.id, 'openocd'), { code: 'gateway_stopping' });

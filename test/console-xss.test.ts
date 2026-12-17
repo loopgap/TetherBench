@@ -34,35 +34,9 @@ function stripModuleSyntax(name: string): string {
     .replace(/^export\s+/gm, '');
 }
 
-/**
- * 把三个已构建的控制台模块拼成一个可在 vm 里求值的脚本。
- * ponytail: 用文本级去 import/export 而不是 vm.SourceTextModule——后者需要
- * --experimental-vm-modules 加 link 回调，为一个测试引入整套模块机制不划算。
- *
- * chain-dashboard.js 与 wireless.js 各自定义了同名的 escape / facts，直接拼接会
- * 报 "Identifier 'escape' has already been declared"。故把两个依赖模块各包进 IIFE
- * （内部同名绑定变成局部的），只把 wireless 实际 import 的名字解构到顶层。
- * wireless 本身**不**包 IIFE——测试要直接给它的顶层 devices / discoveryError /
- * activity 赋值再调 render()。
- */
+/** 按依赖顺序加载构建产物，让测试可直接替换设备数据并调用 render()。 */
 function bundleConsole(): string {
-  const controlModel = stripModuleSyntax('control-model.js');
-  const chainDashboard = stripModuleSyntax('chain-dashboard.js');
-  const wireless = stripModuleSyntax('wireless.js');
-  return [
-    `const __controlModel = (function () {`,
-    controlModel,
-    `  return { VIEWS, PROTOCOLS, OTA_PHASES, parseRoute, hexText, pinSelection };`,
-    `})();`,
-    `const __chainDashboard = (function () {`,
-    `  const { PROTOCOLS } = __controlModel;`,
-    chainDashboard,
-    `  return { deviceConnectionState, renderChainDashboard };`,
-    `})();`,
-    `const { VIEWS, PROTOCOLS, OTA_PHASES, parseRoute, hexText, pinSelection } = __controlModel;`,
-    `const { deviceConnectionState, renderChainDashboard } = __chainDashboard;`,
-    wireless,
-  ].join('\n');
+  return ['control-model.js', 'chain-dashboard.js', 'wireless.js'].map(stripModuleSyntax).join('\n');
 }
 
 class Element {

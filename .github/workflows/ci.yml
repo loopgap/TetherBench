@@ -31,10 +31,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Node 24
+      - name: Set up Node 24.24.0 minimum
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24.24.0
           # package-lock.json is committed now (the TypeScript migration added
           # typescript + serialport), so npm caching works.
           cache: npm
@@ -53,12 +53,12 @@ jobs:
           gateway=$!
           trap 'kill $gateway 2>/dev/null' EXIT
           for _ in $(seq 1 50); do
-            if node apps/cli/tetherbench.mjs --url http://127.0.0.1:4173 health >/dev/null 2>&1; then
+            if node apps/cli/tetherbench.ts --url http://127.0.0.1:4173 health >/dev/null 2>&1; then
               break
             fi
             sleep 0.2
           done
-          node apps/cli/tetherbench.mjs --url http://127.0.0.1:4173 selftest
+          node apps/cli/tetherbench.ts --url http://127.0.0.1:4173 selftest
       - name: End-to-end integration suite (opt-in, spawns its own gateway)
         env:
           TETHERBENCH_INTEGRATION: "1"
@@ -82,7 +82,7 @@ jobs:
       # (and none is added — an unverified action SHA is worse than the runner default).
       - name: Install host test dependencies
         run: python -m pip install cryptography==48.0.1 pyocd==0.46.1
-      - name: C5 provisioning core unit tests
+      - name: C5 portable firmware and Python tests
         run: python firmware/probe-c5/tools/test_core.py
       - name: pyOCD availability check
         # TB_REQUIRE_PYOCD turns a missing pyocd from a silent SKIP (exit 0) into a
@@ -94,7 +94,7 @@ jobs:
         run: python -m unittest discover -s firmware/bridge-p4/tests -v
 
   go:
-    name: Go gateway (vet, fmt, build, conformance)
+    name: Go gateway (test, vet, fmt, build, conformance)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -110,6 +110,8 @@ jobs:
           # std-only project: no go.sum, so there is no module cache to restore.
           # Flip to true (and add cache-dependency-path) once deps + go.sum land.
           cache: false
+      - name: Go tests
+        run: go test ./...
       - name: Go vet
         run: go vet ./...
       - name: gofmt check
@@ -154,7 +156,7 @@ jobs:
             node --test test/differential.test.mjs
 
   rust:
-    name: Rust gateway (fmt, clippy, build, conformance)
+    name: Rust gateway (test, fmt, clippy, build, conformance)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -180,6 +182,8 @@ jobs:
           restore-keys: rust-${{ runner.os }}-
       - name: cargo fmt --check
         run: cargo fmt --check
+      - name: cargo test
+        run: cargo test --offline
       - name: cargo clippy (-D warnings)
         run: |
           # Non-fatal if the clippy driver is unavailable; fatal if it reports warnings.

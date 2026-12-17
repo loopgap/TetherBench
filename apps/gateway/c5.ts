@@ -1,21 +1,12 @@
 import { createSocket } from 'node:dgram';
 import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
-import { open } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { isC5ProfileHost, isC5ProfileText } from './c5-profile.ts';
+import type { C5Profile } from './c5-profile.ts';
 import { C5Client, OP, ProbeError, decodeOta, decodeTargetInfo, decodeTargetOta } from '../../firmware/probe-c5/tools/client.ts';
-
-export interface C5Profile {
-  id: string;
-  name: string;
-  identity?: string;
-  host?: string;
-  fingerprint: string;
-  token: string;
-  certificate: Buffer;
-}
+export { loadC5Profiles, verifyC5CertificateFingerprint } from './c5-profile.ts';
+export type { C5Profile } from './c5-profile.ts';
 
 export interface C5DeviceInfo {
   id: string;
@@ -165,20 +156,15 @@ export class ControlError extends Error {
 function reject(status: number, code: string, message: string): never { throw new ControlError(status, code, message); }
 const hardwareIdentity = /^c5-[a-f0-9]{12}$/;
 const integerBetween = (value: unknown, minimum: number, maximum: number): value is number => Number.isInteger(value) && (value as number) >= minimum && (value as number) <= maximum;
-const text = (value: unknown, maximum: number): value is string => typeof value === 'string' && value.length > 0 && value.length <= maximum && !/[\u0000-\u001f\u007f]/.test(value);
-function validHost(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.length <= 253 && (isIP(value) !== 0
-    || value.replace(/\.$/, '').split('.').every((label) => /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label)));
-}
 function decodeC5Info(value: unknown): C5DeviceInfo {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid C5 information response.');
   const info = value as Record<string, unknown>, wifi = info.wifi as Record<string, unknown> | null;
   if (typeof info.id !== 'string' || !hardwareIdentity.test(info.id) || info.board !== 'esp32c5-n4'
-    || !text(info.version, 32) || !text(info.idf, 64) || info.protocol !== 1 || info.maxPayload !== 4096 || info.dapPacket !== 1024
+    || !isC5ProfileText(info.version, 32) || !isC5ProfileText(info.idf, 64) || info.protocol !== 1 || info.maxPayload !== 4096 || info.dapPacket !== 1024
     || typeof info.leaseActive !== 'boolean' || !integerBetween(info.allowedPins, 0, 0xffffffff)
     || !integerBetween(info.freeHeap, 0, 0xffffffff) || !integerBetween(info.minHeap, 0, 0xffffffff)
     || typeof info.otaAvailable !== 'boolean' || typeof info.pendingBoot !== 'boolean' || !integerBetween(info.bandStage, 0, 4)
-    || !Array.isArray(info.capabilities) || info.capabilities.length > 64 || !info.capabilities.every((capability) => text(capability, 128))
+    || !Array.isArray(info.capabilities) || info.capabilities.length > 64 || !info.capabilities.every((capability) => isC5ProfileText(capability, 128))
     || !wifi || typeof wifi !== 'object' || Array.isArray(wifi) || typeof wifi.ip !== 'string' || isIP(wifi.ip) !== 4
     || typeof wifi.ap !== 'boolean' || !integerBetween(wifi.channel, 0, 255) || !integerBetween(wifi.rssi, -128, 127)
     || !integerBetween(wifi.phy, -1, 0x7fffffff) || (wifi.he20 !== undefined && wifi.he20 !== null && typeof wifi.he20 !== 'boolean')) {
@@ -253,87 +239,6 @@ function encodeBandPrepare(id: bigint, channel: number, currentChannel: number, 
     payload.writeUInt16LE(link.rtt_ms, offset + 4); payload.writeUInt16LE(link.samples, offset + 6); payload.writeUInt32LE(age, offset + 8);
   }
   return payload;
-}
-
-interface C5ProfileConfig {
-  id: string;
-  name: string;
-  identity?: string;
-  credentials: string;
-  certificate: string;
-  host?: string;
-}
-
-function isC5ProfileConfig(value: unknown): value is C5ProfileConfig {
-  if (!value || typeof value !== 'object') return false;
-  const profile = value as Record<string, unknown>;
-  return typeof profile.id === 'string' && typeof profile.name === 'string'
-    && typeof profile.credentials === 'string' && typeof profile.certificate === 'string'
-    && (profile.identity === undefined || typeof profile.identity === 'string' && /^c5-[a-f0-9]{12}$/.test(profile.identity))
-    && (profile.host === undefined || validHost(profile.host));
-}
-
-interface C5Credentials { token: string; certificate_sha256: string }
-
-function isC5Credentials(value: unknown): value is C5Credentials {
-  if (!value || typeof value !== 'object') return false;
-  const credentials = value as Record<string, unknown>;
-  return typeof credentials.token === 'string' && /^[a-fA-F0-9]{64}$/.test(credentials.token)
-    && typeof credentials.certificate_sha256 === 'string'
-    && /^[a-fA-F0-9]{64}$/.test(credentials.certificate_sha256);
-}
-
-export function verifyC5CertificateFingerprint(certificate: Uint8Array, expected: string): string {
-  const fingerprint = createHash('sha256').update(certificate).digest('hex');
-  if (fingerprint !== expected.toLowerCase()) {
-    throw new Error('C5 certificate does not match the provisioned certificate identity.');
-  }
-  return fingerprint;
-}
-
-async function readC5File(path: string | URL): Promise<Buffer> {
-  const file = await open(path, 'r');
-  try {
-    const data = Buffer.alloc(65537); let used = 0;
-    while (used < data.length) {
-      const { bytesRead } = await file.read(data, used, data.length - used, null);
-      if (!bytesRead) return data.subarray(0, used);
-      used += bytesRead;
-    }
-    throw new Error('C5 configuration files must not exceed 64 KiB.');
-  } finally { await file.close(); }
-}
-
-export async function loadC5Profiles(path?: string | URL): Promise<C5Profile[]> {
-  const defaultPath = new URL('../../firmware/probe-c5/.local/gateway.json', import.meta.url);
-  const explicit = path !== undefined;
-  path ??= defaultPath;
-  let profiles: unknown;
-  try { profiles = JSON.parse((await readC5File(path)).toString('utf8')); }
-  catch (error) {
-    if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT' || explicit) throw error;
-    const device = new URL('../../firmware/probe-c5/.local/device.json', import.meta.url);
-    try { await readC5File(device); } catch (missing) { if (missing instanceof Error && 'code' in missing && missing.code === 'ENOENT') return []; throw missing; }
-    profiles = [{ id: 'local-c5', name: '本机 C5', credentials: 'device.json', certificate: 'server.crt' }];
-  }
-  if (!Array.isArray(profiles) || profiles.length > 16) throw new Error('C5 profiles must contain at most 16 devices.');
-  const folder = dirname(path instanceof URL ? fileURLToPath(path) : resolve(path));
-  const ids = new Set<string>();
-  return Promise.all(profiles.map(async (profile) => {
-    if (!isC5ProfileConfig(profile) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(profile.id) || ids.has(profile.id)
-      || !text(profile.name.trim(), 64) || !text(profile.credentials, 4096) || !text(profile.certificate, 4096)) {
-      throw new Error('Invalid or duplicate C5 profile.');
-    }
-    ids.add(profile.id);
-    const credentials: unknown = JSON.parse((await readC5File(resolve(folder, profile.credentials))).toString('utf8'));
-    if (!isC5Credentials(credentials)) {
-      throw new Error('C5 credentials contain an invalid token or certificate identity.');
-    }
-    const certificate = new X509Certificate(await readC5File(resolve(folder, profile.certificate))).raw;
-    const fingerprint = verifyC5CertificateFingerprint(certificate, credentials.certificate_sha256);
-    return { id: profile.id, name: profile.name.trim(), identity: profile.identity, host: profile.host,
-      fingerprint, token: credentials.token, certificate };
-  }));
 }
 
 export function decodeC5Discovery(data: Buffer, nonce: Buffer, host: string, port: number): C5ScanHint | null {
@@ -808,7 +713,7 @@ export class C5Registry {
     const candidates = [record.client?.host ?? record.profile.host, ...hints
       .filter((hint) => hint.fingerprint === record.profile.fingerprint && hint.port === 443
         && (!this.identities.has(record.id) || hint.identity === this.identities.get(record.id))).map((hint) => hint.host)]
-      .filter((host, index, all): host is string => validHost(host) && all.indexOf(host) === index).slice(0, 3);
+      .filter((host, index, all): host is string => isC5ProfileHost(host) && all.indexOf(host) === index).slice(0, 3);
     let lastError;
     for (const host of candidates) {
       let client = record.client;
@@ -933,7 +838,7 @@ export class C5Registry {
       const client = this.client(record);
       const signal = adapter?.controller.signal;
       const data = transport ? await transport(op, payload, client.lease, signal)
-        : client instanceof RoutedC5Client ? await client.rpc(op, payload, client.lease, signal) : await client.rpc(op, payload);
+        : await client.rpc(op, payload, client.lease, signal);
       if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
       switch (op) {
         case OP.CONFIG: decodeC5Pins(data); break;

@@ -65,10 +65,38 @@
       <main id="wireless-view" class="console-main">
         <div id="c5-notice" role="status" aria-live="polite" aria-atomic="true"></div>
         <div id="c5-root"><p class="empty-state">正在读取设备配置…</p></div>
+        <template id="settings-panels">
+          <div class="panel-grid">
+            <section class="control-panel">
+              <h3>设备配置</h3>
+              <p>默认读取 <code>firmware/probe-c5/.local/gateway.json</code>。也可通过 <code>TETHERBENCH_C5_CONFIG</code> 指定设备列表。记录包括 id、name、credentials、certificate 和可选 host；文件路径相对于配置文件。</p>
+              <p>默认列表不存在时使用本机 <code>device.json</code> 与 <code>server.crt</code>。最多 16 个设备。发现只提供地址，证书需预先配对。</p>
+            </section>
+            <section class="control-panel">
+              <h3>接入条件</h3>
+              <p>Gateway 只监听 127.0.0.1。C5 要求实际协商 Wi-Fi 6 HE20，网卡支持 AX 并不代表 Windows 热点支持 AX。</p>
+              <p>OpenOCD 使用本机 TCP 适配器。虚拟 USB 需要操作系统 USB/IP 客户端驱动。SPI 和 I2C 使用明确的厂商事务接口。</p>
+              <p>更新需要受信任密钥签名的 manifest。上传、激活与启动确认分别执行。</p>
+            </section>
+          </div>
+        </template>
+        <template id="copy-p4"><p>HS USB 承载 DAP 与协议数据；FS USB 仅用于 P4 烧录和板级调试。端口列表不推断 USB 速度。</p></template>
+        <template id="copy-overview-recovery"><p>重启释放引脚与会话。目标电气连接需按板卡原理图确认。</p></template>
+        <template id="copy-pins"><p>默认无映射，协议之间不可共用 GPIO。下列上限为配置范围，实际高速信号需测量确认。</p></template>
+        <template id="copy-terminal"><p>每次收发最多 1024 B，等待 1–100 ms。SPI 同时收发长度需相同；I2C 支持重复起始。</p></template>
+        <template id="copy-debug"><p>OpenOCD 与 pyOCD 复用 CMSIS-DAP TCP。虚拟 USB 通过本机 USB/IP 客户端挂载；需要驱动和实际枚举验证。每个设备独占一个适配器。</p><div class="control-form"><label>接入方式<select name="adapter-type"><option value="openocd">OpenOCD / pyOCD TCP</option><option value="usb-dap">CMSIS-DAP v2 虚拟 USB</option><option value="usb-uart">UART CDC ACM 虚拟串口</option><option value="usb-spi">SPI USB 厂商事务</option><option value="usb-i2c">I2C USB 厂商事务</option></select></label></div></template>
+        <template id="copy-dap"><p>每条最多 1024 B。默认 00 F0 查询能力；目标访问前需配置 SWD 引脚。</p></template>
+        <template id="copy-ota-upload"><p>选择 176 B manifest 与对应的 .bin。设备验证签名与完整镜像，并按设备检查点续传。上传成功后单独激活。</p></template>
+        <template id="copy-ota-fields"><label>签名 manifest<input type="file" name="manifest" required></label><label>C5 固件<input type="file" name="image" accept=".bin" required></label></template>
+        <template id="copy-ota-recovery"><p>新镜像需在 45 秒内通过认证并确认启动，否则设备回滚。不要将外部 MCU 镜像发送到 C5 自身更新槽。</p></template>
+        <template id="copy-target-ota-upload"><p>先配置 UART 或 SPI 引脚，再读取目标能力。上传单个签名包：184 B manifest 紧接目标镜像。C5 与目标更新代理分别验证签名；目标端负责试启动确认和回滚。目标板尚未完成硬件验收。</p></template>
+        <template id="copy-target-ota-fields"><label>目标链路<select name="target-protocol"><option value="2">UART</option><option value="3">SPI</option></select></label><label>完整签名包<input type="file" name="target-package" accept=".tbmcu,.bin,application/octet-stream" required></label></template>
+        <template id="copy-target-ota-recovery"><p>激活只重启外部 MCU，不重启 C5。请求结果未知时先读目标状态，再决定是否重试。</p></template>
+        <template id="copy-wifi-tuning"><p>Gateway 会核对双方引脚占用并测量五轮。只有较差链路的评分提升至少 10 分才会尝试切换。</p></template>
+        <template id="copy-wifi-ap-scan"><p>候选网络扫描由 STA C5 执行。请选择 STA 设备。</p></template>
+        <template id="copy-wifi-scan"><p>只扫描设备配置的 SSID；五轮 RSSI 中位数、观测次数和样本年龄来自 C5 本机扫描。</p></template>
       </main>
       <main id="prototype-view" hidden>
-      <!-- 可见错误节点：错误只写 #announcer（屏幕阅读器专用，视觉上 1x1 裁剪）时，
-           视力正常的用户在 Gateway 停止等失败场景下看不到任何提示。 -->
       <p class="inline-message error" id="prototype-error" hidden></p>
       <section class="page-heading" aria-labelledby="page-title">
         <div>

@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { exchangeAfterRevocation } from './pending-exchange.mjs';
 
 // TETHERBENCH_TARGET_URL 指向外部实现时只发请求；未设置时自启 Node 参考实现。
 const externalUrl = process.env.TETHERBENCH_TARGET_URL;
@@ -60,14 +61,59 @@ function uniqueId(prefix) {
 // 以 close 为终止事件（它晚于 data），避免尾部 RST 先到导致拿到空串。
 function rawSend(requestText, { timeoutMs = 5000 } = {}) {
   const { port } = new URL(baseUrl);
+  return rawExchange(Number(port), requestText, timeoutMs).then(({ data }) => data);
+}
+
+function rawExchange(port, requestText, timeoutMs = 5000) {
   return new Promise((resolve) => {
-    const socket = net.connect(Number(port), '127.0.0.1', () => socket.write(requestText));
+    const startedAt = Date.now();
+    const socket = net.connect(port, '127.0.0.1');
     let data = '';
+    let timedOut = false;
     socket.setEncoding('latin1');
+    socket.on('connect', () => socket.write(requestText));
     socket.on('data', (chunk) => { data += chunk; });
     socket.on('error', () => {});
-    socket.on('close', () => resolve(data));
-    setTimeout(() => { socket.destroy(); resolve(data); }, timeoutMs);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      socket.destroy();
+    }, timeoutMs);
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve({ data, closed: !timedOut, elapsedMs: Date.now() - startedAt });
+    });
+  });
+}
+
+function dripRequestUntilClose(port, requestText, byte, intervalMs, timeoutMs, maxWrites = Infinity) {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const socket = net.connect(port, '127.0.0.1');
+    let data = '';
+    let timedOut = false;
+    let drip;
+    let writes = 0;
+    socket.setEncoding('latin1');
+    socket.on('connect', () => {
+      socket.write(requestText);
+      drip = setInterval(() => {
+        if (socket.destroyed) return;
+        socket.write(byte);
+        writes += 1;
+        if (writes >= maxWrites) clearInterval(drip);
+      }, intervalMs);
+    });
+    socket.on('data', (chunk) => { data += chunk; });
+    socket.on('error', () => {});
+    const timer = setTimeout(() => {
+      timedOut = true;
+      socket.destroy();
+    }, timeoutMs);
+    socket.on('close', () => {
+      clearTimeout(timer);
+      clearInterval(drip);
+      resolve({ data, closed: !timedOut, elapsedMs: Date.now() - startedAt, writes });
+    });
   });
 }
 
@@ -118,13 +164,172 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
   before(async () => {
     if (externalUrl) {
       baseUrl = externalUrl;
-      const health = await api('/api/v1/health');
-      assert.equal(health.status, 200, `external target at ${baseUrl} did not answer /api/v1/health`);
+      const target = new URL(baseUrl);
+      const health = await rawExchange(Number(target.port), [
+        'GET /api/v1/health HTTP/1.1',
+        `Host: ${target.host}`,
+        'Connection: close',
+        '',
+        '',
+      ].join('\r\n'));
+      assert.ok(health.closed, `external target at ${baseUrl} did not close its health probe`);
+      assert.equal(firstStatus(health.data), 200, `external target at ${baseUrl} did not answer /api/v1/health`);
     } else {
       ({ instance: server, url: baseUrl } = await startNodeServer());
     }
   });
   after(() => stopServer());
+
+  it('closes connections above the shared TCP limit', async () => {
+    const port = Number(new URL(baseUrl).port);
+    const limit = vectors.transportLimits.maxConnections;
+    const sockets = await Promise.all(Array.from({ length: limit + 1 }, () => new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('connect', () => resolve(socket));
+      socket.once('error', () => resolve(socket));
+    })));
+    try {
+      await delay(250);
+      const open = sockets.filter((socket) => !socket.destroyed);
+      assert.equal(open.length, limit,
+        `the gateway should admit exactly ${limit} connections and close the overflow connection, got ${open.length}`);
+      assert.ok(sockets.some((socket) => socket.destroyed),
+        `the connection above the ${limit}-connection limit must be closed`);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+    }
+  });
+
+  it('returns 429 before boundary checks at the shared concurrent-request limit and releases capacity', async () => {
+    const port = Number(new URL(baseUrl).port);
+    const limit = vectors.transportLimits.maxConcurrentRequests;
+    const sockets = [];
+    const deviceId = uniqueId('request-limit');
+    await registerDevice({ ...vectors.device, id: deviceId });
+    try {
+      try {
+        for (let index = 0; index < limit; index += 1) {
+          const socket = await new Promise((resolve, reject) => {
+            const connection = net.connect(port, '127.0.0.1');
+            connection.once('connect', () => resolve(connection));
+            connection.once('error', reject);
+          });
+          socket.on('error', () => {});
+          sockets.push(socket);
+          socket.write([
+            'POST /api/v1/devices HTTP/1.1',
+            rawHost(),
+            'Content-Type: application/json',
+            'Content-Length: 100',
+            'Connection: keep-alive',
+            '',
+            '{',
+          ].join('\r\n'));
+        }
+        await delay(100);
+        const rejectedHost = vectors.requestLimitPrecedence;
+        const precedence = await rawExchange(port, [
+          'GET /api/v1/health HTTP/1.1',
+          `Host: ${rejectedHost.invalidHost}`,
+          'Connection: close',
+          '',
+          '',
+        ].join('\r\n'));
+        assert.ok(precedence.closed, 'request-limit rejection must close the invalid-host connection');
+        assert.equal(firstStatus(precedence.data), rejectedHost.status,
+          'request admission takes precedence over the invalid Host check');
+        assert.equal(JSON.parse(rawBodyOf(precedence.data)).error.code, rejectedHost.errorCode);
+
+        const overflow = await rawExchange(port, [
+          `POST /api/v1/devices/${deviceId}/sessions HTTP/1.1`,
+          rawHost(),
+          'Content-Length: 100',
+          'Connection: close',
+          '',
+          '{',
+        ].join('\r\n'), vectors.transportLimits.bodyDrainTimeoutMs + 1000);
+        assert.ok(overflow.closed, 'over-limit request connection must close cleanly');
+        assert.ok(overflow.elapsedMs <= vectors.transportLimits.bodyDrainTimeoutMs + 1000,
+          'over-limit response must arrive within the bounded request-body drain deadline');
+        assert.equal(firstStatus(overflow.data), 429);
+        assert.match(overflow.data.split('\r\n\r\n', 1)[0], /connection:\s*close/i);
+        assert.equal(JSON.parse(rawBodyOf(overflow.data)).error.code, 'request_limit');
+      } finally {
+        for (const socket of sockets) socket.destroy();
+      }
+      await delay(100);
+      const acquired = await api(`/api/v1/devices/${deviceId}/sessions`, { method: 'POST' });
+      assert.equal(acquired.status, 201,
+        'the over-limit session request must not be routed and create a session');
+      await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
+      assert.equal((await api('/api/v1/health')).status, 200, 'request capacity must be returned after disconnect');
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await cleanupDevice(deviceId);
+    }
+  });
+
+  it('applies absolute header and JSON-body receive deadlines to slow drips', { timeout: 20_000 }, async () => {
+    const port = Number(new URL(baseUrl).port);
+    const headerTimeoutMs = vectors.transportLimits.headerTimeoutMs;
+    const bodyTimeoutMs = vectors.transportLimits.jsonBodyTimeoutMs;
+    const headerAllowanceMs = headerTimeoutMs + 2500;
+    const bodyAllowanceMs = bodyTimeoutMs + 2500;
+    const intervalMs = 200;
+    const headerRequest = [
+      'GET /api/v1/health HTTP/1.1',
+      rawHost(),
+      'X-Slow: ',
+    ].join('\r\n');
+    const bodyRequest = [
+      'POST /api/v1/devices HTTP/1.1',
+      rawHost(),
+      'Content-Type: application/json',
+      'Content-Length: 100',
+      '',
+      ' ',
+    ].join('\r\n');
+    const [header, body] = await Promise.all([
+      dripRequestUntilClose(port, headerRequest, 'a', intervalMs, headerAllowanceMs),
+      dripRequestUntilClose(port, bodyRequest, ' ', intervalMs, bodyAllowanceMs),
+    ]);
+    for (const [label, result, timeoutMs, allowanceMs] of [
+      ['header', header, headerTimeoutMs, headerAllowanceMs],
+      ['body', body, bodyTimeoutMs, bodyAllowanceMs],
+    ]) {
+      assert.ok(result.closed, `${label} drip connection must close at its absolute deadline (${result.elapsedMs} ms, ${result.data.length} response bytes)`);
+      assert.ok(result.elapsedMs >= timeoutMs - 1500,
+        `${label} closed before its deadline (${result.elapsedMs} ms)`);
+      assert.ok(result.elapsedMs <= allowanceMs,
+        `${label} exceeded its absolute receive budget (${result.elapsedMs} ms)`);
+      const status = firstStatus(result.data);
+      assert.ok(status === 0 || (status >= 400 && status < 500),
+        `${label} timeout must not be reported as success, got ${status}`);
+    }
+  });
+
+  it('keeps slow-drip oversized-body errors within the shared absolute drain deadline', async () => {
+    const port = Number(new URL(baseUrl).port);
+    const drainTimeoutMs = vectors.transportLimits.bodyDrainTimeoutMs;
+    const result = await dripRequestUntilClose(port, [
+      'POST /api/v1/devices HTTP/1.1',
+      rawHost(),
+      'Content-Type: application/json',
+      `Content-Length: ${vectors.limits.maxBodyBytes + 1}`,
+      '',
+      'x',
+    ].join('\r\n'), 'y', 1500, drainTimeoutMs + 1500, 1);
+    // The first byte is sent with the headers and the delayed byte arrives before
+    // the deadline. A renewed 2s read timeout would wait until after that budget.
+    if (!externalUrl) assert.equal(result.writes, 1, 'the reference must receive the delayed drain byte');
+    assert.ok(result.closed, 'rejected body connection must close after bounded draining');
+    assert.ok(result.elapsedMs <= drainTimeoutMs + 750,
+      `body drain exceeded its absolute deadline (${result.elapsedMs} ms)`);
+    assert.equal(firstStatus(result.data), 413);
+    assert.match(result.data.split('\r\n\r\n', 1)[0], /connection:\s*close/i,
+      'an incomplete rejected body must close the connection cleanly');
+    assert.equal(JSON.parse(rawBodyOf(result.data)).error.code, 'body_too_large');
+  });
 
   it('reports prototype health from VERSION', async () => {
     const health = await api('/api/v1/health');
@@ -170,14 +375,41 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     await cleanupDevice(goodOrigin.body.id);
   });
 
+  it('requires Origin to match the actual Host and rejects an explicitly empty Origin', async () => {
+    const port = new URL(baseUrl).port;
+    for (const host of vectors.originBoundary.hosts) {
+      const sendOrigin = (origin) => rawSend([
+        'GET /api/v1/health HTTP/1.1',
+        `Host: ${host}:${port}`,
+        `Origin: ${origin}`,
+        'Connection: close', '', '',
+      ].join('\r\n'));
+      assert.equal(firstStatus(await sendOrigin(`http://${host}:${port}`)), 200);
+      const otherHost = vectors.originBoundary.hosts.find((candidate) => candidate !== host);
+      for (const origin of ['', 'null', `http://${otherHost}:${port}`]) {
+        const response = await sendOrigin(origin);
+        assert.equal(firstStatus(response), vectors.originBoundary.status, `${host}: Origin ${JSON.stringify(origin)}`);
+        assert.match(response, new RegExp(vectors.originBoundary.errorCode));
+      }
+    }
+  });
+
   it('completes the device and session lifecycle', async () => {
     const id = uniqueId('lifecycle');
     const registered = await registerDevice({ ...vectors.device, id });
+    const assertPublicDevice = (device, sessionActive) => {
+      assert.deepEqual(Object.keys(device).sort(), [...vectors.publicDeviceFields].sort());
+      assert.equal(device.id, id);
+      assert.equal(device.name, vectors.device.name);
+      assert.deepEqual(device.capabilities, vectors.device.capabilities);
+      assert.equal(device.connected, true);
+      assert.equal(device.sessionActive, sessionActive);
+      assert.ok(typeof device.lastSeenAt === 'string');
+      assert.ok(Number.isFinite(Date.parse(device.lastSeenAt)), 'lastSeenAt must be a parseable timestamp');
+    };
     try {
-      assert.equal(registered.connected, true);
-      assert.equal(registered.sessionActive, false);
+      assertPublicDevice(registered, false);
       assert.equal('sessionId' in registered, false, 'internal session id must not leak');
-      assert.deepEqual(registered.capabilities, vectors.device.capabilities);
 
       const listed = await api('/api/v1/devices');
       assert.equal(listed.status, 200);
@@ -190,11 +422,12 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       assert.equal(duplicate.status, 409);
       assert.equal(duplicate.body.error.code, 'device_exists');
 
+      await delay(2);
       const heartbeat = await api(`/api/v1/devices/${id}/heartbeat`, { method: 'POST' });
       assert.equal(heartbeat.status, 200);
-      assert.equal(heartbeat.body.id, id);
-      assert.ok(typeof heartbeat.body.lastSeenAt === 'string');
-      assert.ok(Number.isFinite(Date.parse(heartbeat.body.lastSeenAt)), 'lastSeenAt must be a parseable timestamp');
+      assertPublicDevice(heartbeat.body, false);
+      assert.ok(Date.parse(heartbeat.body.lastSeenAt) > Date.parse(registered.lastSeenAt),
+        'heartbeat must refresh lastSeenAt');
 
       const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
       assert.equal(acquired.status, 201);
@@ -204,6 +437,10 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       const busy = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
       assert.equal(busy.status, 409);
       assert.equal(busy.body.error.code, 'session_busy');
+
+      const activeHeartbeat = await api(`/api/v1/devices/${id}/heartbeat`, { method: 'POST' });
+      assert.equal(activeHeartbeat.status, 200);
+      assertPublicDevice(activeHeartbeat.body, true);
 
       const afterAcquire = await api('/api/v1/devices');
       assert.equal(afterAcquire.body.devices.find((device) => device.id === id).sessionActive, true);
@@ -278,6 +515,23 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     });
     assert.equal(wrongType.status, 415);
     assert.equal(wrongType.body.error.code, 'unsupported_media_type');
+  });
+
+  it('preserves U+0085 around device names in the response and device list', async () => {
+    const id = uniqueId('name-nel');
+    const { input, stored } = vectors.nameTrim.nelWrapped;
+    try {
+      const registered = await api('/api/v1/devices', {
+        method: 'POST', body: { ...vectors.device, id, name: input },
+      });
+      assert.equal(registered.status, 201);
+      assert.equal(registered.body.name, stored);
+
+      const listed = await api('/api/v1/devices');
+      assert.equal(listed.body.devices.find((device) => device.id === id)?.name, stored);
+    } finally {
+      await cleanupDevice(id);
+    }
   });
 
   it('enforces the 16 KiB body limit without buffering unbounded input', async () => {
@@ -641,6 +895,59 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     await cleanupDevice(JSON.parse(payload).id);
   });
 
+  it('never routes HTTP requests hidden inside a rejected encoded body', async () => {
+    const vector = vectors.unsupportedEncodingBody;
+    for (const framing of vector.framings) {
+      const id = uniqueId('encoded-body');
+      await registerDevice({ ...vectors.device, id });
+      try {
+        const hidden = [
+          `DELETE /api/v1/devices/${id} HTTP/1.1`, rawHost(),
+          'Connection: keep-alive', '', '',
+        ].join('\r\n');
+        const body = framing === 'chunked'
+          ? `${Buffer.byteLength(hidden).toString(16)}\r\n${hidden}\r\n0\r\n\r\n` : hidden;
+        const response = await rawSend([
+          'POST /api/v1/devices HTTP/1.1', rawHost(),
+          `Content-Encoding: ${vector.encoding}`,
+          framing === 'chunked' ? 'Transfer-Encoding: chunked' : `Content-Length: ${Buffer.byteLength(hidden)}`,
+          '', body + ['GET /api/v1/health HTTP/1.1', rawHost(), 'Connection: close', '', ''].join('\r\n'),
+        ].join('\r\n'));
+        const statuses = [...response.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((match) => Number(match[1]));
+        assert.ok(JSON.stringify(statuses) === JSON.stringify([vector.status])
+          || JSON.stringify(statuses) === JSON.stringify([vector.status, 200]), `${framing}: unexpected responses ${statuses}`);
+        assert.match(response, new RegExp(vector.errorCode));
+        const listed = await api('/api/v1/devices');
+        assert.ok(listed.body.devices.some((device) => device.id === id), `${framing}: hidden DELETE must never run`);
+      } finally { await cleanupDevice(id); }
+    }
+  });
+
+  it('rejects a pending exchange after its session or owning device is removed', async () => {
+    const vector = vectors.exchangeSessionRevocation;
+    for (const action of vector.actions) {
+      const id = uniqueId('pending-exchange');
+      await registerDevice({ ...vectors.device, id });
+      try {
+        const acquired = await api(`/api/v1/devices/${id}/sessions`, { method: 'POST' });
+        assert.equal(acquired.status, 201);
+        const sessionPath = `/api/v1/sessions/${acquired.body.id}`;
+        const result = await exchangeAfterRevocation(baseUrl, acquired.body.id, vector.data, async () => {
+          const revoked = await api(action === 'release-session' ? sessionPath : `/api/v1/devices/${id}`,
+            { method: 'DELETE' });
+          assert.equal(revoked.status, 200, `${action} must complete before the exchange body`);
+        });
+        assert.equal(result.status, vector.status, action);
+        assert.equal(result.body.error.code, vector.errorCode, action);
+        assert.equal((await api(sessionPath)).status, 404, 'an exchange must not restore a revoked session');
+        const listed = await api('/api/v1/devices');
+        const device = listed.body.devices.find((device) => device.id === id);
+        if (action === 'remove-device') assert.equal(device, undefined);
+        else assert.equal(device.sessionActive, false);
+      } finally { await cleanupDevice(id); }
+    }
+  });
+
   it('serves GET /api/v1/sessions/{id} with the full session lifecycle', async () => {
     // 契约端点表曾漏列这条路由，Go/Rust 因而只实现 DELETE——缺口穿过全部门禁，
     // 因为既有用例从不 GET 它。这不是理论问题：控制台 app.ts 每次加载都调它恢复
@@ -846,6 +1153,44 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     assert.equal(firstStatus(response), 400, `missing Host must yield 400, got ${firstStatus(response)}`);
   });
 
+  it('rejects whitespace between a header field name and its colon', async () => {
+    const malformed = vectors.malformedHeaders.whitespaceBeforeColon;
+    const response = await rawSend([
+      'GET /api/v1/health HTTP/1.1',
+      `${malformed.fieldName}: 127.0.0.1:${new URL(baseUrl).port}`,
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    assert.ok(response.length > 0, 'malformed header must produce a response, not a zero-byte close');
+    assert.equal(firstStatus(response), malformed.status);
+  });
+
+  it('accepts only HTTP OWS around an ASCII decimal Content-Length', { timeout: 15_000 }, async () => {
+    const port = Number(new URL(baseUrl).port);
+    const makeRequest = (value) => [
+      'GET /api/v1/health HTTP/1.1',
+      rawHost(),
+      `Content-Length: ${value}`,
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n');
+
+    const valid = await rawExchange(port, makeRequest(vectors.malformedContentLength.validOuterOws));
+    assert.ok(valid.closed, 'valid Content-Length request must close cleanly');
+    assert.equal(firstStatus(valid.data), 200, 'outer SP/HTAB around decimal digits must be accepted');
+
+    for (const malformed of vectors.malformedContentLength.invalidValues) {
+      const result = await rawExchange(port, makeRequest(malformed.value));
+      assert.ok(result.closed, `${malformed.name}: malformed framing must close cleanly`);
+      assert.equal(firstStatus(result.data), vectors.malformedContentLength.status,
+        `${malformed.name}: invalid Content-Length must yield 400`);
+      assert.match(result.data.split('\r\n\r\n', 1)[0], /connection:\s*close/i,
+        `${malformed.name}: invalid framing must not leave the connection reusable`);
+    }
+  });
+
   it('answers oversized headers with 431 and never with zero bytes', async () => {
     // 2 MiB 超过所有实现的上限（Node llhttp ~16 KiB、Go ~1 MiB、Rust 32 KiB）。
     // 零字节响应会让客户端无法区分"服务拒绝"与"服务崩溃"，违反不变式 6。
@@ -884,7 +1229,7 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     // 唯一的不变式是"不能死锁"：守规矩的客户端发完请求头后阻塞等 100 Continue 才发体，
     // 服务端若同时阻塞在读体上，双方互等到超时。两种处置都不死锁，均合规：
     //   (a) 接受路径：先回 100 Continue，再读体、再回最终响应（Node llhttp、Go、Rust）。
-    //   (b) 拒绝路径：直接回 417（或 4xx）且不读体——既然要拒绝就不发 100，
+    //   (b) 拒绝路径：直接回 417 且不读体——既然要拒绝就不发 100，
     //       客户端拿到最终状态后不会再等 100，同样无死锁（codex gateway-http.md §Expect）。
     // 禁止的是"忽略 Expect 又阻塞读体"——那才会死锁，由差分测试真实等 100 的用例抓。
     const id = uniqueId('expect');
@@ -913,13 +1258,46 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
         const created = JSON.parse(final.slice(bodyStart, final.lastIndexOf('}') + 1));
         assert.equal(created.id, id, 'the registered device must be the one we sent');
       } else {
-        // 处置 (b)：未发 100，必须直接给一个 4xx 终态（417 expectation_not_supported 或其它
-        // 拒绝码），且不得是 2xx——没读体就声称成功会留下未消费字节，污染 keep-alive。
-        assert.ok(status >= 400 && status < 500,
-          `without a 100 Continue the final status must be a 4xx rejection, got ${status}`);
+        // 处置 (b)：未发 100，必须直接拒绝 Expect，且不得声称请求成功。
+        assert.equal(status, vectors.expectation.status,
+          `without a 100 Continue the final status must be 417, got ${status}`);
       }
     } finally {
       await cleanupDevice(id);
+    }
+  });
+
+  it('rejects unknown and repeated Expect values without waiting for a body', { timeout: 15_000 }, async () => {
+    const port = Number(new URL(baseUrl).port);
+    const payload = JSON.stringify({ ...vectors.device, id: uniqueId('expect-rejected') });
+    const cases = [
+      ['unknown value', [vectors.expectation.unknown], Buffer.byteLength(payload)],
+      ['repeated field lines', vectors.expectation.duplicateLines, Buffer.byteLength(payload)],
+      ['valid and unknown field lines', vectors.expectation.mixedLines, Buffer.byteLength(payload)],
+      ['comma-list value', [vectors.expectation.commaList], Buffer.byteLength(payload)],
+      ['100-continue without a body', [vectors.expectation.validContinue], 0],
+    ];
+
+    for (const [label, values, contentLength] of cases) {
+      const request = [
+        'POST /api/v1/devices HTTP/1.1',
+        rawHost(),
+        'Content-Type: application/json',
+        `Content-Length: ${contentLength}`,
+        ...values.map((value) => `Expect: ${value}`),
+        'Connection: close',
+        '',
+        '',
+      ].join('\r\n');
+      const result = await rawExchange(port, request, 3500);
+      const responseHead = result.data.split('\r\n\r\n', 1)[0];
+      assert.ok(result.closed, `${label}: the rejected request must close cleanly`);
+      assert.equal(firstStatus(result.data), vectors.expectation.status,
+        `${label}: Expect must be rejected with 417`);
+      assert.doesNotMatch(responseHead, /HTTP\/1\.[01] 100 Continue/i,
+        `${label}: unsupported expectations must not receive 100 Continue`);
+      assert.match(responseHead, /connection:\s*close/i,
+        `${label}: the unread request body requires a closed connection`);
     }
   });
 
@@ -947,6 +1325,52 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       + `yielding 404 for the unknown device); got ${first}. A 200 or a missing response means `
       + `the body-trailing bytes were mis-framed — request smuggling.`,
     );
+  });
+
+  it('applies the selected CL+TE framing policy before Expect and Content-Encoding', async () => {
+    const policy = vectors.clTeCombinedPriority;
+    const id = uniqueId('clte-hidden');
+    await registerDevice({ ...vectors.device, id });
+    try {
+      const hidden = [
+        `DELETE /api/v1/devices/${id} HTTP/1.1`, rawHost(), 'Connection: keep-alive', '', '',
+      ].join('\r\n');
+      const chunked = `${Buffer.byteLength(hidden).toString(16)}\r\n${hidden}\r\n0\r\n\r\n`;
+      const trailing = ['GET /api/v1/health HTTP/1.1', rawHost(), 'Connection: close', '', ''].join('\r\n');
+      const send = async (extraHeaders) => rawExchange(Number(new URL(baseUrl).port), [
+        'POST /api/v1/devices HTTP/1.1', rawHost(), 'Content-Length: 30',
+        'Transfer-Encoding: chunked', ...extraHeaders, 'Connection: keep-alive', '', '',
+      ].join('\r\n') + chunked + trailing);
+
+      const expectation = await send([`Expect: ${policy.unknownExpectation}`]);
+      const encoding = await send([`Content-Encoding: ${policy.unsupportedEncoding}`]);
+      for (const [label, result] of [['Expect', expectation], ['Content-Encoding', encoding]]) {
+        assert.ok(result.closed, `${label}: the rejected request must close cleanly`);
+        assert.ok(result.data.length > 0, `${label}: must send a response before closing`);
+      }
+      const statuses = [firstStatus(expectation.data), firstStatus(encoding.data)];
+      assert.ok(
+        JSON.stringify(statuses) === JSON.stringify(policy.directRejectStatuses)
+          || JSON.stringify(statuses) === JSON.stringify(policy.transferEncodingPriorityStatuses),
+        `CL+TE must use one policy consistently; got [${statuses}], expected `
+          + `${JSON.stringify(policy.directRejectStatuses)} or ${JSON.stringify(policy.transferEncodingPriorityStatuses)}`,
+      );
+      assert.doesNotMatch(expectation.data, /HTTP\/1\.[01] 100 Continue/i,
+        'an unsupported expectation must never receive 100 Continue');
+      assert.match(expectation.data.split('\r\n\r\n', 1)[0], /connection:\s*close/i,
+        'the rejected expectation must close with the unread body');
+      const encodingStatuses = [...encoding.data.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((match) => Number(match[1]));
+      if (encodingStatuses.length === 1) {
+        assert.match(encoding.data.split('\r\n\r\n', 1)[0], /connection:\s*close/i,
+          'a single response must close cleanly when the encoded body is not drained');
+      } else {
+        assert.deepEqual(encodingStatuses, [policy.transferEncodingPriorityStatuses[1], 200],
+          'a reused connection may serve only the trailing health request after draining the chunked body');
+      }
+      const listed = await api('/api/v1/devices');
+      assert.ok(listed.body.devices.some((device) => device.id === id),
+        'the hidden DELETE inside the chunked request body must never run');
+    } finally { await cleanupDevice(id); }
   });
 
   it('rejects duplicate conflicting Content-Length values', async () => {

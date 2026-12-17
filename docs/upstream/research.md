@@ -1,16 +1,20 @@
 # 上游项目与版本研究
 
-上游版本核对日期：**2026-11-22**（"官方稳定信息"列未于本轮重新核对，仅代表该日所查）。本机检查列于 **2026-12-03** 复核。版本只代表核对当日查到的官方资料，不构成兼容性实测。源代码复用前仍需单独核实许可证、修改路径、NOTICE 和目标平台支持。
+上游工具链版本于 **2026-12-15** 按官方发布页和 npm registry 核对。版本信息只表示当日的官方版本，不等于项目兼容性实测。固件构建必须保留 ESP-IDF 指定的配套工具版本；不能按数字大小单独替换 SDK 内的 Python、CMake、Ninja 或交叉编译器。
 
 ## 工具链快照
 
-| 项目 | 官方稳定信息（2026-11-22，未复核） | 本机检查（2026-12-03） | 结论 |
-|---|---|---|---|
-| Node.js | v26.13.1 与 v24.22.3 均为 LTS 线最新版本 | v24.14.0，测试可用 | 参考实现与全部测试按 Node 24+ 运行（以类型擦除直接跑 `.ts`）；本机版本落后于上游补丁，未改系统安装 |
-| Rust | 1.100.0 于 2026-11-12 发布 | rustc/cargo 1.99.1 | 已构建 `gateway-rs/`（仅 std），通过一致性 30/0、差分 13/0 |
-| Go | 1.27.4 于 2026-11-10 发布 | 1.27.3，`GOPROXY=goproxy.cn` | 已构建 `gateway-go/`（仅标准库），通过一致性 30/0；ADR 0001 等价实验据此完成 |
-| ESP-IDF | v6.1.1 于 2026-11-16 发布，官方发布说明列出 C5/P4 支持 | 本轮未构建固件 | Probe C5/P4 以 v6.1.1 为基线；固件构建所需的本机环境（ESP-IDF 版本与工具链）见 [环境记录](../development/environment.md)，不在此固化安装路径 |
-| GitHub CLI | gh 2.105.0 | 2.105.0，已认证（账号 loopgap，含 repo/workflow 权限） | 可读写仓库与 CI；2026-11-22 的 401 已解除。分支保护等设置仍需所有者授权 |
+| 项目 | 官方稳定版本（2026-12-15） | 项目使用与迁移决定 |
+|---|---|---|
+| Node.js | v26.15.0 LTS；v24.24.0 是当前 v24 LTS | `package.json` 要求 Node 24.24.0+，CI 主 Node 检查固定验证最低版本 24.24.0。2026-12-15 工具链快照中的 Node 24.24.0 与 26.15.0 使用 npm 12.2.3 各通过 `npm run check` 610/610；后续工作区结果见[前后端续检](../TASK_BOARD.md#前后端续检与修复验收) |
+| npm | 12.2.3（latest） | 工作区隔离安装的 npm CLI。干净锁文件安装和项目检查结果记录于 2026-12-15 任务看板 |
+| `@types/node` | 24.19.5（Node 24 类型线最新补丁） | `package.json` 保持 Node 24 类型目标，锁文件固定到 24.19.5 |
+| Go | 1.27.5 | `gateway-go/go.mod` 要求 Go 1.27；便携 Go 1.27.5 已通过单测、vet、格式检查、构建、契约和差分检查 |
+| Rust | 1.100.1 | `gateway-rs/` 使用 Rust stable 和标准库；CI 同时检查 rustfmt 与 clippy。隔离工具链迁移记录在 2026-12-14 任务看板 |
+| Python | 3.15.3 | 工作区隔离运行时已安装 CI 固定依赖并通过 C5、P4 主机检查。ESP-IDF Python 属于 SDK 环境，不单独替换 |
+| CMake | 4.5.1 | 独立安装已完成版本与归档校验，因没有项目消费者，于 2026-12-14 清理了安装目录并保留校验材料。[ESP-IDF 6.1.1 工具清单](https://github.com/espressif/esp-idf/blob/v6.1.1/tools/tools.json)指定 CMake 4.0.3，固件构建沿用 SDK 配套版本 |
+| Ninja | 1.13.2 | [ESP-IDF 6.1.1 工具清单](https://github.com/espressif/esp-idf/blob/v6.1.1/tools/tools.json)指定 Ninja 1.12.1，固件构建沿用 SDK 配套版本 |
+| ESP-IDF | 本项目以 v6.1.1 为基线 | 固件构建所需的本机环境见[开发环境记录](../development/environment.md)，仓库不固化机器安装路径 |
 
 固件主机侧 Python 检查所用的 `cryptography`/`pyocd` 版本由 CI 固定（见 `.github/workflows/ci.yml`），不要求开发者本机预装。版本来源链接见下方。
 
@@ -57,15 +61,22 @@ Go 侧原生调试库的核查结果（这是 Rust vs Go 集成成本对比的�
 
 **若最终走 probe-rs**：按 AGENTS.md，为 std-only 的 `gateway-rs/` 破例引入依赖需单独 ADR（建议编号 0004：调试后端接入路径），把上述推理与未验证清单写入。
 
-**前端选型实验（未开始）**：应先用同一个真实设备列表/会话页面比较依赖、增量构建、类型检查和渲染成本，之前不引入完整组件集。当前 `apps/console/` 是零依赖、无构建步的原生 HTML/CSS/JS，尚未与任何前端框架做过对照实验，故前端选型保持未验证。
+**前端选型实验（截至 2026-12-03 未开始）**：应先用同一个真实设备列表/会话页面比较依赖、增量构建、类型检查和渲染成本，之前不引入完整组件集。当前 `apps/console/` 使用 TypeScript 源码，`npm run build:web` 生成浏览器 JavaScript；尚未与任何前端框架做过对照实验，故前端选型保持未验证。
 
 ## 官方版本来源
 
 - [Go 官方发布历史](https://go.dev/doc/devel/release)
 - [Rust 官方发布公告](https://blog.rust-lang.org/releases/)
 - [Node.js 官方版本支持表](https://nodejs.org/en/about/previous-releases)
-- [Node.js v26.13.1 版本档案](https://nodejs.org/en/download/archive/v26.13.1)
-- [Node.js v24.22.3 版本档案](https://nodejs.org/en/download/archive/v24.22.3)
+- [Node.js 官方下载页](https://nodejs.org/en/download/)
+- [Node.js v26.15.0 版本档案与校验文件](https://nodejs.org/dist/v26.15.0/)
+- [Node.js v24.24.0 版本档案与校验文件](https://nodejs.org/dist/v24.24.0/)
+- [npm 12.2.3 发布包](https://www.npmjs.com/package/npm/v/12.2.3)
+- [npm 12 install-scripts 安全文档](https://docs.npmjs.com/cli/v12/commands/npm-install-scripts)
+- [@types/node 24.19.5 发布包](https://www.npmjs.com/package/@types/node/v/24.19.5)
+- [Python 3.15.3 官方发布页](https://www.python.org/downloads/release/python-3153/)
+- [CMake 官方下载页](https://cmake.org/download/)
+- [Ninja 官方发布页](https://github.com/ninja-build/ninja/releases)
 - [ESP-IDF ESP32-C5 v6.1.1 文档](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32c5/index.html)
 - [OpenOCD CMSIS-DAP TCP 后端源码及报文定义](https://openocd.org/doc/doxygen/html/cmsis__dap__tcp_8c_source.html)
 - [actions/checkout v7.0.1 发布](https://github.com/actions/checkout/releases/tag/v7.0.1)
@@ -82,3 +93,9 @@ Go 侧原生调试库的核查结果（这是 Rust vs Go 集成成本对比的�
 - [kvth/swd-to-go](https://github.com/kvth/swd-to-go)、[goocd/goocd](https://github.com/goocd/goocd)、[karalabe/hid](https://github.com/karalabe/hid)（Go 侧替代，均不可用，见上表）
 - [ARM CMSIS-DAP 规范](https://github.com/ARM-software/CMSIS-DAP)（Apache-2.0）
 - [pyOCD remote probe protocol](https://github.com/pyocd/pyOCD)（Apache-2.0，仅 ARM）
+
+## Node 静态资源缓存依据（2026-12-14）
+
+已核对 Node.js v24.15.0 官方 [`fs`](https://nodejs.org/download/release/v24.15.0/docs/api/fs.html) 与 [`http`](https://nodejs.org/download/release/v24.15.0/docs/api/http.html) 文档。异步 callback 和 Promise 文件系统 API（`FSWatcher` 除外）使用 libuv 线程池；`fs.readFile()` 会把整个文件读入内存。`stat(..., { bigint: true })` 才提供纳秒字段，时间精度仍取决于平台。HTTP 响应可直接写入 Buffer。
+
+这支持缓存固定的小型静态资源以减少重复文件读取和 Buffer 分配，但缓存命中仍执行 `stat`。文档不证明本地吞吐收益，性能结论以 [ADR 0013](../adr/0013-node-static-asset-cache.md) 中本机配对测量为准。

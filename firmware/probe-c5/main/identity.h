@@ -22,8 +22,8 @@ extern "C" {
 typedef struct {
     const char *firmware_name;
     const char *firmware_version; /* honest label while unbuilt; not a release version */
-    const char *board_name;       /* from the board profile; "" until the board is identified */
-    bool board_identified;
+    const char *board_name;       /* from the complete compiled board profile */
+    bool board_identified;        /* profile-complete flag, not chip-detection status */
 } probe_identity_t;
 
 /* Returns the static identity. Never NULL. */

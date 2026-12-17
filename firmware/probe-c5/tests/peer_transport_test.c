@@ -136,7 +136,7 @@ static void prepare_reply(const uint8_t *body, size_t size)
     size_t response_size = tb_encode(response, &request, is("remote-error") ? TB_BUSY : TB_OK, request.size);
     char length_text[16];
     snprintf(length_text, sizeof length_text, "%u", (unsigned)response_size);
-    const char *length = is("signed-length") ? "+26" : is("overflow-length") ? "18446744073709551616" : length_text;
+    const char *length = is("signed-length") ? "+26" : is("overflow-length") ? "18446744073709551642" : length_text;
     const char *type = is("wrong-type") ? "application/octet-stream garbage" : "application/octet-stream";
     const char *extra = is("close")                 ? "Connection: keep-alive, cLoSe\r\n"
                         : is("duplicate-length")    ? "Content-Length: 26\r\n"

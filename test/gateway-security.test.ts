@@ -1,10 +1,44 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { Socket } from 'node:net';
 import type { ClientRequest, IncomingMessage, Server } from 'node:http';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { createGatewayServer } from '../apps/gateway/server.ts';
+import { C5Registry } from '../apps/gateway/c5.ts';
+import { P4Bridge } from '../apps/gateway/p4-bridge.ts';
+import { createGatewayServer, installShutdownHandlers } from '../apps/gateway/server.ts';
+
+function trackShutdownResources(server: Server, registry: C5Registry, bridge: P4Bridge) {
+  let forcedConnections = 0;
+  let closeEvents = 0;
+  let registryCloses = 0;
+  let bridgeCloses = 0;
+  const closeAllConnections = server.closeAllConnections.bind(server);
+  const registryClose = registry.close.bind(registry);
+  const bridgeClose = bridge.close.bind(bridge);
+  server.closeAllConnections = () => { forcedConnections++; closeAllConnections(); };
+  registry.close = () => { registryCloses++; registryClose(); };
+  bridge.close = () => { bridgeCloses++; bridgeClose(); };
+  server.once('close', () => { closeEvents++; });
+  return () => ({ forcedConnections, closeEvents, registryCloses, bridgeCloses });
+}
+
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return address.port;
+}
+
+function closeServer(server: Server): Promise<void> {
+  server.closeAllConnections();
+  if (!server.listening) return Promise.resolve();
+  return new Promise<void>((resolve) => server.close(() => resolve()));
+}
 
 async function gateway(t: TestContext): Promise<{ server: Server; base: string }> {
   const server = createGatewayServer();
@@ -170,6 +204,30 @@ test('Gateway closes a rejected unread body instead of retaining its connection'
   } finally { pending.request.destroy(); }
 });
 
+test('Gateway drains unread bodies before sending unexpected error responses', async (t) => {
+  const registry = new C5Registry([], { discovery: async () => [] });
+  const failure = new Error('Injected registry failure.');
+  t.mock.method(registry, 'record', () => { throw failure; });
+  const logged = t.mock.method(console, 'error', () => {});
+  const server = createGatewayServer({ c5Registry: registry });
+  const port = await listen(server);
+  t.after(() => closeServer(server));
+  let bodyEndedBeforeResponse = false;
+  server.prependListener('request', (request, response) => {
+    response.once('prefinish', () => { bodyEndedBeforeResponse = request.readableEnded; });
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const pending = send(base, '/api/v1/c5/probe/bus', {
+    headers: { 'Content-Type': 'application/json', 'Content-Length': '16384' }, body: 'x'.repeat(16384),
+  });
+  const response = await pending.response;
+  assert.equal(response.headers.connection, 'close');
+  assert.deepEqual(await result(response), { status: 500, code: 'internal_error' });
+  assert.equal(bodyEndedBeforeResponse, true);
+  assert.equal(logged.mock.calls[0]?.arguments[0], failure);
+  assert.equal((await fetch(base + '/api/v1/health')).status, 200);
+});
+
 test('Gateway bounds concurrent HTTP work while preserving completed request capacity', async (t) => {
   const { server, base } = await gateway(t);
   const stalled: ClientRequest[] = [];
@@ -195,22 +253,17 @@ test('Gateway bounds concurrent HTTP work while preserving completed request cap
 });
 
 test('in-flight requests during graceful shutdown still pass the Host allow-list', async (t) => {
-  // server.address() 在 close() 之后返回 null。若每个请求都现读它，优雅关闭期间
-  // 已建立连接上派发的 in-flight 请求会回落到硬编码的 4173，于是 Host 白名单校验
-  // 整个失效——实测症状是非默认端口上得到一条没有任何日志的 421 invalid_host。
-  // 修复是 listening 时把端口固化进 boundPort。本用例用一条真实的、在 close() 之后
-  // 才发出请求的 keep-alive 连接来钉住这一点。
-  //
-  // 不复用 gateway() helper：它的 t.after 会对已 close 的 server 再 close 一次，
-  // 而 Node 对此回 ERR_SERVER_NOT_RUNNING，会让一个本该通过的用例报错。
+  // 在 request 事件派发前关闭监听器，确保请求处理开始时 server.address() 已为 null。
   const server = createGatewayServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const port = address.port;
+  const port = await listen(server);
   assert.notEqual(port, 4173, 'this case is only meaningful on a non-default port');
   t.after(() => { server.closeAllConnections(); });
 
+  let addressAfterClose: ReturnType<Server['address']> | undefined;
+  server.prependOnceListener('request', () => {
+    server.close();
+    addressAfterClose = server.address();
+  });
   const socket = new Socket();
   await new Promise<void>((resolve, reject) => {
     socket.once('connect', resolve);
@@ -219,20 +272,93 @@ test('in-flight requests during graceful shutdown still pass the Host allow-list
   });
   let received = '';
   socket.setEncoding('latin1');
-  const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()));
+  const closed = new Promise<void>((resolve, reject) => {
+    const deadline = setTimeout(() => reject(new Error('Gateway did not close the HTTP connection.')), 5_000);
+    socket.once('close', () => { clearTimeout(deadline); resolve(); });
+  });
   socket.on('data', (chunk) => { received += chunk; });
 
-  // 连接已建立但请求未发；此刻 close() —— 停止接受新连接，但已建立的连接仍会被服务。
-  server.close();
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.equal(server.address(), null, 'address() must be null after close() for this to be a real regression test');
-
   socket.write(`GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
-  await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 5_000))]);
+  await closed;
   socket.destroy();
 
   const status = Number((received.match(/^HTTP\/1\.[01] (\d{3})/m) ?? [])[1] ?? 0);
+  assert.notEqual(addressAfterClose, undefined, 'the request must be dispatched');
+  assert.equal(addressAfterClose, null, 'the request must be dispatched after close() begins');
   assert.equal(status, 200,
-    `an in-flight request during graceful shutdown must still be served, got ${status || 'ZERO-BYTE'} — `
-    + 'a 421 means the bound port was re-read after close() and fell back to the hardcoded default');
+    `an in-flight request during graceful shutdown must still be served, got ${status || 'ZERO-BYTE'}`);
+});
+
+test('Gateway drains an active request once on the first shutdown signal and closes resources', { timeout: 3000 }, async (t) => {
+  let requestStarted!: () => void;
+  const started = new Promise<void>((resolve) => { requestStarted = resolve; });
+  let finishPortList!: () => void;
+  const waitingForList = new Promise<void>((resolve) => { finishPortList = resolve; });
+  const registry = new C5Registry([], { discovery: async () => [] });
+  const bridge = new P4Bridge({ ports: {
+    async list() { requestStarted(); await waitingForList; return []; },
+    async open() { throw new Error('The shutdown test does not open a serial port.'); },
+  } });
+  const server = createGatewayServer({ c5Registry: registry, p4Bridge: bridge });
+  const resources = trackShutdownResources(server, registry, bridge);
+  const port = await listen(server);
+  t.after(() => closeServer(server));
+  const closed = new Promise<void>((resolve) => server.once('close', resolve));
+  const signals = new EventEmitter();
+  const graceMs = 100;
+  installShutdownHandlers(server, signals, graceMs);
+  assert.equal(signals.listenerCount('SIGINT'), 1);
+  assert.equal(signals.listenerCount('SIGTERM'), 1);
+
+  const pending = send(`http://127.0.0.1:${port}`, '/api/v1/p4', { method: 'GET', headers: { Connection: 'close' } });
+  await started;
+  signals.emit('SIGINT');
+  signals.emit('SIGTERM');
+  assert.equal(signals.listenerCount('SIGINT'), 0);
+  assert.equal(signals.listenerCount('SIGTERM'), 0);
+  finishPortList();
+
+  assert.equal((await result(await pending.response)).status, 200);
+  await closed;
+  assert.deepEqual(resources(), { forcedConnections: 0, closeEvents: 1, registryCloses: 1, bridgeCloses: 1 });
+});
+
+test('Gateway forces an in-flight HTTP request closed after the shutdown grace period', { timeout: 3000 }, async (t) => {
+  let requestStarted!: () => void;
+  const started = new Promise<void>((resolve) => { requestStarted = resolve; });
+  let finishPortList!: () => void;
+  const waitingForList = new Promise<void>((resolve) => { finishPortList = resolve; });
+  const registry = new C5Registry([], { discovery: async () => [] });
+  const bridge = new P4Bridge({ ports: {
+    async list() { requestStarted(); await waitingForList; return []; },
+    async open() { throw new Error('The shutdown test does not open a serial port.'); },
+  } });
+  const server = createGatewayServer({ c5Registry: registry, p4Bridge: bridge });
+  const resources = trackShutdownResources(server, registry, bridge);
+  const port = await listen(server);
+  const socket = new Socket();
+  t.after(() => { socket.destroy(); return closeServer(server); });
+  await new Promise<void>((resolve, reject) => {
+    socket.once('connect', resolve);
+    socket.once('error', reject);
+    socket.connect(port, '127.0.0.1');
+  });
+  socket.write(`GET /api/v1/p4 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+  await started;
+
+  const closed = new Promise<void>((resolve) => server.once('close', resolve));
+  const socketClosed = new Promise<void>((resolve) => socket.once('close', resolve));
+  const signals = new EventEmitter();
+  installShutdownHandlers(server, signals, 40);
+  assert.equal(signals.listenerCount('SIGINT'), 1);
+  assert.equal(signals.listenerCount('SIGTERM'), 1);
+  signals.emit('SIGTERM');
+  signals.emit('SIGINT');
+
+  await socketClosed;
+  await closed;
+  finishPortList();
+  assert.deepEqual(resources(), { forcedConnections: 1, closeEvents: 1, registryCloses: 1, bridgeCloses: 1 });
+  assert.equal(signals.listenerCount('SIGINT'), 0);
+  assert.equal(signals.listenerCount('SIGTERM'), 0);
 });

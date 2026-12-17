@@ -37,7 +37,9 @@
 
 ### 工具链与运行环境
 
-`package.json` 的 Node `>=24` 是声明的运行门槛，不是所有后续大版本的验收清单。现有 Windows Node 24.15.0 的原生退出问题和 24.20.0 对照仍按[已有证据](../upstream/2026-11-29-node-windows-exit.md)解释；不将相同退出码当作同一根因，也不修改全局 Node。ESP-IDF 构建证据仅覆盖实际启用的 6.1.1 环境；CMSIS-DAP 后端、Python 包和系统 USB 驱动仍按各自实际版本独立验收。
+2026-12-14 的 HTTP 请求帧回归要求运行时接受 `Content-Length` 数字两侧合法的 SP/HTAB。Node 24.15.0 对首尾 HTAB 返回 400，Node 24.24.0 与 26.15.0 返回 200；因此 `package.json` 和 CI 的最低 Node 版本更新为 24.24.0。这是已验证的最低版本，不宣称它是上游首次修复的版本，复现证据见 [Node HTTP OWS 核对](../upstream/2026-12-14-node-http-ows.md)。Node 26.15.0 也通过本轮全套检查，但这不验收所有后续大版本。
+
+现有 Windows Node 24.15.0 的原生退出问题和 24.20.0 对照仍按[已有证据](../upstream/2026-11-29-node-windows-exit.md)解释；不将相同退出码当作同一根因，也不修改全局 Node。ESP-IDF 构建证据仅覆盖实际启用的 6.1.1 环境；CMSIS-DAP 后端、Python 包和系统 USB 驱动仍按各自实际版本独立验收。
 
 ## 验收与代价
 

@@ -10,7 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod json;
 use json::Json;
@@ -24,10 +24,17 @@ const MAX_NAME_UTF16: usize = 64;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const HEARTBEAT_TIMEOUT_MS: u64 = 15_000;
 const SWEEP_TICK_MS: u64 = 1_000;
+const MAX_CONNECTIONS: usize = 128;
+const MAX_ACTIVE_REQUESTS: usize = 64;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// 错误响应写完后排空余下请求字节的时限。刻意远短于 IO_TIMEOUT：431/400 已经送达，
 /// 排空只为避免 close 触发 RST，没必要为一个不再发数据的客户端占用线程 30 秒。
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// 请求体排空期限已耗尽后，发送 Connection: close 响应时再短暂消费已到达的字节，
+/// 降低关闭时因残留接收数据触发 RST 的机会，同时不把整个连接再延长 2 秒。
+const CLOSE_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const DEFAULT_PORT: u16 = 4174;
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const JSON_CT: &str = "application/json; charset=utf-8";
@@ -71,11 +78,42 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// 活跃连接数。优雅关闭（不变式 8）要"等待在途请求完成"，就必须知道还有多少在途；
 /// 定长 sleep 只是猜测，既可能过早切断在途请求，也可能白等。
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 /// 关闭宽限期上限：在途请求必须在此期间内收尾，否则强制退出。
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// 唤醒 accept 的轮询间隔。accept 本身是阻塞的（空闲 0% CPU），这里只是唤醒线程
 /// 的休眠粒度，与旧实现"每 1ms 轮询一次 accept"是两回事。
 const WAKE_POLL: Duration = Duration::from_millis(100);
+
+fn reserve_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+struct SlotGuard<'a>(&'a AtomicUsize);
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn acquire_slot(counter: &AtomicUsize, limit: usize) -> Option<SlotGuard<'_>> {
+    reserve_slot(counter, limit).then(|| SlotGuard(counter))
+}
 
 // ---------------------------------------------------------------------------
 // 错误与响应
@@ -139,6 +177,7 @@ fn reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         421 => "Misdirected Request",
+        417 => "Expectation Failed",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -429,11 +468,6 @@ impl Server {
     fn host_allowed(&self, host: &str) -> bool {
         host == format!("127.0.0.1:{}", self.port) || host == format!("localhost:{}", self.port)
     }
-
-    fn origin_allowed(&self, origin: &str) -> bool {
-        origin == format!("http://127.0.0.1:{}", self.port)
-            || origin == format!("http://localhost:{}", self.port)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +681,24 @@ fn read_line_capped<R: BufRead>(
     Ok(Some(Line::Text(String::from_utf8_lossy(&raw).into_owned())))
 }
 
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+fn trim_http_ows(value: &str) -> &str {
+    value.trim_matches(|character| character == ' ' || character == '\t')
+}
+
+fn parse_content_length(value: &str) -> Result<u64, HeadError> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(HeadError::Malformed);
+    }
+    value.parse::<u64>().map_err(|_| HeadError::Malformed)
+}
+
 /// 读取并校验请求头。所有传输层失败都在此归类，由 handle_connection 决定回什么，
 /// 使"畸形输入 → 零字节"这一类缺陷无法再出现（不变式 6）。
 fn read_head<R: BufRead>(r: &mut R) -> Result<Option<RequestHead>, HeadError> {
@@ -694,7 +746,10 @@ fn read_head<R: BufRead>(r: &mut R) -> Result<Option<RequestHead>, HeadError> {
                     Some(pair) => pair,
                     None => return Err(HeadError::Malformed), // 无冒号头 → 400，非零字节
                 };
-                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+                if !valid_header_name(name) {
+                    return Err(HeadError::Malformed);
+                }
+                headers.push((name.to_ascii_lowercase(), trim_http_ows(value).to_string()));
             }
         }
     }
@@ -720,15 +775,8 @@ fn read_head<R: BufRead>(r: &mut R) -> Result<Option<RequestHead>, HeadError> {
     let content_length = match cl_values.len() {
         0 => None,
         _ => {
-            let first = match cl_values[0].trim().parse::<u64>() {
-                Ok(v) => v,
-                Err(_) => return Err(HeadError::Malformed),
-            };
-            if cl_values
-                .iter()
-                .skip(1)
-                .any(|v| v.trim() != cl_values[0].trim())
-            {
+            let first = parse_content_length(cl_values[0])?;
+            if cl_values.iter().skip(1).any(|value| *value != cl_values[0]) {
                 return Err(HeadError::Malformed);
             }
             Some(first)
@@ -933,14 +981,7 @@ fn heartbeat(srv: &Server, raw_id: &str) -> Res<Response> {
         "Device is not registered.",
     ))?;
     d.last_seen_ms = now_ms();
-    Ok(json_response(
-        200,
-        format!(
-            "{{\"id\":{},\"lastSeenAt\":{}}}",
-            json::q(&id),
-            json::q(&iso_string(d.last_seen_ms))
-        ),
-    ))
+    Ok(json_response(200, public_device(&id, d)))
 }
 
 fn delete_device(srv: &Server, raw_id: &str) -> Res<Response> {
@@ -1087,8 +1128,8 @@ fn delete_session(srv: &Server, raw_id: &str) -> Res<Response> {
 fn boundary_check(srv: &Server, req: &RequestHead) -> Option<Response> {
     // read_head 已保证 HTTP/1.1 恰好一个 Host；HTTP/1.0 可无 Host。
     // 缺失或不在允许集合 → 421（400 已在传输层处理）。
-    match req.header("host") {
-        Some(h) if srv.host_allowed(h) => {}
+    let host = match req.header("host") {
+        Some(h) if srv.host_allowed(h) => h,
         _ => {
             return Some(error_response(&HttpError::new(
                 421,
@@ -1096,10 +1137,10 @@ fn boundary_check(srv: &Server, req: &RequestHead) -> Option<Response> {
                 "Use the loopback Gateway address.",
             )))
         }
-    }
+    };
     // 拼接所有同名 Origin 再判定：只查第一个会让恶意值藏在第二个头里绕过防线。
     if let Some(origin) = req.joined_header("origin") {
-        if !srv.origin_allowed(&origin) {
+        if origin != format!("http://{host}") {
             return Some(error_response(&HttpError::new(
                 403,
                 "origin_not_allowed",
@@ -1107,7 +1148,7 @@ fn boundary_check(srv: &Server, req: &RequestHead) -> Option<Response> {
             )));
         }
     }
-    // 校验优先级第 4 步：Sec-Fetch-Site。浏览器发跨站/同站请求时可能不带 Origin，
+    // Sec-Fetch-Site 检查：浏览器发跨站/同站请求时可能不带 Origin，
     // 只查 Origin 会让这类请求长驱直入（实测 DELETE 能一路走到资源查询）。
     // same-origin 与 none 放行，与参考实现 server.ts 逐条对齐。
     if matches!(
@@ -1120,11 +1161,39 @@ fn boundary_check(srv: &Server, req: &RequestHead) -> Option<Response> {
             "Cross-origin requests are not allowed.",
         )));
     }
-    // 校验优先级第 6 步：Content-Encoding。压缩体不解析，只接受单个 identity。
+    None
+}
+
+fn expectation_check(req: &RequestHead) -> Option<Response> {
+    let values: Vec<&str> = req
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "expect")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+
+    let single_continue_with_body = values.len() == 1
+        && !values[0].contains(',')
+        && values[0].eq_ignore_ascii_case("100-continue")
+        && req.content_length.is_some_and(|length| length > 0);
+    if single_continue_with_body {
+        None
+    } else {
+        Some(error_response(&HttpError::new(
+            417,
+            "expectation_not_supported",
+            "Expect requests are not supported.",
+        )))
+    }
+}
+
+fn content_encoding_check(req: &RequestHead) -> Option<Response> {
+    // Content-Encoding 检查：压缩体不解析，只接受单个 identity。
     // header() 只返回首个值，会把 `identity, identity` 误判为合法；参考实现读到的是
-    // 逗号折叠串并对整串做大小写敏感的精确比对，故这里同样拼接整串比较
-    // （`IDENTITY`、重复值、任何压缩编码都拒绝）。放在体积检查（第 7 步）之前，
-    // 故既压缩又超限的请求是 415 而非 413。
+    // 逗号折叠串并对整串做大小写敏感的精确比对，故这里同样拼接整串比较。
     if let Some(encoding) = req.joined_header("content-encoding") {
         if encoding != "identity" {
             return Some(error_response(&HttpError::new(
@@ -1192,13 +1261,49 @@ fn dispatch(srv: &Server, req: &RequestHead, body: &[u8]) -> Response {
 // 连接处理
 // ---------------------------------------------------------------------------
 
+struct DeadlineStream<'a> {
+    stream: &'a TcpStream,
+    deadline: Cell<Instant>,
+}
+
+impl<'a> DeadlineStream<'a> {
+    fn new(stream: &'a TcpStream) -> Self {
+        Self {
+            stream,
+            deadline: Cell::new(Instant::now() + IO_TIMEOUT),
+        }
+    }
+
+    fn set_deadline(&self, deadline: Instant) {
+        self.deadline.set(deadline);
+    }
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self
+            .deadline
+            .get()
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        (&*self.stream).read(buf)
+    }
+}
+
 /// 发出错误响应后半关闭写端，而不是直接 close。
 ///
 /// 客户端在超大头部/请求行时可能还在灌数据：若服务端 close 时接收缓冲仍有未读字节，
 /// Windows/Linux 都会发 RST，而 RST 会丢弃发送缓冲里已写入的那个 431/400 —— 客户端
 /// 因此收到零字节，违反不变式 6。shutdown(Write) 只发 FIN：既停止写入，也让内核把
 /// 已排队的响应送达对端。随后仍需读空残留字节（有界），避免对端写入触发 RST。
-fn shutdown_write(writer: &mut TcpStream) {
+fn shutdown_write(
+    reader: &mut BufReader<DeadlineStream<'_>>,
+    writer: &mut TcpStream,
+    deadline: Instant,
+) {
     let _ = writer.shutdown(std::net::Shutdown::Write);
     // 必须排到 EOF，不能设字节上限。RST 的触发条件是 close 时接收缓冲**有任何**未读
     // 字节——部分排空（如只读 256 KiB）对一个 2 MiB 灌入毫无帮助：剩余字节仍在缓冲里，
@@ -1213,41 +1318,40 @@ fn shutdown_write(writer: &mut TcpStream) {
     // 冲刷余下字节的客户端绰绰有余（本机回环，2 MiB 毫秒级即达），同时把线程占用
     // 上界从 30s 压到 2s。
     //
-    // 两层时限缺一不可：set_read_timeout 是**每次 read** 的超时，慢速滴灌客户端
-    // （每 1.9s 发一字节）能让它无限续期，所以还需要一个总时限把整体钉死。
-    let _ = writer.set_read_timeout(Some(DRAIN_TIMEOUT));
-    let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
+    // DeadlineStream 在每次底层 read 前设置剩余时限，因此慢速滴灌不能续期。
+    reader.get_ref().set_deadline(deadline);
     let mut sink = [0u8; 8192];
     loop {
-        match writer.read(&mut sink) {
+        match reader.read(&mut sink) {
             Ok(0) | Err(_) => break, // EOF 或排空超时/错误：停止排空
-            Ok(_) => {
-                if std::time::Instant::now() >= deadline {
-                    break; // 总时限到：不再为滴灌客户端续期
-                }
-            }
+            Ok(_) if Instant::now() >= deadline => break,
+            Ok(_) => {}
         }
     }
 }
 
 /// 排空已声明但不再需要的请求体（413 / 边界拒绝后），使 keep-alive 连接可复用。
 ///
-/// 必须有**总时限**，不能只靠 socket 的 read timeout。`set_read_timeout` 是每次
-/// read 的超时：一个慢速滴灌客户端（每 29s 发 1 字节）能让它永不触发，而
+/// 必须有**总时限**。DeadlineStream 会把该期限传给每次底层 read，避免慢速滴灌客户端
+/// 在每次 read 超时前送出一个字节而续期，而
 /// `Content-Length` 解析无上界（`parse::<u64>`），于是声明 `Content-Length: 1GB`
 /// 再配合滴灌能把这个工作线程钉到永远——这是资源耗尽 DoS，违反 AGENTS.md
 /// 对 timeout 与资源占用须有界的要求。deadline 到点仍未排空即返回 Err，
-/// 调用方关闭连接（此时 413 已送达，关闭无害；这种客户端本就不值得保留连接）。
+/// 调用方关闭连接；错误响应可以已送达，也可以在标记 `Connection: close` 后发送。
 /// 诚实客户端在回环上排空一个略超 16 KiB 的体是毫秒级，DRAIN_TIMEOUT 绰绰有余。
-fn discard<R: Read>(r: &mut R, mut remaining: u64) -> io::Result<()> {
+fn discard(
+    reader: &mut BufReader<DeadlineStream<'_>>,
+    mut remaining: u64,
+    deadline: Instant,
+) -> io::Result<()> {
     let mut buf = [0u8; 8192];
-    let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
+    reader.get_ref().set_deadline(deadline);
     while remaining > 0 {
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
         let want = remaining.min(buf.len() as u64) as usize;
-        let got = r.read(&mut buf[..want])?;
+        let got = reader.read(&mut buf[..want])?;
         if got == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -1268,12 +1372,15 @@ fn handle_connection(stream: TcpStream, srv: Arc<Server>) {
         Ok(w) => w,
         Err(_) => return,
     };
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(DeadlineStream::new(&stream));
 
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
             break;
         }
+        reader
+            .get_ref()
+            .set_deadline(Instant::now() + HEADER_TIMEOUT);
         let head = match read_head(&mut reader) {
             Ok(Some(h)) => h,
             Ok(None) => break, // 干净 EOF：对端关闭 keep-alive
@@ -1281,22 +1388,64 @@ fn handle_connection(stream: TcpStream, srv: Arc<Server>) {
             // Io（超时/重置）时已无法送达响应，只能关闭。
             Err(HeadError::TooLarge) => {
                 let _ = writer.write_all(&plain_error(431));
-                shutdown_write(&mut writer);
+                shutdown_write(&mut reader, &mut writer, Instant::now() + DRAIN_TIMEOUT);
                 break;
             }
             Err(HeadError::Malformed) => {
                 let _ = writer.write_all(&plain_error(400));
-                shutdown_write(&mut writer);
+                shutdown_write(&mut reader, &mut writer, Instant::now() + DRAIN_TIMEOUT);
                 break;
             }
             Err(HeadError::Io) => break,
         };
 
+        let Some(_request_guard) = acquire_slot(&ACTIVE_REQUESTS, MAX_ACTIVE_REQUESTS) else {
+            let response = error_response(&HttpError::new(
+                429,
+                "request_limit",
+                "Gateway supports at most 64 active HTTP requests.",
+            ));
+            if writer
+                .write_all(&render(&response, false, head.method == "HEAD"))
+                .is_err()
+            {
+                break;
+            }
+            let deadline = Instant::now() + DRAIN_TIMEOUT;
+            if let Some(length) = head.content_length.filter(|_| !head.has_transfer_encoding) {
+                let _ = discard(&mut reader, length, deadline);
+            }
+            shutdown_write(&mut reader, &mut writer, deadline);
+            break;
+        };
+
         let mut keep_alive = head.wants_keepalive();
         let mut discard_after: u64 = 0;
+        let mut discard_before_response = false;
         let head_only = head.method == "HEAD";
 
-        // 1) Host/Origin 边界检查先于一切体处理（契约"校验优先级"第 2、3 步）。
+        // 直接拒绝策略把 CL+TE 当作传输帧错误，优先于 Expect 与 Content-Encoding。
+        // 关闭连接，避免未读的 Transfer-Encoding 字节被重新解释为下一条请求。
+        if head.content_length.is_some() && head.has_transfer_encoding {
+            let bytes = render(
+                &json_response(
+                    400,
+                    error_body(
+                        "bad_request",
+                        "Content-Length and Transfer-Encoding must not both be present.",
+                    ),
+                ),
+                false,
+                head_only,
+            );
+            if writer.write_all(&bytes).is_err() {
+                break;
+            }
+            shutdown_write(&mut reader, &mut writer, Instant::now() + DRAIN_TIMEOUT);
+            break;
+        }
+
+        // 1) Host/Origin 边界检查先于一切体处理。
         //    边界失败后仍须排空已声明的请求体，否则残留字节污染下一个响应。
         if let Some(resp) = boundary_check(&srv, &head) {
             if head.content_length.is_none() && !head.has_transfer_encoding {
@@ -1311,10 +1460,15 @@ fn handle_connection(stream: TcpStream, srv: Arc<Server>) {
             if writer.write_all(&bytes).is_err() {
                 break;
             }
-            if discard_after > 0 && discard(&mut reader, discard_after).is_err() {
-                break;
+            if discard_after > 0 {
+                let deadline = Instant::now() + DRAIN_TIMEOUT;
+                if discard(&mut reader, discard_after, deadline).is_err() {
+                    shutdown_write(&mut reader, &mut writer, deadline);
+                    break;
+                }
             }
             if !keep_alive {
+                shutdown_write(&mut reader, &mut writer, Instant::now() + DRAIN_TIMEOUT);
                 break;
             }
             continue;
@@ -1322,24 +1476,21 @@ fn handle_connection(stream: TcpStream, srv: Arc<Server>) {
 
         // 2) CL 与 TE 并存 → 400 fail-closed。绝不能按 CL 分帧而把 TE 的字节留在流里，
         //    那是请求走私向量（契约"请求帧与畸形输入"）。
-        let resp = if head.content_length.is_some() && head.has_transfer_encoding {
+        let resp = if let Some(response) = expectation_check(&head) {
             keep_alive = false;
-            json_response(
-                400,
-                error_body(
-                    "bad_request",
-                    "Content-Length and Transfer-Encoding must not both be present.",
-                ),
-            )
+            response
+        } else if let Some(response) = content_encoding_check(&head) {
+            keep_alive = false;
+            response
         } else if let Some(cl) = head.content_length.filter(|cl| *cl > MAX_BODY_BYTES) {
             // 契约"超限体的处理"：16 KiB 上限适用于**所有**端点，包括忽略请求体的那些
-            // （heartbeat、DELETE、sessions 创建）与 404/405。故体积检查（校验优先级第 4 步）
-            // 必须先于无体 400（第 7 步）与路由（第 5 步）——超限体一律 413。
-            // 契约不变式 2：立即 413，且不缓冲整个请求体。响应后仍消费剩余字节
-            // 并丢弃，使 keep-alive 连接可安全复用。排空有 DRAIN_TIMEOUT 总时限
-            // （见 discard 的注释）：慢速滴灌客户端无法靠"每次 read 都在超时前
-            // 返回"把线程钉死，到点即关连接（413 已送达）。内存恒为 8 KiB 缓冲。
+            // （heartbeat、DELETE、sessions 创建）与 404/405。体积检查先于空体校验与路由，
+            // 因而超限体一律 413。
+            // 契约不变式 2：不缓冲整个请求体。先在 DRAIN_TIMEOUT 内排空，确定连接
+            // 能否复用后再发 413；慢速滴灌客户端无法续期这段等待，到期便带 close
+            // 头返回错误。内存恒为 8 KiB 缓冲。
             discard_after = cl;
+            discard_before_response = true;
             error_response(&HttpError::new(
                 413,
                 "body_too_large",
@@ -1376,6 +1527,7 @@ fn handle_connection(stream: TcpStream, srv: Arc<Server>) {
                 }
                 let _ = writer.flush();
             }
+            reader.get_ref().set_deadline(Instant::now() + BODY_TIMEOUT);
             let mut buf = vec![0u8; cl as usize];
             match reader.read_exact(&mut buf) {
                 Ok(()) => dispatch(&srv, &head, &buf),
@@ -1394,14 +1546,39 @@ fn handle_connection(stream: TcpStream, srv: Arc<Server>) {
             dispatch(&srv, &head, &[])
         };
 
+        // 413 的 Connection 头取决于排空是否成功，因此先在 2 秒绝对期限内排空，
+        // 再生成响应。成功后可安全复用连接；超时或截断时必须在写响应前标记关闭，
+        // 否则客户端会收到 Connection: keep-alive，随后却遇到服务端关闭或 RST。
+        let mut body_drain_failed = false;
+        if discard_before_response {
+            let deadline = Instant::now() + DRAIN_TIMEOUT;
+            if discard(&mut reader, discard_after, deadline).is_err() {
+                keep_alive = false;
+                body_drain_failed = true;
+            }
+            discard_after = 0;
+        }
+
         let bytes = render(&resp, keep_alive, head_only);
         if writer.write_all(&bytes).is_err() {
             break;
         }
-        if discard_after > 0 && discard(&mut reader, discard_after).is_err() {
+        if body_drain_failed {
+            // 初始排空期限已过，不能把它继续传给 shutdown_write：它会立即返回，
+            // 无法消费期限边界刚到达的字节。响应已明确要求关闭，给收尾读取一个短、
+            // 新的上界，让已排队的数据有机会被读完而不再增加完整的 2 秒等待。
+            shutdown_write(&mut reader, &mut writer, Instant::now() + CLOSE_DRAIN_GRACE);
             break;
         }
+        if discard_after > 0 {
+            let deadline = Instant::now() + DRAIN_TIMEOUT;
+            if discard(&mut reader, discard_after, deadline).is_err() {
+                shutdown_write(&mut reader, &mut writer, deadline);
+                break;
+            }
+        }
         if !keep_alive {
+            shutdown_write(&mut reader, &mut writer, Instant::now() + DRAIN_TIMEOUT);
             break;
         }
     }
@@ -1460,21 +1637,30 @@ fn serve(listener: TcpListener, srv: Arc<Server>) {
                 if SHUTDOWN.load(Ordering::Relaxed) {
                     break;
                 }
+                let Some(connection_guard) = acquire_slot(&ACTIVE_CONNECTIONS, MAX_CONNECTIONS)
+                else {
+                    drop(stream);
+                    continue;
+                };
                 let srv = Arc::clone(&srv);
-                ACTIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
-                std::thread::spawn(move || {
-                    // 兜底：任一 panic 都不得把截断/零字节响应留给客户端（不变式 6）。
-                    // catch_unwind 让 panic 只终结这一个连接线程，accept 循环与其余
-                    // 连接不受影响。计数必须在所有返回路径（含 panic 展开）上递减，
-                    // 故用 Drop guard 而非手动减。
-                    let _guard = ConnectionGuard;
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handle_connection(stream, srv)
-                    }));
-                    if result.is_err() {
-                        eprintln!("connection thread panicked; connection closed");
-                    }
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("tetherbench-http".to_string())
+                    .spawn(move || {
+                        // 兜底：任一 panic 都不得把截断/零字节响应留给客户端（不变式 6）。
+                        // catch_unwind 让 panic 只终结这一个连接线程，accept 循环与其余
+                        // 连接不受影响。计数必须在所有返回路径（含 panic 展开）上递减，
+                        // 故用 Drop guard 而非手动减。
+                        let _guard = connection_guard;
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handle_connection(stream, srv)
+                        }));
+                        if result.is_err() {
+                            eprintln!("connection thread panicked; connection closed");
+                        }
+                    });
+                if let Err(error) = spawned {
+                    eprintln!("cannot spawn connection thread: {error}");
+                }
             }
             // Windows：客户端在 accept 前中止挂起连接时返回 WSAECONNRESET，可恢复；
             // 其余 I/O 错误同样不终止 accept 循环，除非已进入关闭。
@@ -1498,15 +1684,6 @@ fn serve(listener: TcpListener, srv: Arc<Server>) {
     let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
     while ACTIVE_CONNECTIONS.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// 连接计数守卫：无论正常返回还是 panic 展开，都在 Drop 时递减活跃连接数，
-/// 使优雅关闭的等待条件永不泄漏计数。
-struct ConnectionGuard;
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1720,6 +1897,66 @@ mod tests {
     }
 
     #[test]
+    fn http_header_names_require_rfc_token_characters() {
+        for name in [
+            "",
+            "Host ",
+            " Host",
+            "Host\t",
+            "Bad Name",
+            "Bad@Name",
+            "Bad:Name",
+            "Bad\u{7f}Name",
+            "坏",
+        ] {
+            assert!(
+                !valid_header_name(name),
+                "header name {name:?} must be rejected"
+            );
+        }
+
+        for name in ["Host", "content-length", "X-Trace_1", "!#$%&'*+-.^_`|~"] {
+            assert!(
+                valid_header_name(name),
+                "header name {name:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_whitespace_before_header_colon_over_real_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = find_repo_root().expect("run tests from within the repository");
+        let srv = Arc::new(Server::new("9.9.9-test".to_string(), port, root));
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || handle_connection(server_stream, srv));
+
+        let mut client = client;
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET /api/v1/health HTTP/1.1\r\nHost : 127.0.0.1:{port}\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        worker.join().unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 400 Bad Request"));
+    }
+
+    #[test]
     fn session_ids_are_unique_and_shaped() {
         let ids: Vec<String> = (0..1000).map(|_| random_uuid_v4()).collect();
         for id in &ids {
@@ -1730,6 +1967,157 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), 1000);
+    }
+
+    #[test]
+    fn slot_reservation_is_atomic_and_releases_capacity() {
+        use std::sync::Barrier;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(65));
+        let checked = Arc::new(Barrier::new(65));
+        let release = Arc::new(Barrier::new(65));
+        let mut threads = Vec::new();
+
+        for _ in 0..64 {
+            let counter = Arc::clone(&counter);
+            let winners = Arc::clone(&winners);
+            let start = Arc::clone(&start);
+            let checked = Arc::clone(&checked);
+            let release = Arc::clone(&release);
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                let guard = acquire_slot(&counter, 8);
+                if guard.is_some() {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                }
+                checked.wait();
+                release.wait();
+                drop(guard);
+            }));
+        }
+
+        start.wait();
+        checked.wait();
+        let winners_at_capacity = winners.load(Ordering::Relaxed);
+        let active_at_capacity = counter.load(Ordering::Acquire);
+        release.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(winners_at_capacity, 8);
+        assert_eq!(active_at_capacity, 8);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn read_deadline_cannot_be_extended_by_slow_drip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            for byte in *b"abc" {
+                std::thread::sleep(Duration::from_millis(40));
+                if stream.write_all(&[byte]).is_err() {
+                    break;
+                }
+            }
+        });
+        let (server, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        {
+            let mut reader = DeadlineStream::new(&server);
+            reader.set_deadline(started + Duration::from_millis(110));
+            let mut body = [0u8; 4];
+            let error = reader.read_exact(&mut body).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < Duration::from_millis(250));
+        }
+        drop(server);
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_body_drain_timeout_sends_close_response() {
+        let _serial = SERVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = find_repo_root().expect("run tests from within the repository");
+        let srv = Arc::new(Server::new("9.9.9-test".to_string(), port, root));
+        let (client, server_stream) = {
+            let address = listener.local_addr().unwrap();
+            let client = TcpStream::connect(address).unwrap();
+            let (server_stream, _) = listener.accept().unwrap();
+            (client, server_stream)
+        };
+        let worker = std::thread::spawn(move || handle_connection(server_stream, srv));
+
+        let mut client = client;
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "POST /api/v1/devices HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\r\nx",
+                    MAX_BODY_BYTES + 1
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        worker.join().unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 413 Payload Too Large"));
+        assert!(headers.lines().any(|line| line == "Connection: close"));
+        assert!(body.contains("\"code\":\"body_too_large\""));
+    }
+
+    #[test]
+    fn oversized_body_drain_keeps_connection_reusable() {
+        let _serial = SERVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = find_repo_root().expect("run tests from within the repository");
+        let srv = Arc::new(Server::new("9.9.9-test".to_string(), port, root));
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || handle_connection(server_stream, srv));
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = format!(
+            "POST /api/v1/devices HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        )
+        .into_bytes();
+        request.resize(request.len() + MAX_BODY_BYTES as usize + 1, b'x');
+        request.extend_from_slice(
+            format!(
+                "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        client.write_all(&request).unwrap();
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        worker.join().unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+        let first_status = response.find("HTTP/1.1 413 Payload Too Large").unwrap();
+        let second_status = response.find("HTTP/1.1 200 OK").unwrap();
+        assert!(first_status < second_status);
+        assert!(response[..second_status].contains("Connection: keep-alive"));
     }
 
     #[test]

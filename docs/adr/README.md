@@ -11,6 +11,9 @@
 - [0009：不同版本的兼容边界](0009-protocol-compatibility.md)：现有协议的接收规则与主机回归，不新增线协议或自动降级。
 - [0010：多实现等价性的契约与差分验证](0010-conformance-and-differential-testing.md)：契约文档 + 黑盒一致性 + 差分等价三层，支撑 ADR 0001 的等价实验。
 - [0011：外接 MCU 的签名双槽更新](0011-target-mcu-ota.md)：目标端签名双槽 bootloader 契约，当前实现待完成。
+- [0012：Gateway 跨实现资源上限](0012-gateway-resource-limits.md)：统一活动连接、并发请求及绝对接收期限，避免移植实现资源边界漂移。
+- [0013：Node 静态资源内存缓存](0013-node-static-asset-cache.md)：对六个固定控制台资源缓存 Buffer，并通过文件元数据变化刷新。
+- [0014：DAP TCP 输入缓冲](0014-dap-tcp-input-buffer.md)：使用按需分配的固定容量输入队列，减少碎片帧追加时的重复复制。
 
 > 编号说明：0010 与 0011 是 `feat/product-maturity` 与 `codex/integration-20261201`
 > 两个分支并行开发时编号撞车的归并结果——两侧各自新增的 0003/0004 在此重新编号，

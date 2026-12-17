@@ -24,6 +24,8 @@ static int irq_pull = -1;
 static int cs_level = 1;
 static unsigned reset_accesses;
 static int fail_bus;
+static int fail_add_device;
+static int fail_signal_create;
 static int fail_transfer;
 static int bus_ready;
 static int device_ready;
@@ -56,7 +58,10 @@ int gpio_isr_handler_remove(int pin) { assert(pin == 20 && irq_handler); irq_han
 static unsigned tick_count;
 unsigned xTaskGetTickCount(void) { return tick_count; }
 void vTaskDelay(unsigned ticks) { delay_count += ticks; tick_count += ticks; }
-void *xSemaphoreCreateBinary(void) { assert(signal_created == signal_deleted); signal_created++; signal_token = 0; return &signal_token; }
+void *xSemaphoreCreateBinary(void) {
+    if (fail_signal_create) { fail_signal_create = 0; return NULL; }
+    assert(signal_created == signal_deleted); signal_created++; signal_token = 0; return &signal_token;
+}
 int xSemaphoreGive(void *signal) { assert(signal == &signal_token); signal_token = 1; return 1; }
 int xSemaphoreGiveFromISR(void *signal, int *awakened) { *awakened = 0; return xSemaphoreGive(signal); }
 int xSemaphoreTake(void *signal, unsigned wait) {
@@ -76,6 +81,7 @@ int spi_bus_initialize(int host, const void *config, int dma) {
 int spi_bus_free(int host) { (void)host; bus_ready = 0; freed++; return 0; }
 int spi_bus_add_device(int host, const void *config, void **out) {
     (void)host; (void)config;
+    if (fail_add_device) { fail_add_device = 0; return -1; }
     device_ready = 1; *out = (void *)1; return 0;
 }
 int spi_bus_remove_device(void *handle) { assert(handle == (void *)1); device_ready = 0; removed++; return 0; }
@@ -94,6 +100,15 @@ int main(void) {
     fail_bus = 1;
     assert(!tb_bridge_link_init() && !bus_ready && reset_accesses == 0 && cs_level == 1);
     fail_bus = 0;
+    int freed_before = freed;
+    fail_add_device = 1;
+    assert(!tb_bridge_link_init() && !bus_ready && !device_ready && freed == freed_before + 1 &&
+           !removed && !signal_created && !irq_handler && !isr_service && cs_level == 1);
+    int removed_before = removed; freed_before = freed;
+    fail_signal_create = 1;
+    assert(!tb_bridge_link_init() && !bus_ready && !device_ready && freed == freed_before + 1 &&
+           removed == removed_before + 1 && signal_created == signal_deleted && !irq_handler &&
+           !isr_service && cs_level == 1);
     assert(tb_bridge_link_init() && bus_ready && device_ready && dma_arg == SPI_DMA_CH_AUTO && reset_accesses == 0 &&
            cs_level == 1 && irq_pull == GPIO_PULLDOWN_ONLY);
     assert(delay_count == 0 && !tb_bridge_link_is_online());

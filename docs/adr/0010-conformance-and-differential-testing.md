@@ -15,9 +15,9 @@ ADR 0001 要求生产 Gateway 语言在 Rust / Go / Node 之间用等价实验�
 
 1. **契约文档**（`contracts/gateway-conformance.md`）。把原型的隐式行为写成显式规范：端点、限制、状态码、错误码，以及 9 条"行为不变式"（请求体必须排空、超限必须尽早断开、心跳超时须连带删会话、并发状态变更须串行化、畸形输入不得崩溃、优雅关闭等）。实现不得各自解释契约；契约冲突时改契约，不改实现。
 
-2. **黑盒一致性测试**（`test/conformance.test.mjs`，29 项）。不 import 任何实现，只通过 HTTP 验证行为。`TETHERBENCH_TARGET_URL` 指向外部实现时只发请求；未设置时自启 Node 参考实现。同一套断言对 Node / Go / Rust 一视同仁。输入向量集中在 `contracts/test-vectors/conformance.json`。
+2. **黑盒一致性测试**（`test/conformance.test.mjs`）。不 import 任何实现，只通过 HTTP 验证行为。`TETHERBENCH_TARGET_URL` 指向外部实现时只发请求；未设置时自启 Node 参考实现。同一套断言对 Node / Go / Rust 一视同仁。输入向量集中在 `contracts/test-vectors/conformance.json`。
 
-3. **差分等价测试**（`test/differential.test.mjs`，13 项）。把一批**组合缺陷**输入（坏 id + 坏 name、坏 name + 坏能力、重复 + 超量能力、原型污染键等）同时喂给参考实现与移植实现，逐字段比对状态码、`error.code`、归一化响应体与安全头。一致性测试只覆盖"已知用例的已知期望"；差分测试覆盖"两实现在校验顺序、字段优先级上的语义分歧"——这类分歧固定向量抓不到，因为两个实现可能都"通过"了各自的单点断言却对同一多缺陷输入返回不同错误码。
+3. **差分等价测试**（`test/differential.test.mjs`）。把一批**组合缺陷**输入（坏 id + 坏 name、坏 name + 坏能力、重复 + 超量能力、原型污染键等）同时喂给参考实现与移植实现，逐字段比对状态码、`error.code`、归一化响应体与安全头。一致性测试只覆盖"已知用例的已知期望"；差分测试覆盖"两实现在校验顺序、字段优先级上的语义分歧"——这类分歧固定向量抓不到，因为两个实现可能都"通过"了各自的单点断言却对同一多缺陷输入返回不同错误码。
 
 ## 关键细节：契约要精确到能区分"合规差异"与"缺陷"
 
@@ -36,7 +36,7 @@ ADR 0001 要求生产 Gateway 语言在 Rust / Go / Node 之间用等价实验�
 | 分歧 | Node | Go | Rust | 裁决 | 依据 |
 |---|---|---|---|---|---|
 | HEAD 响应发体 | 不发 | 不发 | **发 92 字节** | Rust 缺陷 | 客户端不为 HEAD 读体，多发字节被当成下一响应开头 → 帧错乱，守规矩客户端即可触发 |
-| CL+TE 并存 | 400 | TE 优先 | **CL 优先** | Rust 缺陷；Node/Go 均合规 | RFC 9112 §6.3：CL 优先会把 TE 字节留在流里 = 请求走私 |
+| CL+TE 并存 | 400 | TE 优先 | ~~CL 优先~~ → 400 fail-closed | Rust 缺陷，已修；Node/Go 的既有选择均合规 | RFC 9112 §6.3：CL 优先会把 TE 字节留在流里 = 请求走私 |
 | 重复冲突 CL | 400 | 400 | **错位** | Rust 缺陷 | RFC 9112 §6.3 |
 | 重复 Origin | 403 | 403 | **200** | Rust 缺陷 | 只查首个 Origin = CSRF 绕过；须拼接全部后 fail-closed |
 | 重复 Host | **200** | 400 | **200** | Node+Rust 缺陷 | RFC 9112 §3.2 MUST 恰好一个 Host；取首个 = DNS-rebinding 绕过 |
@@ -52,12 +52,18 @@ ADR 0001 要求生产 Gateway 语言在 Rust / Go / Node 之间用等价实验�
 | `Content-Encoding`（第 6 步） | 415 | **201** | **201** | Go+Rust 缺陷 | 两者都把客户端声明为 gzip 的体当原始 JSON 解析；且缺失这一步会静默重排第 6/7 与第 6/10 的优先级 |
 | `GET /api/v1/sessions/{id}` | 200 | **405** | **405** | Go+Rust 缺陷 | `mock-gateway-api.md` §会话生命周期要求；控制台 `app.ts:164` 每次加载都调它且只容忍 `404`，收到 `405` 会**抛出**——会话恢复直接崩 |
 | 超限体 + `Connection: close` | 413 | **零字节** | 413 | Go 缺陷 | 接收缓冲有未读字节时关闭连接会发 RST 并丢弃发送缓冲。不变式 6：零字节让客户端无法区分"拒绝"与"崩溃" |
-| 孤立代理项 | 保留 `\ud800` | U+FFFD | U+FFFD | 合规差异 | Node/V8 宽松，Go/Rust 合 RFC 8259；statusOnly 比对 |
+| 孤立代理项 | 保留 `\ud800` | U+FFFD | U+FFFD | 合规差异 | 适用于所有 JSON 字符串，包括 `exchange.data`；保留或替换后的单个孤立代理项均按 3 个 UTF-8 字节计，statusOnly 比对 |
 | JSON 深度计数 | 无上限 | 无上限 | **累计计数** | Rust 缺陷 | 深度须计嵌套层数，非容器累计数（扁平宽 JSON 被误拒） |
 | `%2e` 编码点段 | 归一化 | **404** | 归一化 | Go 缺陷 | URL Standard 把 `%2e` 当点段；`!contains('.')` 快路径漏判编码形式 |
 | 重复相同 CL | **400** | 去重接受 | 去重接受 | 合规差异 | Node 对任何重复 CL 都拒；Go/Rust 去重。参考实现恰是拒绝方，故"可去重"≠"必须接受"；statusOnly 比对 |
 | TE: identity + CL | 400 | **501** | 400 | 合规差异 | 契约只强制 chunked 处置，其余 TE 值实现自定；statusOnly 比对 |
 | 深度超限 error.code | invalid_capabilities | invalid_capabilities | **invalid_json** | 合规差异 | 上限实现自定（Rust 64 解析期拒、Node/Go 无上限走字段校验），故错误码也实现自定；状态码同为 400 |
+
+### 后续裁决：Content-Length 与 Expect
+
+`Content-Length` 去除首尾 HTTP OWS（仅 SP/HTAB）后必须是一个或多个 ASCII 数字。空值、前导正号和 Unicode 空白均返回 `400` 并关闭连接。Node llhttp 与 Go `net/http` 在传输层拒绝；Rust 之前通过 `u64::parse` 接受前导正号，现改为按字段语法检查后再转换。由于各解析栈的错误正文不同，差分采用 `statusOnly` 正文比较，并额外断言状态为 400、`Connection: close` 存在且 socket 已关闭。
+
+Node 参考实现拒绝任何 `Expect` 并返回 417。Go/Rust 可对单个有效 `100-continue` 发送并 flush 100 后读取请求体，也可直接拒绝为 417。未知值、多行重复值和逗号列表一律返回 417，即使包含 `100-continue`。Go `net/http` 在传输层生成的未知 expectation 响应正文不同于应用层 JSON，差分仅比较状态码和关闭行为。原始 socket 测试分别验证这些拒绝路径与等待 100 后再发送请求体的无死锁路径。
 
 ### 更正记录：非法 UTF-8 那条裁决被撤销
 
@@ -73,9 +79,31 @@ ADR 0001 要求生产 Gateway 语言在 Rust / Go / Node 之间用等价实验�
 
 `gateway-go` 的 `ServeHTTP` 把排空 `defer` 注册在 `boundary()` 与体积检查**之后**，于是任何提前返回（`413`/`415`/`403`）都绕过排空：接收缓冲留着未读字节，关闭连接时 TCP 发 RST 并丢弃发送缓冲，客户端收到**零字节**响应。实测 `Connection: close` + 超限体在 `413`、`404`、心跳、`Content-Encoding` 四条路径上全部零字节；`keep-alive` 下 net/http 自行排空故不复现——**这正是它穿过全部门禁的原因：一致性套件只用 `fetch` 测超限体，从不发 `Connection: close`。**
 
-排空上限同样是个坑。第一版取 `r.ContentLength`，实测谎报 `Content-Length: 999999999` 再滴灌的客户端把连接钉到 **30002 ms**（`Server.ReadTimeout`）才收到 413；`ReadTimeout` 是每次 read 的上限，不是总时限。改为固定上限 `2*maxBodyBytes` + `SetReadDeadline(now+2s)` 后降到 **2001 ms**，诚实客户端的超限请求仍是 3 ms。这与 Rust 的 `DRAIN_TIMEOUT` 是同一个缺陷、同一个修法。
+排空上限同样是个坑。第一版取 `r.ContentLength`，实测谎报 `Content-Length: 999999999` 再滴灌的客户端把连接钉到 **30002 ms**（当时的 `Server.ReadTimeout`）才收到 413。该配置限制单次读取，不是慢速滴灌无法续期的总时限。当前 Go 实现按声明长度排空，并在排空前设置 2 秒绝对 read deadline。Rust 使用同值的 `DRAIN_TIMEOUT`，两者的共享约束、请求槽和接收期限见 [ADR 0012](0012-gateway-resource-limits.md)。
 
-修复过程中另发现一个**自身引入的资源占用缺陷**（非跨实现分歧）：Rust 的 `discard`（413 后排空请求体以复用 keep-alive）原本只靠 socket 的 per-read 超时。因 `Content-Length` 解析无上界，声明 `1GB` + 每 29s 滴 1 字节的慢速客户端能让 per-read 超时永不触发，把线程钉到永远。已加 `DRAIN_TIMEOUT` 总时限（2s），实测慢速滴灌 2.0s 后连接被关闭、正常 413 后 keep-alive 复用不受影响。`shutdown_write` 同源问题（排空到 EOF 吃满 30s）已在本轮更早修复。教训：**"受超时约束"的注释若不指明是 per-read 还是总时限，就是掩盖慢速攻击的假安全声明。**
+修复过程中另发现一个**自身引入的资源占用缺陷**（非跨实现分歧）：Rust 的 `discard`（413 后排空请求体以复用 keep-alive）原本只靠 socket 的单次读取超时。因 `Content-Length` 解析无上界，声明 `1GB` + 每 29s 滴 1 字节的慢速客户端能让该超时永不触发，把线程钉到永远。已加 `DRAIN_TIMEOUT` 总时限（2s），实测慢速滴灌 2.0s 后连接被关闭、正常 413 后 keep-alive 复用不受影响。`shutdown_write` 同源问题（排空到 EOF 吃满 30s）已在本轮更早修复。教训：**"受超时约束"的注释若不指明是单次读取还是总时限，就是掩盖慢速攻击的假安全声明。**
+
+### 2026-12-13：设备名中的 U+0085
+
+设备名裁剪的契约采用 ECMAScript `String.prototype.trim` 空白集，明确不裁 U+0085/NEL。审查发现 Go 已用 `trimJS` 实现该规则，却在保存前又调用 `strings.TrimSpace`，导致 Go 的响应和设备列表丢失首尾 NEL，而 Node 与 Rust 保留原值。这是 Go 实现缺陷，不是允许的实现差异；修复是直接保存经过契约裁剪和校验的 `name`，并用一致性与差分回归固定该行为。
+
+### 2026-12-14：Origin 主机匹配与拒绝压缩体的帧边界
+
+`Origin` 存在时必须精确等于当前请求的 `http://<Host>`；`127.0.0.1` 与 `localhost` 不可互换，显式空值也须以 `403 origin_not_allowed` 拒绝。Go/Rust 原先从全局允许集合匹配 Origin，Go 还将显式空值视为未提供；这两项均违反现有 `gateway-http.md` 的 Host 匹配要求，属于实现缺陷。修复后按当前请求的 Host 比较，Node 参考实现已满足此规则。
+
+Rust 原先在返回 `415 unsupported_content_encoding` 后继续复用未排空的连接，会将请求体内嵌的 DELETE 当作新请求。修复采用发送完整 415 后关闭连接。契约允许在 2 秒绝对期限内排空原请求体再复用，或干净关闭，两者都不得路由体内隐藏的请求。规则见 `contracts/gateway-conformance.md` 的“校验优先级”与“请求帧与畸形输入”，输入见 `originBoundary`、`unsupportedEncodingBody` 向量。共享一致性与差分用例验证定长、chunked 两种声明，并检查被隐藏 DELETE 指向的设备仍存在；新构建的 Go、Rust Gateway 各通过 45 项一致性和 18 项差分测试。
+
+### 2026-12-15：CL+TE 与应用头错误的优先级
+
+CL+TE 仍允许两种安全策略：传输层直接返回 400 并关闭，或按 `Transfer-Encoding` 丢弃 `Content-Length` 后继续处理。此次把组合优先级写入契约：直接拒绝属于传输层解析，因此优先于回环、Host、Origin、`Expect` 与 `Content-Encoding`；TE 优先则先确定唯一帧，再按普通校验顺序处理，未知 `Expect` 返回 417，不支持的 `Content-Encoding` 返回 415。
+
+复核发现 Rust 虽然选择直接拒绝 CL+TE，但代码先检查 `Expect` 和 `Content-Encoding`，使组合输入返回 417/415，违背了它声明的选择。修复把 CL+TE 拒绝移到边界及应用头校验之前，并在错误响应后关闭连接。新增 `clTeCombinedPriority` 向量，以及一致性和差分原始套接字用例；用 chunked 请求体中的隐藏 DELETE 验证它不会被路由。Node、Go、Rust 各通过一致性 46/46；Go 与 Rust 的差分各通过 19/19。Rust 另通过 19 项单测、fmt、clippy 与 release 构建；Go 的单测、vet、gofmt 检查和构建通过。
+
+### 2026-12-16：读取交换请求体期间释放会话
+
+Go 在读取模拟 exchange 请求体之前查询会话，但没有在读取和字段校验完成后再次查询。通过 `Expect: 100-continue` 确认处理器已经进入读体，再完成会话释放或所属设备删除，最后发送合法 JSON，旧实现仍返回 200。这是会话生命周期缺陷，不是合规差异：释放已完成时，迟到的有效交换请求必须返回 `404 session_not_found`，不能重新产生会话状态。
+
+Go 在读体与 data 校验之后持互斥锁复核会话对象，再在锁外写响应。Node 已有相同复核；Rust 先收齐请求体再分派并查询会话，已满足此处约束。回归使用 `exchangeSessionRevocation` 向量覆盖释放会话和删除设备两种操作。Go 专项套接字测试以 100 Continue 为确定性屏障，不依赖延时；共享一致性和差分用例同样优先使用该屏障，遇到 Node 按契约返回的 417 时改为先发送定长请求的一个字节、保留其余请求体，完成释放后再发送剩余字节。最终状态码和 JSON 错误仍严格比较，没有改为 statusOnly 或跳过。
 
 判定原则有四条，反复用到：
 
