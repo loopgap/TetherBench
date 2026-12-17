@@ -85,6 +85,14 @@ function rawExchange(port, requestText, timeoutMs = 5000) {
   });
 }
 
+function closeSocket(socket) {
+  if (socket.readyState === 'closed') return Promise.resolve();
+  return new Promise((resolve) => {
+    socket.once('close', resolve);
+    socket.destroy();
+  });
+}
+
 function dripRequestUntilClose(port, requestText, byte, intervalMs, timeoutMs, maxWrites = Infinity) {
   return new Promise((resolve) => {
     const startedAt = Date.now();
@@ -196,7 +204,7 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       assert.ok(sockets.some((socket) => socket.destroyed),
         `the connection above the ${limit}-connection limit must be closed`);
     } finally {
-      for (const socket of sockets) socket.destroy();
+      await Promise.all(sockets.map(closeSocket));
     }
   });
 
@@ -255,7 +263,7 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
         assert.match(overflow.data.split('\r\n\r\n', 1)[0], /connection:\s*close/i);
         assert.equal(JSON.parse(rawBodyOf(overflow.data)).error.code, 'request_limit');
       } finally {
-        for (const socket of sockets) socket.destroy();
+        await Promise.all(sockets.map(closeSocket));
       }
       await delay(100);
       const acquired = await api(`/api/v1/devices/${deviceId}/sessions`, { method: 'POST' });
@@ -264,7 +272,7 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
       assert.equal((await api('/api/v1/health')).status, 200, 'request capacity must be returned after disconnect');
     } finally {
-      for (const socket of sockets) socket.destroy();
+      await Promise.all(sockets.map(closeSocket));
       await cleanupDevice(deviceId);
     }
   });

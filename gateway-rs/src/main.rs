@@ -1289,7 +1289,15 @@ impl Read for DeadlineStream<'_> {
             return Err(io::ErrorKind::TimedOut.into());
         }
         self.stream.set_read_timeout(Some(remaining))?;
-        (&*self.stream).read(buf)
+        (&*self.stream).read(buf).map_err(|error| {
+            // Unix reports an expired SO_RCVTIMEO as WouldBlock while Windows
+            // reports TimedOut; DeadlineStream exposes one deadline contract.
+            if error.kind() == io::ErrorKind::WouldBlock {
+                io::ErrorKind::TimedOut.into()
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -1949,7 +1957,11 @@ mod tests {
         client.shutdown(std::net::Shutdown::Write).unwrap();
 
         let mut response = Vec::new();
-        client.read_to_end(&mut response).unwrap();
+        if let Err(error) = client.read_to_end(&mut response) {
+            // Linux may report a reset after the peer has already delivered the
+            // response bytes; the assertion below still rejects a zero-byte reply.
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        }
         worker.join().unwrap();
 
         let response = String::from_utf8(response).unwrap();
