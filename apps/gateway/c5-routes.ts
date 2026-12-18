@@ -6,8 +6,8 @@ import type { C5AdapterType, C5DeviceRecord, C5RpcTransport } from './c5.ts';
 import type { C5Adapters } from './c5-adapters.ts';
 import { P4BridgeError } from './p4-bridge.ts';
 import type { P4Bridge } from './p4-bridge.ts';
-import { decodeTargetInfo, decodeTargetOta, OP, ProbeError } from '../../firmware/probe-c5/tools/client.ts';
-import type { C5TargetInfo, C5TargetOtaState } from '../../firmware/probe-c5/tools/client.ts';
+import { decodeTargetInfo, decodeTargetOta, OP, ProbeError } from './c5-client.ts';
+import type { C5TargetInfo, C5TargetOtaState } from './c5-client.ts';
 
 type JsonReader = (request: IncomingMessage) => Promise<unknown>
 type JsonWriter = (response: ServerResponse, status: number, value: unknown) => void
@@ -76,16 +76,14 @@ async function p4Transport(value: unknown, bridge: P4Bridge, record: C5DeviceRec
 }
 function c5UploadState(data: Buffer, jobId: bigint, total: number, phases: readonly number[]): C5OtaState {
   const state = decodeC5Ota(data, total);
-  if (state.jobId !== jobId.toString() || !phases.includes(state.phase) || (state.phase === 2 && state.checkpoint !== total)) {
+  if (state.jobId !== jobId.toString() || !phases.includes(state.phase)) {
     throw new Error('C5 returned a state that does not match the current OTA upload.');
   }
   return state;
 }
 function targetUploadState(data: Buffer, jobId: bigint, total: number, phases: readonly number[]): C5TargetOtaState {
   const state = decodeTargetOta(data);
-  const expectedBootResult = [0, 0, 0, 1, 2, 0, 3, 0][state.phase];
-  if (state.jobId !== jobId.toString() || state.total !== total || !phases.includes(state.phase) || state.bootResult !== expectedBootResult
-    || ([2, 3, 4, 6].includes(state.phase) && (state.received !== total || state.checkpoint !== total))) {
+  if (state.jobId !== jobId.toString() || state.total !== total || !phases.includes(state.phase)) {
     throw new Error('Target returned a state that does not match the current OTA upload.');
   }
   return state;

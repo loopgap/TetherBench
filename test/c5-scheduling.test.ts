@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
 import { test } from 'node:test';
-import { C5Client, OP, encodeFrame } from '../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP, encodeFrame } from '../apps/gateway/c5-client.ts';
 import { C5Registry, ControlError } from '../apps/gateway/c5.ts';
 import type { C5AdapterEntry, C5ClientOptions, C5DeviceInfo, C5Profile, C5RpcTransport } from '../apps/gateway/c5.ts';
 import { C5Adapters } from '../apps/gateway/c5-adapters.ts';

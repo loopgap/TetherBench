@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { C5Registry, ControlError } from '../apps/gateway/c5.ts';
 import type { C5ClientOptions, C5DeviceInfo, C5Profile, C5RpcTransport } from '../apps/gateway/c5.ts';
-import { C5Client, OP, ProbeError } from '../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP, ProbeError } from '../apps/gateway/c5-client.ts';
 
 type Failure = 'measure' | 'confirm' | 'cancel';
 

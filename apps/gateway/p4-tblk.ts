@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
-import { decodeResponse, encodeFrame, ProbeError } from '../../firmware/probe-c5/tools/client.ts';
+import { decodeResponse, encodeFrame, ProbeError } from './c5-client.ts';
 
 const FRAME_BYTES = 1024, DATA_MAX = 1000, MESSAGE_MAX = 4120, RESPONSE = 0x8000;
 const OP = { PING: 1, LOCAL_WRITE: 2, PEER_WRITE: 3, READ: 4, CANCEL: 5 } as const;

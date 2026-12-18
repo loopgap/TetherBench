@@ -75,5 +75,8 @@ node bench/compare.mjs                           # ADR 0001 等价对比（构�
 
 指向 Go/Rust 二进制前先构建控制台（`npm run build:web`）：三个实现都从
 `build/console/` 提供 `.js`，缺产物会让静态文件断言失败。
+Go/Rust 二进制运行时还会从仓库中读取 `VERSION`、`apps/console/` 和
+`build/console/`；它们只覆盖共享模拟 API，不提供 C5/P4 设备管理路由。二进制是仓库内的
+等价性实验产物，单独复制不能构成完整发行包。
 
 参见[总体架构](docs/architecture/overview.md)、[一致性契约](contracts/gateway-conformance.md)、[任务看板](docs/TASK_BOARD.md)、[端口分配约定](docs/ports.md)、[本机开发环境](docs/development/environment.md)、[上游研究](docs/upstream/research.md)和[路线图](docs/roadmap.md)。

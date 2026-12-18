@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, createPrivateKey, randomBytes, sign } from 'node:crypto';
-import type { C5DeviceInfo } from './client.ts';
 
 /** Sign the existing C5 OTA contract; the private key stays in the caller's local profile. */
 export function createC5OtaManifest(image: Buffer, privateKey: Buffer,
-  device: Pick<C5DeviceInfo, 'board' | 'version'>): Buffer {
+  device: { board: string; version: string }): Buffer {
   assert(image.length >= 288 && image.length <= 0x1e0000, 'Image must fit a C5 OTA slot');
   assert(image[0] === 0xe9 && image.readUInt32LE(32) === 0xabcd5432, 'Expected an ESP application image');
   const version = image.subarray(48, 80), project = image.subarray(80, 112);

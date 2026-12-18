@@ -6,7 +6,7 @@ import { Duplex, PassThrough, Readable } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { Server } from 'node:http';
 import { test } from 'node:test';
-import { C5Client, OP, ProbeError, encodeFrame, decodeResponse } from '../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP, ProbeError, encodeFrame, decodeResponse } from '../apps/gateway/c5-client.ts';
 import { C5Registry, verifyC5CertificateFingerprint } from '../apps/gateway/c5.ts';
 import type { C5ClientOptions, C5DeviceInfo, C5Profile } from '../apps/gateway/c5.ts';
 import { uploadC5, uploadTarget } from '../apps/gateway/c5-routes.ts';

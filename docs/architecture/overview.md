@@ -15,9 +15,9 @@ flowchart LR
   已实现] -->|本机 HTTP/JSON| GW
   SIM[独立模拟探针
   已实现，单探针] -->|本机 HTTP/JSON| GW
-  ALT[Go 等价实现 gateway-go
+  ALT[Go 共享模拟 API 实现 gateway-go
   已过一致性契约] -.-> GW
-  RST[Rust 等价实现 gateway-rs
+  RST[Rust 共享模拟 API 实现 gateway-rs
   已过一致性契约] -.-> GW
   IDE[IDE / Agent 集成
   规划] -.-> GW
@@ -30,9 +30,12 @@ flowchart LR
   部分 SWD/DAP 与 SRAM 已验收]
 ```
 
-Gateway 存在三个实现（TypeScript 参考、Go、Rust），行为由
+Gateway 存在三个实现（TypeScript 参考、Go、Rust）。三者共同的本机模拟 API 由
 [`contracts/gateway-conformance.md`](../../contracts/gateway-conformance.md)
-统一约束，验证机制见 [ADR 0010](../adr/0010-conformance-and-differential-testing.md)。
+约束，验证机制见 [ADR 0010](../adr/0010-conformance-and-differential-testing.md)。
+Go 和 Rust 当前只覆盖这份共享契约；它们没有实现
+[`C5 Gateway API`](../../contracts/c5-gateway-api.md) 定义的设备管理路由，
+不能作为 TypeScript Gateway 的全功能替代实现。
 
 ## 纯 C5 无线探针路线
 
@@ -65,12 +68,13 @@ flowchart LR
 
 ## 工程依赖与所有权
 
-公共契约只定义接口，不依赖任何业务工程。Gateway、模拟器和固件通过契约通信；固件工程不得引用其他固件工程的私有源码。
+公共契约只定义跨项目接口，不依赖任何业务工程。Gateway、模拟器和固件通过契约通信；固件工程不得引用其他固件工程的私有源码。C5 客户端、DAP 和 USB/IP 主机端实现由 Gateway 拥有；固件工程的 HIL 工具可导入这些主机端代码，但固件构建不依赖它们。
 
 ```mermaid
 flowchart BT
   CONTRACTS[contracts：接口唯一来源]
   GW[apps/gateway] --> CONTRACTS
+  GW -->|C5 TLS/RPC 与 USB/IP 主机端实现| C5HOST[apps/gateway/c5-client.ts + c5-usbip.ts]
   CONSOLE[apps/console] --> CONTRACTS
   CLI[apps/cli] --> CONTRACTS
   SIM[apps/simulator] --> CONTRACTS
@@ -83,6 +87,7 @@ flowchart BT
   HOSTED[firmware/hosted-c5：规划] --> CONTRACTS
   MCU[firmware/targets/stm32f405：规划] --> CONTRACTS
 ```
+Gateway 的 C5 协议处理和主机 USB/IP 适配集中在 `apps/gateway/`；跨项目 wire 行为仍由 `contracts/` 约束。
 
 ## 模拟链路与硬件责任
 

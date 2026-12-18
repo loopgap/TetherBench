@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { C5Registry, c5DiscoveryBroadcasts, decodeC5Discovery, decodeC5Ota, discoverC5, loadC5Profiles } from '../apps/gateway/c5.ts';
 import type { C5ClientOptions, C5DeviceInfo, C5Profile } from '../apps/gateway/c5.ts';
-import { C5Client, OP } from '../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP } from '../apps/gateway/c5-client.ts';
 
 const identity = 'c5-001122334455';
 test('discovery reaches both supported hotspot subnets without broadcasting on unrelated LANs', () => {

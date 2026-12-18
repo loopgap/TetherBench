@@ -7,7 +7,7 @@ import { handleC5 } from '../apps/gateway/c5-routes.ts';
 import { C5Registry } from '../apps/gateway/c5.ts';
 import type { C5Session } from '../apps/gateway/c5.ts';
 import { P4Bridge } from '../apps/gateway/p4-bridge.ts';
-import { OP } from '../firmware/probe-c5/tools/client.ts';
+import { OP } from '../apps/gateway/c5-client.ts';
 
 class MemoryPort extends PassThrough {
   isOpen = true;

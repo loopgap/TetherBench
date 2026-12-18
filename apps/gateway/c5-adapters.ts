@@ -2,8 +2,8 @@ import { createServer } from 'node:net';
 import type { AddressInfo, Socket } from 'node:net';
 import { ControlError } from './c5.ts';
 import type { C5AdapterEntry, C5AdapterType, C5Registry, C5RpcTransport } from './c5.ts';
-import { OP } from '../../firmware/probe-c5/tools/client.ts';
-import { C5UsbModel, startUsbIp } from '../../firmware/probe-c5/tools/usbip.ts';
+import { OP } from './c5-client.ts';
+import { C5UsbModel, startUsbIp } from './c5-usbip.ts';
 
 export interface DapTcpServer {
   port: number;

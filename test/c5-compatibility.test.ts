@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { C5Client, OP, decodeResponse, decodeTargetInfo, decodeTargetOta, encodeFrame } from '../firmware/probe-c5/tools/client.ts';
-import type { C5DeviceInfo } from '../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP, decodeResponse, decodeTargetInfo, decodeTargetOta, encodeFrame } from '../apps/gateway/c5-client.ts';
+import type { C5DeviceInfo } from '../apps/gateway/c5-client.ts';
 
 const expectedBootResult = [0, 0, 0, 1, 2, 0, 3, 0];
 

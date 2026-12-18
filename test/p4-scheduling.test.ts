@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { P4LinkError, P4TblkClient, decodeTblkFrame, encodeTblkFrame } from '../apps/gateway/p4-tblk.ts';
 import type { TblkFrame } from '../apps/gateway/p4-tblk.ts';
 import { P4Bridge } from '../apps/gateway/p4-bridge.ts';
-import { encodeFrame, OP } from '../firmware/probe-c5/tools/client.ts';
+import { encodeFrame, OP } from '../apps/gateway/c5-client.ts';
 
 class ScheduledP4 extends Duplex {
   readonly frames: TblkFrame[] = [];

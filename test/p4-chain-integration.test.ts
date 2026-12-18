@@ -11,7 +11,7 @@ import { decodeTblkFrame, encodeTblkFrame } from '../apps/gateway/p4-tblk.ts';
 import { createGatewayServer } from '../apps/gateway/server.ts';
 import { validateChainPreflight } from '../firmware/bridge-p4/tools/hil-preflight.ts';
 import type { ChainDetail } from '../firmware/bridge-p4/tools/hil-preflight.ts';
-import { encodeFrame, OP } from '../firmware/probe-c5/tools/client.ts';
+import { encodeFrame, OP } from '../apps/gateway/c5-client.ts';
 
 const devices = [
   { id: 'ap', route: 'p4-local', wireRoute: 'local', identity: 'c5-000000000001', lease: 42n },

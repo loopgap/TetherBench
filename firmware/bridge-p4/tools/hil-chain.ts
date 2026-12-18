@@ -10,7 +10,7 @@ import { C5Registry, loadC5Profiles } from '../../../apps/gateway/c5.ts';
 import type { C5OtaState, C5Session } from '../../../apps/gateway/c5.ts';
 import { createGatewayServer } from '../../../apps/gateway/server.ts';
 import { P4Bridge } from '../../../apps/gateway/p4-bridge.ts';
-import type { C5DeviceInfo } from '../../probe-c5/tools/client.ts';
+import type { C5DeviceInfo } from '../../../apps/gateway/c5-client.ts';
 import { createC5OtaManifest } from '../../probe-c5/tools/ota-manifest.ts';
 import { validateChainPreflight } from './hil-preflight.ts';
 import type { ChainDetail } from './hil-preflight.ts';

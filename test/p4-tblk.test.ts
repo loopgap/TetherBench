@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
 import { test } from 'node:test';
 import { P4LinkError, P4TblkClient, decodeTblkFrame, encodeTblkFrame } from '../apps/gateway/p4-tblk.ts';
-import { encodeFrame, OP, ProbeError } from '../firmware/probe-c5/tools/client.ts';
+import { encodeFrame, OP, ProbeError } from '../apps/gateway/c5-client.ts';
 
 class FakeP4 extends Duplex {
   readonly fragments = new Map<number, Buffer>();

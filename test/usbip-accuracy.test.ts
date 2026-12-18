@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { setImmediate as later } from 'node:timers/promises';
 import { test } from 'node:test';
-import { OP } from '../firmware/probe-c5/tools/client.ts';
-import { C5UsbModel } from '../firmware/probe-c5/tools/usbip.ts';
+import { OP } from '../apps/gateway/c5-client.ts';
+import { C5UsbModel } from '../apps/gateway/c5-usbip.ts';
 
 const configured = Buffer.from([0, 9, 1, 0, 0, 0, 0, 0]);
 const pattern = (length: number, seed = 0): Buffer => Buffer.from(Array.from({ length }, (_, index) => (index * 73 + seed) & 255));
