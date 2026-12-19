@@ -20,7 +20,7 @@
 node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <本机Gateway配置.json> --ap <AP配置ID> --sta <STA配置ID> --preflight-only
 ```
 
-这个入口会开一个临时 loopback Gateway，验证 P4 PING，经 `p4-local` / `p4-peer` 读取两块 C5 的 INFO、CONFIG 和 C5 OTA 状态，检查固定硬件 ID、AP/STA 角色、STA HE20、空闲租约、无切频/待启动 OTA、OTA 服务可用及四条未配置的目标引脚记录。成功输出 `mode=preflight-only`、两路快照和 `targetIo=false`。它不获取租约、不发送 DAP/PINS、不上传/激活 OTA；链路离线时直接失败，不自动重连或重放。结束时关闭本次 Gateway 与串口。`--preflight-only` 不能与 OTA 参数、`--pyocd-python` 或 `--reboot-sta` 同用，混用在打开串口前拒绝。
+这个入口会开一个临时 loopback Gateway，验证 P4 PING，经 `p4-local` / `p4-peer` 读取两块 C5 的 INFO、CONFIG 和 C5 OTA 状态，检查固定硬件 ID、AP/STA 角色、STA HE20、空闲租约、无切频/待启动 OTA、OTA 服务可用及四条未配置的目标引脚记录。C5 与 P4 主机预检回归共用 `contracts/test-vectors/hil-preflight.json` 的安全状态案例，各自保留原始响应解码和类型化快照检查。成功输出 `mode=preflight-only`、两路快照和 `targetIo=false`。它不获取租约、不发送 DAP/PINS、不上传/激活 OTA；链路离线时直接失败，不自动重连或重放。结束时关闭本次 Gateway 与串口。`--preflight-only` 不能与 OTA 参数、`--pyocd-python` 或 `--reboot-sta` 同用，混用在打开串口前拒绝。
 
 如果预检失败，先检查本次错误记录。仅在请求已完整结束且结果明确时，再核实拥有者/更新状态；超时、网络失败、无法解析响应或报告结果未知时，不继续发 RPC，按下述停止要求处理。不为了让预检通过而清除配置、终止别人的租约或 ABORT 未知更新。TARGET OTA 的持久锁不由此入口完整核实；后续 PINS 仍由固件作最终资源校验，拒绝时停止并按对应更新记录恢复。
 

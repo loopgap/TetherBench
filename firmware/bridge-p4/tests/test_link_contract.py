@@ -1,3 +1,4 @@
+import json
 import pathlib
 import subprocess
 import tempfile
@@ -6,9 +7,46 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CONTRACT_INCLUDE = ROOT.parents[1] / "contracts" / "include"
+TBLK_VECTOR = ROOT.parents[1] / "contracts" / "test-vectors" / "tblk.json"
 
 
 class LinkContractTests(unittest.TestCase):
+    def test_shared_tblk_golden_vector(self):
+        vector = json.loads(TBLK_VECTOR.read_text(encoding="utf-8"))
+        fields = vector["frame"]
+        data = bytes.fromhex(vector["dataHex"])
+        expected = bytes.fromhex(vector["wireHex"])
+        self.assertEqual(len(expected), 1024)
+        data_values = ", ".join(f"0x{byte:02x}" for byte in data)
+        expected_values = ", ".join(f"0x{byte:02x}" for byte in expected)
+        source = f'''
+#include "tb_link.h"
+
+int main(void) {{
+    struct tb_link_frame frame = {{.op = {fields["op"]}, .flags = {fields["flags"]},
+        .sequence = {fields["sequence"]}u, .total = {fields["total"]}u,
+        .offset = {fields["offset"]}u, .length = {len(data)}u, .data = {{{data_values}}}}};
+    static const uint8_t expected[TB_LINK_FRAME_BYTES] = {{{expected_values}}};
+    uint8_t wire[TB_LINK_FRAME_BYTES];
+    struct tb_link_frame decoded;
+    if (!tb_link_encode(&frame, wire) || memcmp(wire, expected, sizeof wire)) return 1;
+    if (tb_link_crc32(expected, 1020) != 0x{vector["crc32"]}u) return 2;
+    if (!tb_link_decode(expected, &decoded) || decoded.op != frame.op || decoded.flags != frame.flags ||
+        decoded.sequence != frame.sequence || decoded.total != frame.total || decoded.offset != frame.offset ||
+        decoded.length != frame.length || memcmp(decoded.data, frame.data, frame.length)) return 3;
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = pathlib.Path(directory) / "golden_test.c"
+            binary_path = pathlib.Path(directory) / "golden_test.exe"
+            source_path.write_text(source, encoding="ascii")
+            subprocess.run([
+                "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CONTRACT_INCLUDE),
+                str(source_path), "-o", str(binary_path),
+            ], check=True)
+            subprocess.run([str(binary_path)], check=True)
+
     def test_frame_codec_and_crc32_vectors(self):
         source = r'''
 #include "tb_link.h"

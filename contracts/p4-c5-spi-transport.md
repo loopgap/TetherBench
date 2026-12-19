@@ -21,7 +21,7 @@ GPIO21 and C5 EN are not connected. P4 firmware must not configure GPIO21 or cla
 
 ## TBLK frame
 
-The authoritative codec is [`tb_link.h`](include/tb_link.h). A frame is always 1024 bytes: `TBLK` magic, version 1, opcode, flags, nonzero sequence, total message size, fragment offset and length, zero reserved field, up to 1000 data bytes, zero padding, and CRC-32 over bytes 0–1019. The largest assembled request or response is 4120 bytes. Receivers reject bad magic, version, CRC, reserved fields, sequence, status, bounds, or nonzero padding before dispatch.
+The authoritative codec is [`tb_link.h`](include/tb_link.h). The shared byte-level golden frame in [`contracts/test-vectors/tblk.json`](test-vectors/tblk.json) is checked independently by the Gateway TypeScript codec, the P4 HIL Python codec, and the C header tests. A frame is always 1024 bytes: `TBLK` magic, version 1, opcode, flags, nonzero sequence, total message size, fragment offset and length, zero reserved field, up to 1000 data bytes, zero padding, and CRC-32 over bytes 0–1019. The largest assembled request or response is 4120 bytes. Receivers reject bad magic, version, CRC, reserved fields, sequence, status, bounds, or nonzero padding before dispatch.
 
 Request opcodes are `PING`, `LOCAL_WRITE`, `PEER_WRITE`, `READ`, and `CANCEL`. Request flags are zero. A response sets `TB_LINK_RESPONSE_FLAG`; its low byte is a `tb_link_status`. For data responses, `total`, `offset`, and `length` describe a bounded response fragment.
 

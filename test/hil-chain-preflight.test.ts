@@ -1,11 +1,30 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateChainPreflight } from '../firmware/bridge-p4/tools/hil-preflight.ts';
 import type { ChainDetail } from '../firmware/bridge-p4/tools/hil-preflight.ts';
+import type { C5OtaState, C5PinConfiguration } from '../apps/gateway/c5.ts';
+import type { C5DeviceInfo } from '../apps/gateway/c5-client.ts';
+
+interface PreflightMatrixCase {
+  name: string;
+  accept: boolean;
+  info?: Partial<Pick<C5DeviceInfo, 'leaseActive' | 'pendingBoot' | 'bandStage' | 'otaAvailable'>>;
+  wifi?: Partial<Pick<C5DeviceInfo['wifi'], 'ap' | 'he20'>>;
+  wifiOmit?: string[];
+  pinMapCount?: number;
+  pinChanges?: Array<{ index: number; values: Partial<C5PinConfiguration> }>;
+  ota?: Partial<C5OtaState>;
+}
 
 const identity = 'c5-001122334455';
+const matrix = JSON.parse(readFileSync(new URL('../contracts/test-vectors/hil-preflight.json', import.meta.url), 'utf8')) as {
+  baseline: { info: Pick<ChainDetail['info'], 'leaseActive' | 'pendingBoot' | 'bandStage' | 'otaAvailable'>;
+    wifi: Pick<ChainDetail['info']['wifi'], 'ap' | 'he20'>; pinMaps: ChainDetail['pins']; ota: ChainDetail['ota'] };
+  cases: PreflightMatrixCase[];
+};
 function detail(isAp = false): ChainDetail {
   return {
     info: { id: identity, board: 'esp32c5-n4', version: 'test', idf: '6.1.1', protocol: 1,
@@ -18,54 +37,50 @@ function detail(isAp = false): ChainDetail {
   };
 }
 
-test('chain preflight accepts only idle AP/HE20 STA snapshots and leaves them unchanged', () => {
-  for (const isAp of [false, true]) for (const phase of [0, 4, 5]) {
-    const value = detail(isAp); value.ota.phase = phase;
+function matrixDetail(testCase: PreflightMatrixCase): ChainDetail {
+  const value = detail();
+  Object.assign(value.info, matrix.baseline.info, testCase.info);
+  value.info.wifi = { ...value.info.wifi, ...matrix.baseline.wifi, ...testCase.wifi };
+  for (const key of testCase.wifiOmit ?? []) delete value.info.wifi[key as keyof typeof value.info.wifi];
+  value.pins = structuredClone(matrix.baseline.pinMaps)
+    .slice(0, testCase.pinMapCount ?? matrix.baseline.pinMaps.length)
+    .map(({ protocol, count, hz, pins }) => ({ protocol, count, hz, pins }));
+  for (const change of testCase.pinChanges ?? []) Object.assign(value.pins[change.index], change.values);
+  value.ota = { ...matrix.baseline.ota, ...testCase.ota };
+  return value;
+}
+
+test('chain preflight follows the shared safe-state matrix without changing snapshots', () => {
+  for (const scenario of matrix.cases.filter((testCase) => testCase.accept)) {
+    const value = matrixDetail(scenario);
+    const isAp = value.info.wifi.ap;
     const before = structuredClone(value);
     validateChainPreflight(value, identity, isAp);
-    assert.deepEqual(value, before);
+    assert.deepEqual(value, before, scenario.name);
   }
 });
 
-test('chain preflight rejects wrong identity, role, capabilities and busy device states', () => {
-  const changes: Array<(value: ChainDetail) => void> = [
-    (value) => { value.info.id = 'c5-112233445566'; },
-    (value) => { value.info.board = 'other'; },
-    (value) => { value.info.protocol = 2; },
-    (value) => { value.info.maxPayload = 1024; },
-    (value) => { value.info.dapPacket = 64; },
-    (value) => { value.info.wifi.ap = true; },
-    (value) => { value.info.wifi.he20 = null; },
-    (value) => { value.info.leaseActive = true; },
-    (value) => { value.info.pendingBoot = true; },
-    (value) => { value.info.bandStage = 1; },
-    (value) => { value.info.otaAvailable = false; },
-    (value) => { value.ota.pendingBoot = true; },
-  ];
-  for (const change of changes) {
-    const value = detail(); change(value);
-    assert.throws(() => validateChainPreflight(value, identity, false));
-  }
-  for (const phase of [-1, 1, 2, 3, 6]) {
-    const value = detail(); value.ota.phase = phase;
-    assert.throws(() => validateChainPreflight(value, identity, false));
+test('chain preflight rejects the shared unsafe-state matrix', () => {
+  for (const scenario of matrix.cases.filter((testCase) => !testCase.accept)) {
+    const value = matrixDetail(scenario);
+    assert.throws(() => validateChainPreflight(value, identity, value.info.wifi.ap), scenario.name);
   }
 });
 
-test('chain preflight rejects missing or partially cleared CONFIG even when counts are zero', () => {
+test('chain preflight retains P4-specific identity, route and capability checks', () => {
+  const value = detail();
   const changes: Array<(value: ChainDetail) => void> = [
-    (value) => { value.pins = []; },
-    (value) => { value.pins.pop(); },
-    (value) => { value.pins[0].protocol = 2; },
-    (value) => { value.pins[0].count = 2; },
-    (value) => { value.pins[0].hz = 1000000; },
-    (value) => { value.pins[0].pins[0] = 8; },
-    (value) => { value.pins[0].pins.pop(); },
+    (snapshot) => { snapshot.info.id = 'c5-112233445566'; },
+    (snapshot) => { snapshot.info.board = 'other'; },
+    (snapshot) => { snapshot.info.protocol = 2; },
+    (snapshot) => { snapshot.info.maxPayload = 1024; },
+    (snapshot) => { snapshot.info.dapPacket = 64; },
   ];
   for (const change of changes) {
-    const value = detail(); change(value);
-    assert.throws(() => validateChainPreflight(value, identity, false));
+    const snapshot = structuredClone(value); change(snapshot);
+    assert.throws(() => validateChainPreflight(snapshot, identity, false));
   }
+  assert.throws(() => validateChainPreflight(detail(true), identity, false), /role must match/);
 });
 
 test('preflight CLI rejects debugger and OTA modes before loading credentials or opening a port', () => {

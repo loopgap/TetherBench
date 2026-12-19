@@ -2,39 +2,13 @@ import { createSocket } from 'node:dgram';
 import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { isC5ProfileHost, isC5ProfileText } from './c5-profile.ts';
+import { isC5ProfileHost } from './c5-profile.ts';
 import type { C5Profile } from './c5-profile.ts';
-import { C5Client, OP, ProbeError, decodeOta, decodeTargetInfo, decodeTargetOta } from './c5-client.ts';
+import { C5Client, OP, ProbeError, decodeC5Info, decodeOta, decodeTargetInfo, decodeTargetOta, isC5HardwareIdentity } from './c5-client.ts';
+import type { C5DeviceInfo, C5OtaState } from './c5-client.ts';
+export type { C5DeviceInfo, C5OtaState } from './c5-client.ts';
 export { loadC5Profiles, verifyC5CertificateFingerprint } from './c5-profile.ts';
 export type { C5Profile } from './c5-profile.ts';
-
-export interface C5DeviceInfo {
-  id: string;
-  board: string;
-  version: string;
-  idf: string;
-  protocol: number;
-  maxPayload: number;
-  dapPacket: number;
-  leaseActive: boolean;
-  allowedPins: number;
-  freeHeap: number;
-  minHeap: number;
-  wifi: { ip: string; ap: boolean; channel: number; rssi: number; phy: number; he20?: boolean | null };
-  otaAvailable: boolean;
-  pendingBoot: boolean;
-  bandStage: number;
-  capabilities: string[];
-}
-
-export interface C5OtaState {
-  jobId: string;
-  phase: number;
-  received: number;
-  checkpoint: number;
-  total: number;
-  pendingBoot: boolean;
-}
 
 export interface C5Session {
   id: string;
@@ -154,28 +128,7 @@ export class ControlError extends Error {
   constructor(status: number, code: string, message: string) { super(message); this.name = 'ControlError'; this.status = status; this.code = code; }
 }
 function reject(status: number, code: string, message: string): never { throw new ControlError(status, code, message); }
-const hardwareIdentity = /^c5-[a-f0-9]{12}$/;
 const integerBetween = (value: unknown, minimum: number, maximum: number): value is number => Number.isInteger(value) && (value as number) >= minimum && (value as number) <= maximum;
-function decodeC5Info(value: unknown): C5DeviceInfo {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid C5 information response.');
-  const info = value as Record<string, unknown>, wifi = info.wifi as Record<string, unknown> | null;
-  if (typeof info.id !== 'string' || !hardwareIdentity.test(info.id) || info.board !== 'esp32c5-n4'
-    || !isC5ProfileText(info.version, 32) || !isC5ProfileText(info.idf, 64) || info.protocol !== 1 || info.maxPayload !== 4096 || info.dapPacket !== 1024
-    || typeof info.leaseActive !== 'boolean' || !integerBetween(info.allowedPins, 0, 0xffffffff)
-    || !integerBetween(info.freeHeap, 0, 0xffffffff) || !integerBetween(info.minHeap, 0, 0xffffffff)
-    || typeof info.otaAvailable !== 'boolean' || typeof info.pendingBoot !== 'boolean' || !integerBetween(info.bandStage, 0, 4)
-    || !Array.isArray(info.capabilities) || info.capabilities.length > 64 || !info.capabilities.every((capability) => isC5ProfileText(capability, 128))
-    || !wifi || typeof wifi !== 'object' || Array.isArray(wifi) || typeof wifi.ip !== 'string' || isIP(wifi.ip) !== 4
-    || typeof wifi.ap !== 'boolean' || !integerBetween(wifi.channel, 0, 255) || !integerBetween(wifi.rssi, -128, 127)
-    || !integerBetween(wifi.phy, -1, 0x7fffffff) || (wifi.he20 !== undefined && wifi.he20 !== null && typeof wifi.he20 !== 'boolean')) {
-    throw new Error('Invalid C5 information response.');
-  }
-  return { id: info.id, board: info.board, version: info.version, idf: info.idf, protocol: info.protocol,
-    maxPayload: info.maxPayload, dapPacket: info.dapPacket, leaseActive: info.leaseActive, allowedPins: info.allowedPins,
-    freeHeap: info.freeHeap, minHeap: info.minHeap, otaAvailable: info.otaAvailable, pendingBoot: info.pendingBoot,
-    bandStage: info.bandStage, capabilities: [...info.capabilities] as string[], wifi: { ip: wifi.ip, ap: wifi.ap,
-      channel: wifi.channel, rssi: wifi.rssi, phy: wifi.phy, he20: wifi.he20 } };
-}
 function decodeC5Pins(data: Buffer): C5PinConfiguration[] {
   if (data.length !== 48) throw new Error('Invalid C5 pin configuration.');
   return Array.from({ length: 4 }, (_, index) => {
@@ -251,7 +204,7 @@ export function decodeC5Discovery(data: Buffer, nonce: Buffer, host: string, por
     return bytes.subarray(0, end).toString('ascii');
   };
   const identity = field(16, 24), version = field(76, 32), board = field(108, 16);
-  if (!identity || !hardwareIdentity.test(identity) || !version || board !== 'esp32c5-n4') return null;
+  if (!identity || !isC5HardwareIdentity(identity) || !version || board !== 'esp32c5-n4') return null;
   return { host, port: 443, identity, fingerprint: data.subarray(44, 76).toString('hex') };
 }
 
@@ -363,7 +316,7 @@ export class C5Registry {
       connected: false, busy: false, session: null, lastSeenAt: null, error: null, ota: null, adapter: null,
       waiter: false, idle: Promise.resolve() }]));
     for (const profile of profiles) {
-      const identity = profile.identity ?? (hardwareIdentity.test(profile.id) ? profile.id : undefined);
+      const identity = profile.identity ?? (isC5HardwareIdentity(profile.id) ? profile.id : undefined);
       if (identity) this.identities.set(profile.id, identity);
     }
     this.clientFactory = clientFactory; this.discovery = discovery; this.now = now; this.sleep = sleep; this.closed = false;
