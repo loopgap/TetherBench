@@ -68,13 +68,13 @@ flowchart LR
 
 ## 工程依赖与所有权
 
-公共契约只定义跨项目接口，不依赖任何业务工程。Gateway、模拟器和固件通过契约通信；固件工程不得引用其他固件工程的私有源码。C5 客户端、DAP 和 USB/IP 主机端实现由 Gateway 拥有；固件工程的 HIL 工具可导入这些主机端代码，但固件构建不依赖它们。
+公共契约只定义跨项目接口，不依赖任何业务工程。Gateway、模拟器和固件通过契约通信；固件工程不得引用其他固件工程的私有源码。C5 客户端、DAP、USB/IP 和链路 HIL 使用的 OTA manifest 主机工具由 Gateway 拥有；固件工程的 HIL 工具可导入这些主机端代码，但固件构建不依赖它们。
 
 ```mermaid
 flowchart BT
   CONTRACTS[contracts：接口唯一来源]
   GW[apps/gateway] --> CONTRACTS
-  GW -->|C5 TLS/RPC 与 USB/IP 主机端实现| C5HOST[apps/gateway/c5-client.ts + c5-usbip.ts]
+  GW -->|C5 TLS/RPC、USB/IP 与 HIL manifest 主机工具| C5HOST[apps/gateway/c5-client.ts + c5-usbip.ts + c5-ota-manifest.ts]
   CONSOLE[apps/console] --> CONTRACTS
   CLI[apps/cli] --> CONTRACTS
   SIM[apps/simulator] --> CONTRACTS
