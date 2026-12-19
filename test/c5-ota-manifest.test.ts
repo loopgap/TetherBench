@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, verify } from 'node:crypto';
 import test from 'node:test';
-import { createC5OtaManifest } from '../firmware/probe-c5/tools/ota-manifest.ts';
+import { createC5OtaManifest } from '../apps/gateway/c5-ota-manifest.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const key = Buffer.from(privateKey.export({ type: 'pkcs8', format: 'pem' }));

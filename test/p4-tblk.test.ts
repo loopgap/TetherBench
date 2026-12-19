@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { Duplex } from 'node:stream';
 import { test } from 'node:test';
 import { P4LinkError, P4TblkClient, decodeTblkFrame, encodeTblkFrame } from '../apps/gateway/p4-tblk.ts';
@@ -98,6 +99,18 @@ class StalledWriteP4 extends Duplex {
     this.writes.push(Buffer.from(chunk));
   }
 }
+
+test('TBLK codec matches the shared byte-level golden vector', () => {
+  const vector = JSON.parse(readFileSync(new URL('../contracts/test-vectors/tblk.json', import.meta.url), 'utf8')) as {
+    frame: Omit<ReturnType<typeof decodeTblkFrame>, 'data'>; dataHex: string; crc32: string; wireHex: string;
+  };
+  const frame = { ...vector.frame, data: Buffer.from(vector.dataHex, 'hex') };
+  const expected = Buffer.from(vector.wireHex, 'hex');
+  assert.equal(expected.length, 1024);
+  assert.equal(expected.readUInt32LE(1020), Number.parseInt(vector.crc32, 16));
+  assert.deepEqual(encodeTblkFrame(frame), expected);
+  assert.deepEqual(decodeTblkFrame(expected), frame);
+});
 
 test('TBLK codec follows the shared fixed frame contract and accepts offset READ requests', () => {
   const wire = encodeTblkFrame({ op: 4, flags: 0, sequence: 7, total: 0, offset: 1000, data: Buffer.alloc(0) });

@@ -1,0 +1,47 @@
+{
+  "baseline": {
+    "info": {
+      "leaseActive": false,
+      "pendingBoot": false,
+      "bandStage": 0,
+      "otaAvailable": true
+    },
+    "wifi": {
+      "ap": false,
+      "he20": true
+    },
+    "pinMaps": [
+      { "protocol": 1, "count": 0, "reserved": 0, "hz": 0, "pins": [-1, -1, -1, -1] },
+      { "protocol": 2, "count": 0, "reserved": 0, "hz": 0, "pins": [-1, -1, -1, -1] },
+      { "protocol": 3, "count": 0, "reserved": 0, "hz": 0, "pins": [-1, -1, -1, -1] },
+      { "protocol": 4, "count": 0, "reserved": 0, "hz": 0, "pins": [-1, -1, -1, -1] }
+    ],
+    "ota": {
+      "jobId": "0",
+      "phase": 0,
+      "received": 0,
+      "checkpoint": 0,
+      "total": 0,
+      "pendingBoot": false
+    }
+  },
+  "cases": [
+    { "name": "AP with idle OTA", "accept": true, "wifi": { "ap": true, "he20": null } },
+    { "name": "STA with negotiated HE20", "accept": true },
+    { "name": "failed OTA terminal state", "accept": true, "ota": { "jobId": "7", "phase": 4, "received": 1, "checkpoint": 1, "total": 1 } },
+    { "name": "aborted OTA terminal state", "accept": true, "ota": { "jobId": "8", "phase": 5, "received": 0, "checkpoint": 0, "total": 1 } },
+    { "name": "active lease", "accept": false, "info": { "leaseActive": true } },
+    { "name": "pending boot reported by INFO", "accept": false, "info": { "pendingBoot": true } },
+    { "name": "active band transaction", "accept": false, "info": { "bandStage": 1 } },
+    { "name": "unhealthy C5 OTA service", "accept": false, "info": { "otaAvailable": false } },
+    { "name": "protocol 1 pin map configured", "accept": false, "pinChanges": [{ "index": 0, "values": { "count": 1, "hz": 1000000, "pins": [0, -1, -1, -1] } }] },
+    { "name": "protocol 2 pin map configured", "accept": false, "pinChanges": [{ "index": 1, "values": { "count": 1, "hz": 1000000, "pins": [0, -1, -1, -1] } }] },
+    { "name": "protocol 3 pin map configured", "accept": false, "pinChanges": [{ "index": 2, "values": { "count": 1, "hz": 1000000, "pins": [0, -1, -1, -1] } }] },
+    { "name": "protocol 4 pin map configured", "accept": false, "pinChanges": [{ "index": 3, "values": { "count": 1, "hz": 1000000, "pins": [0, -1, -1, -1] } }] },
+    { "name": "CONFIG missing a protocol map", "accept": false, "pinMapCount": 3 },
+    { "name": "CONFIG protocol order malformed", "accept": false, "pinChanges": [{ "index": 1, "values": { "protocol": 3 } }] },
+    { "name": "OTA update in progress", "accept": false, "ota": { "jobId": "9", "phase": 1, "total": 1 } },
+    { "name": "OTA reports pending boot", "accept": false, "ota": { "jobId": "10", "phase": 4, "received": 1, "checkpoint": 1, "total": 1, "pendingBoot": true } },
+    { "name": "STA without HE20 evidence", "accept": false, "wifi": { "ap": false }, "wifiOmit": ["he20"] }
+  ]
+}

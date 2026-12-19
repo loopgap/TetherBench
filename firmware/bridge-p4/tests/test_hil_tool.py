@@ -1,3 +1,4 @@
+import json
 import pathlib
 import struct
 import sys
@@ -5,6 +6,7 @@ import unittest
 import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+TBLK_VECTOR = ROOT.parents[1] / "contracts" / "test-vectors" / "tblk.json"
 sys.path.insert(0, str(ROOT / "tools"))
 import hil
 
@@ -46,6 +48,16 @@ class HilToolTests(unittest.TestCase):
         self.assertEqual(hil.decode_frame(wire), {
             "op": 1, "flags": 0, "sequence": 17, "total": 0, "offset": 0, "data": b"",
         })
+
+    def test_tblk_codec_matches_shared_byte_level_golden_vector(self):
+        vector = json.loads(TBLK_VECTOR.read_text(encoding="utf-8"))
+        fields = vector["frame"]
+        data = bytes.fromhex(vector["dataHex"])
+        golden = bytes.fromhex(vector["wireHex"])
+        self.assertEqual(len(golden), hil.FRAME_SIZE)
+        self.assertEqual(struct.unpack_from("<I", golden, 1020)[0], int(vector["crc32"], 16))
+        self.assertEqual(hil.encode_frame(fields["op"], fields["sequence"], fields["total"], fields["offset"], data), golden)
+        self.assertEqual(hil.decode_frame(golden), {**fields, "data": data})
 
     def test_tblk_decoder_rejects_crc_and_padding_corruption(self):
         wire = bytearray(hil.encode_frame(1, 17))

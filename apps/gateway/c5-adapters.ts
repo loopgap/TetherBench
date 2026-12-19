@@ -4,6 +4,7 @@ import { ControlError } from './c5.ts';
 import type { C5AdapterEntry, C5AdapterType, C5Registry, C5RpcTransport } from './c5.ts';
 import { OP } from './c5-client.ts';
 import { C5UsbModel, startUsbIp } from './c5-usbip.ts';
+import type { UsbKind, UsbUartConfiguration } from './c5-usbip.ts';
 
 export interface DapTcpServer {
   port: number;
@@ -11,12 +12,12 @@ export interface DapTcpServer {
   close(): void;
 }
 
-interface UsbUartConfiguration { count: number; hz: number; pins: number[] }
 const DAP_HEADER_BYTES = 8;
 const MAX_DAP_PACKET_BYTES = 1024;
 const MAX_DAP_BUFFERED_BYTES = 16 * (DAP_HEADER_BYTES + MAX_DAP_PACKET_BYTES);
-const UsbModel = C5UsbModel as unknown as new (kind: string, identity: string, command: (op: number, payload: Buffer) => Promise<Buffer>, uart: UsbUartConfiguration | null) => unknown;
-const listenUsbIp = startUsbIp as unknown as (modelFactory: () => unknown, identity: string, kind: string) => Promise<DapTcpServer>;
+const USB_KIND_BY_ADAPTER: Record<Exclude<C5AdapterType, 'openocd'>, UsbKind> = {
+  'usb-dap': 'dap', 'usb-uart': 'uart', 'usb-spi': 'spi', 'usb-i2c': 'i2c',
+};
 
 export function startDapTcp(command: (payload: Buffer) => Promise<Buffer>): Promise<DapTcpServer> {
   let client: Socket | null = null, stopped = false;
@@ -127,6 +128,7 @@ export class C5Adapters {
       record.adapter = entry;
       if (type === 'openocd') server = await startDapTcp((payload) => command(OP.DAP, payload));
       else {
+        const kind = USB_KIND_BY_ADAPTER[type];
         let uart: UsbUartConfiguration | null = null;
         if (type === 'usb-uart') {
           const data = transport
@@ -136,7 +138,7 @@ export class C5Adapters {
           if (data.length !== 48 || !data[13]) throw new ControlError(409, 'uart_unconfigured', 'Configure UART pins before starting CDC ACM.');
           uart = { count: data[13], hz: data.readUInt32LE(16), pins: [0,1,2,3].map((index) => data.readInt8(20 + index)) };
         }
-        server = await listenUsbIp(() => new UsbModel(type.slice(4), info.id, command, uart), info.id, type.slice(4));
+        server = await startUsbIp(() => new C5UsbModel(kind, info.id, command, uart), info.id, kind);
       }
       if (this.entries.get(id) !== entry) {
         server.close();

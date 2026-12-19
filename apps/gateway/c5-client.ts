@@ -5,6 +5,7 @@ import type { ConnectionOptions, TLSSocket } from 'node:tls';
 import type { Duplex } from 'node:stream';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
+import { isC5ProfileText } from './c5-profile.ts';
 
 export const OP = Object.freeze({ INFO: 1, ACQUIRE: 2, RENEW: 3, RELEASE: 4, PINS: 5, CONFIG: 6,
   DAP: 16, BUS: 17, OTA_BEGIN: 32, OTA_WRITE: 33, OTA_FINISH: 34, OTA_ACTIVATE: 35,
@@ -36,6 +37,10 @@ export interface C5DeviceInfo {
 
 export interface C5OtaState {
   jobId: string; phase: number; received: number; checkpoint: number; total: number; pendingBoot: boolean;
+}
+
+export function isC5HardwareIdentity(value: unknown): value is string {
+  return typeof value === 'string' && /^c5-[a-f0-9]{12}$/.test(value);
 }
 
 export interface C5TargetOtaState {
@@ -73,6 +78,35 @@ export function decodeResponse(frame: Buffer, op: number, id: number, lease: big
   const status = frame.readUInt16LE(6) & 255;
   if (status) throw new ProbeError(status, frame.subarray(24));
   return frame.subarray(24);
+}
+export function decodeC5Info(value: unknown): C5DeviceInfo {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid C5 information response.');
+  const info = value as Record<string, unknown>, wifi = info.wifi as Record<string, unknown> | null;
+  const integerBetween = (item: unknown, minimum: number, maximum: number): item is number => Number.isInteger(item)
+    && (item as number) >= minimum && (item as number) <= maximum;
+  if (typeof info.id !== 'string' || typeof info.board !== 'string'
+    || !isC5ProfileText(info.version, 32) || !isC5ProfileText(info.idf, 64)
+    || typeof info.protocol !== 'number' || typeof info.maxPayload !== 'number' || typeof info.dapPacket !== 'number'
+    || typeof info.leaseActive !== 'boolean' || !integerBetween(info.allowedPins, 0, 0xffffffff)
+    || !integerBetween(info.freeHeap, 0, 0xffffffff) || !integerBetween(info.minHeap, 0, 0xffffffff)
+    || typeof info.otaAvailable !== 'boolean' || typeof info.pendingBoot !== 'boolean' || !integerBetween(info.bandStage, 0, 4)
+    || !Array.isArray(info.capabilities) || info.capabilities.length > 64
+    || !info.capabilities.every((capability) => isC5ProfileText(capability, 128))
+    || !wifi || typeof wifi !== 'object' || Array.isArray(wifi) || typeof wifi.ip !== 'string' || isIP(wifi.ip) !== 4
+    || typeof wifi.ap !== 'boolean' || !integerBetween(wifi.channel, 0, 255) || !integerBetween(wifi.rssi, -128, 127)
+    || !integerBetween(wifi.phy, -1, 0x7fffffff)
+    || (wifi.he20 !== undefined && wifi.he20 !== null && typeof wifi.he20 !== 'boolean')) {
+    throw new Error('Invalid C5 information response.');
+  }
+  if (!isC5HardwareIdentity(info.id) || info.board !== 'esp32c5-n4' || info.protocol !== 1
+    || info.maxPayload !== MAX_PAYLOAD || info.dapPacket !== 1024) {
+    throw new Error('Unsupported C5 identity or protocol.');
+  }
+  return { id: info.id, board: info.board, version: info.version, idf: info.idf, protocol: info.protocol,
+    maxPayload: info.maxPayload, dapPacket: info.dapPacket, leaseActive: info.leaseActive, allowedPins: info.allowedPins,
+    freeHeap: info.freeHeap, minHeap: info.minHeap, otaAvailable: info.otaAvailable, pendingBoot: info.pendingBoot,
+    bandStage: info.bandStage, capabilities: [...info.capabilities] as string[], wifi: { ip: wifi.ip, ap: wifi.ap,
+      channel: wifi.channel, rssi: wifi.rssi, phy: wifi.phy, ...(wifi.he20 === undefined ? {} : { he20: wifi.he20 }) } };
 }
 export function decodeOta(data: Buffer): C5OtaState {
   if (data.length !== 28) throw new Error('Invalid OTA state.');
@@ -194,10 +228,7 @@ export class C5Client {
   }
   async info(): Promise<C5DeviceInfo> {
     const value: unknown = JSON.parse((await this.rpc(OP.INFO, Buffer.alloc(0), 0n)).toString('utf8'));
-    if (!isC5DeviceInfo(value)) throw new Error('Invalid C5 information response.');
-    if (value.board !== 'esp32c5-n4' || value.protocol !== 1 || !/^c5-[a-f0-9]{12}$/.test(value.id)
-      || value.maxPayload !== MAX_PAYLOAD || value.dapPacket !== 1024) throw new Error('Unsupported C5 identity or protocol.');
-    return value;
+    return decodeC5Info(value);
   }
   async acquire(ttl = 30000): Promise<void> {
     const payload = Buffer.alloc(4); payload.writeUInt32LE(ttl);
@@ -207,25 +238,4 @@ export class C5Client {
   }
   async renew(ttl = 30000): Promise<void> { const data = Buffer.alloc(4); data.writeUInt32LE(ttl); await this.rpc(OP.RENEW, data); }
   async release(): Promise<void> { if (this.lease) { await this.rpc(OP.RELEASE); this.lease = 0n; } }
-}
-
-function isC5DeviceInfo(value: unknown): value is C5DeviceInfo {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const info = value as Record<string, unknown>;
-  const wifi = info.wifi;
-  if (!wifi || typeof wifi !== 'object' || Array.isArray(wifi)) return false;
-  const wifiInfo = wifi as Record<string, unknown>;
-  const integerBetween = (item: unknown, minimum: number, maximum: number): boolean => Number.isInteger(item)
-    && (item as number) >= minimum && (item as number) <= maximum;
-  const text = (item: unknown, maximum: number): boolean => typeof item === 'string' && item.length > 0
-    && item.length <= maximum && !/[\u0000-\u001f\u007f]/.test(item);
-  return typeof info.id === 'string' && typeof info.board === 'string' && text(info.version, 32)
-    && text(info.idf, 64) && typeof info.protocol === 'number' && typeof info.maxPayload === 'number'
-    && typeof info.dapPacket === 'number' && typeof info.leaseActive === 'boolean' && integerBetween(info.allowedPins, 0, 0xffffffff)
-    && integerBetween(info.freeHeap, 0, 0xffffffff) && integerBetween(info.minHeap, 0, 0xffffffff) && typeof info.otaAvailable === 'boolean'
-    && typeof info.pendingBoot === 'boolean' && integerBetween(info.bandStage, 0, 4) && Array.isArray(info.capabilities)
-    && info.capabilities.length <= 64 && info.capabilities.every((capability) => text(capability, 128))
-    && typeof wifiInfo.ip === 'string' && isIP(wifiInfo.ip) === 4 && typeof wifiInfo.ap === 'boolean'
-    && integerBetween(wifiInfo.channel, 0, 255) && integerBetween(wifiInfo.rssi, -128, 127) && integerBetween(wifiInfo.phy, -1, 0x7fffffff)
-    && (wifiInfo.he20 === undefined || wifiInfo.he20 === null || typeof wifiInfo.he20 === 'boolean');
 }

@@ -25,7 +25,7 @@ def expect_status(client, status, op, payload=b"", **kwargs):
         raise AssertionError(f"opcode {op} unexpectedly succeeded")
 
 
-def validate_preflight(info, config, ota_status):
+def _validate_preflight_info(info):
     if (
         info.get("leaseActive") is not False
         or info.get("pendingBoot") is not False
@@ -33,6 +33,12 @@ def validate_preflight(info, config, ota_status):
         or info.get("otaAvailable") is not True
     ):
         raise RuntimeError("HIL requires an idle lease/band state and a healthy C5 OTA service")
+    wifi = info.get("wifi", {})
+    if not (wifi.get("ap") or wifi.get("he20") is True):
+        raise RuntimeError("STA must negotiate HE20 before HIL")
+
+
+def _validate_preflight_responses(config, ota_status):
     if len(config) != 48:
         raise RuntimeError("HIL requires a complete 48-byte CONFIG response")
     for index in range(4):
@@ -46,15 +52,19 @@ def validate_preflight(info, config, ota_status):
         raise RuntimeError("HIL requires C5 OTA to be idle or terminal with no pending boot")
 
 
+def validate_preflight(info, config, ota_status):
+    _validate_preflight_info(info)
+    _validate_preflight_responses(config, ota_status)
+
+
 def preflight(client):
     info = client.info()
     if info["board"] != "esp32c5-n4" or info["protocol"] != 1:
         raise RuntimeError("Unexpected C5 identity or protocol")
-    if not (info["wifi"]["ap"] or info["wifi"].get("he20") is True):
-        raise RuntimeError("STA must negotiate HE20 before HIL")
+    _validate_preflight_info(info)
     config = client.rpc(CONFIG, lease=0)
     ota_status = client.rpc(OTA_STATUS, lease=0)
-    validate_preflight(info, config, ota_status)
+    _validate_preflight_responses(config, ota_status)
     return info
 
 def main():
