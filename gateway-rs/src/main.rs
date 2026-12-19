@@ -1933,6 +1933,8 @@ mod tests {
 
     #[test]
     fn rejects_whitespace_before_header_colon_over_real_socket() {
+        // This direct connection handler checks SHUTDOWN while other socket tests toggle it.
+        let _serial = SERVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let root = find_repo_root().expect("run tests from within the repository");

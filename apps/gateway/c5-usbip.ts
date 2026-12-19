@@ -1,6 +1,6 @@
 import { createServer } from 'node:net';
 import type { AddressInfo, Socket } from 'node:net';
-import { OP } from './client.ts';
+import { OP } from './c5-client.ts';
 import { unpadDap } from './dap.ts';
 
 export type UsbKind = 'dap' | 'uart' | 'spi' | 'i2c';

@@ -4,9 +4,9 @@ import { connect } from 'node:net';
 import type { Socket } from 'node:net';
 import { setImmediate as later } from 'node:timers/promises';
 import { test } from 'node:test';
-import { C5UsbModel, startUsbIp } from '../firmware/probe-c5/tools/usbip.ts';
-import { unpadDap } from '../firmware/probe-c5/tools/dap.ts';
-import { OP } from '../firmware/probe-c5/tools/client.ts';
+import { C5UsbModel, startUsbIp } from '../apps/gateway/c5-usbip.ts';
+import { unpadDap } from '../apps/gateway/dap.ts';
+import { OP } from '../apps/gateway/c5-client.ts';
 
 const setup = (type: number, request: number, value: number, index: number, length: number): Buffer => { const data = Buffer.alloc(8); data[0] = type; data[1] = request; data.writeUInt16LE(value, 2); data.writeUInt16LE(index, 4); data.writeUInt16LE(length, 6); return data; };
 const operation = (code: number): Buffer => { const data = Buffer.alloc(8); data.writeUInt16BE(0x0111); data.writeUInt16BE(code, 2); return data; };

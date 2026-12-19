@@ -50,7 +50,7 @@ Windows WLAN 加入 C5 自建热点，协商 802.11ax、信道 6。独立 Gatewa
 | 高 | [probe_io.c](../../firmware/probe-c5/components/probe_io/probe_io.c) 未纳入现有主机行为测试；目标 OTA 测试替换了 `tb_io_configure`、`tb_io_bus` | 用 SDK driver 替身编译真实实现，覆盖逐步初始化失败、重配失败后的 CONFIG、UART TX 超时释放、SPI 错误及 I2C 临时 device 的增删配对 |
 | 中 | [C5 OTA 故障注入](../../firmware/probe-c5/tests/ota_test.c) 已覆盖 Flash 读、`esp_ota_end`、哈希、启动槽、启动确认和持久化检查点失败；SDK 与密码实现由替身提供 | 保留主机失败与重启回归；实际分区行为、突然掉电时的原子性和启动回滚仍需在目标板按受控断电步骤验收 |
 | 中 | [Wi-Fi 替身配置](../../firmware/probe-c5/tests/wifi_stubs/include/device_config.h) 固定 STA；扫描检查未执行真实 `tb_wifi_switch()` 及控制任务的完整补偿路径 | 增加 AP/STA 两种测试配置，覆盖 HE20 策略、切信道步骤失败及补偿；不以此代替射频和真实重连验收 |
-| 中 | [C5Client](../../firmware/probe-c5/tools/client.ts) 的证书检查主要通过 EventEmitter socket 替身；尚无正式 loopback HTTPS 集成测试 | 固定测试证书，执行真实握手、连接复用、错证书、超时、截断、错误 Content-Type、超大响应与关闭；断言未验证连接收不到 RPC/Authorization。此项是覆盖缺口，没有已知 TLS 漏洞证据 |
+| 中 | [C5Client](../../apps/gateway/c5-client.ts) 的证书检查主要通过 EventEmitter socket 替身；尚无正式 loopback HTTPS 集成测试 | 固定测试证书，执行真实握手、连接复用、错证书、超时、截断、错误 Content-Type、超大响应与关闭；断言未验证连接收不到 RPC/Authorization。此项是覆盖缺口，没有已知 TLS 漏洞证据 |
 | 中 | 页面测试执行真实应用事件代码，但 DOM、fieldset、表单校验和 FileList 使用替身；已有历史人工浏览器记录 | 补少量真实浏览器回归，覆盖上传文件、换协议、禁用控件、导航后结果归属及错误恢复；本次未重新渲染 |
 
 [当前 CI](../../.github/workflows/ci.yml) 已配置 Node、C5 主机、安装版 pyOCD 和 P4 主机检查；未纳入 IDF AP/STA/P4 构建、OpenOCD 集成及真实浏览器回归。远端 CI 本次未核实。完成上述修复时，应把对应主机回归接入现有入口；构建和集成检查按已确认的工具版本增加门禁，不为本次文档整合安装新工具。

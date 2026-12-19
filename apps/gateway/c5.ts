@@ -4,7 +4,7 @@ import { networkInterfaces } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { isC5ProfileHost, isC5ProfileText } from './c5-profile.ts';
 import type { C5Profile } from './c5-profile.ts';
-import { C5Client, OP, ProbeError, decodeOta, decodeTargetInfo, decodeTargetOta } from '../../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP, ProbeError, decodeOta, decodeTargetInfo, decodeTargetOta } from './c5-client.ts';
 export { loadC5Profiles, verifyC5CertificateFingerprint } from './c5-profile.ts';
 export type { C5Profile } from './c5-profile.ts';
 

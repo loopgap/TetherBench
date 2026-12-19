@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { C5Adapters } from '../apps/gateway/c5-adapters.ts';
 import { C5Registry } from '../apps/gateway/c5.ts';
 import type { C5ClientOptions, C5DeviceInfo, C5Profile } from '../apps/gateway/c5.ts';
-import { C5Client, OP } from '../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP } from '../apps/gateway/c5-client.ts';
 
 function packet(value: number): Buffer {
   const frame = Buffer.alloc(10); frame.writeUInt32LE(0x00504144); frame.writeUInt16LE(2, 4);

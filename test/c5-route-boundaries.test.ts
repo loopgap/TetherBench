@@ -9,7 +9,7 @@ import { handleC5, uploadC5, uploadTarget } from '../apps/gateway/c5-routes.ts';
 import { P4Bridge } from '../apps/gateway/p4-bridge.ts';
 import { P4LinkError } from '../apps/gateway/p4-tblk.ts';
 import type { P4SerialPort } from '../apps/gateway/p4-bridge.ts';
-import { C5Client, OP } from '../firmware/probe-c5/tools/client.ts';
+import { C5Client, OP } from '../apps/gateway/c5-client.ts';
 
 class MemoryPort extends PassThrough implements P4SerialPort {
   isOpen = true;

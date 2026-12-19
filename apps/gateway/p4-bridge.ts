@@ -1,7 +1,7 @@
 import { SerialPort } from 'serialport';
 import type { Duplex } from 'node:stream';
 import { P4LinkError, P4TblkClient } from './p4-tblk.ts';
-import { ProbeError } from '../../firmware/probe-c5/tools/client.ts';
+import { ProbeError } from './c5-client.ts';
 
 const MAX_PORTS = 64;
 const MAX_TEXT = 96;

@@ -8,12 +8,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { test } from 'node:test';
 import { C5Registry } from '../apps/gateway/c5.ts';
 import type { C5ClientOptions, C5Profile } from '../apps/gateway/c5.ts';
-import { C5Client, encodeFrame } from '../firmware/probe-c5/tools/client.ts';
+import { C5Client, encodeFrame } from '../apps/gateway/c5-client.ts';
 import { C5Adapters, startDapTcp } from '../apps/gateway/c5-adapters.ts';
 import { handleC5 } from '../apps/gateway/c5-routes.ts';
 import { P4Bridge } from '../apps/gateway/p4-bridge.ts';
 import { decodeTblkFrame, encodeTblkFrame } from '../apps/gateway/p4-tblk.ts';
-import { OP } from '../firmware/probe-c5/tools/client.ts';
+import { OP } from '../apps/gateway/c5-client.ts';
 
 const frame = (payload: Buffer): Buffer => { const header = Buffer.alloc(8); header.writeUInt32LE(0x00504144); header.writeUInt16LE(payload.length, 4); header[6] = 1; return Buffer.concat([header, payload]); };
 function deviceInfo() {

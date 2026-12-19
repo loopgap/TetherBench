@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { C5OtaState, C5PinConfiguration } from '../../../apps/gateway/c5.ts';
-import type { C5DeviceInfo } from '../../probe-c5/tools/client.ts';
+import type { C5DeviceInfo } from '../../../apps/gateway/c5-client.ts';
 
 export interface ChainDetail {
   info: C5DeviceInfo;
