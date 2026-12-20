@@ -24,8 +24,7 @@
 - 存在 `Origin` 头时必须是 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`，否则 `403 origin_not_allowed`。
 - 多个同名 `Origin` 头按收到顺序以 `", "` 拼接后判定（拼接串必然不在允许集合，故 `403` fail-closed）。**只检查第一个 `Origin` 是缺陷**：把恶意值放在第二个头即可绕过整道 CSRF 防线。
 - 重复 `Host` 头（无论值是否相同）一律 `400`，缺失 `Host` 的 HTTP/1.1 请求同样 `400`。依据 RFC 9112 §3.2 的 MUST；`400` 是传输层拒绝，可为纯文本，无需 JSON 信封。取"第一个 `Host`"放行是缺陷——它让 `Host: 127.0.0.1:<port>` 后跟 `Host: evil.invalid` 的请求通过 DNS-rebinding 防线。
-- 所有响应必须带 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、以及 `default-src 'self'` 起首的 CSP。
-- 静态资源响应带 `Cache-Control: no-store`。
+- 所有进入 Gateway 应用处理器的响应（成功、API 错误和静态资源）必须带 `Cache-Control: no-store`、`Cross-Origin-Resource-Policy: same-origin`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`，以及以 `default-src 'self'` 起首的 CSP。HTTP 解析器在应用分派前生成的帧错误响应不受这些应用层响应头要求约束；其状态码、连接处置和错误字节要求仍由对应帧规则约束。
 
 ## 资源限制
 
@@ -121,7 +120,7 @@
 | `GET /styles.css` | 无 | `200` `apps/console/styles.css`（源文件） |
 | `GET /app.js` `GET /wireless.js` `GET /control-model.js` `GET /chain-dashboard.js` | 无 | `200` `build/console/` 下同名文件（**构建产物**，由 `npm run build:web` 生成，不入库） |
 
-静态文件一律带 `Cache-Control: no-store` 与各自的 `Content-Type`（HTML/CSS/JS）。六个挂载点是三个实现共有的最小集合；C5/P4 路由另由各端点契约定义。
+静态文件返回各自的 `Content-Type`（HTML/CSS/JS）；其余响应头遵循上文的统一要求。六个挂载点是三个实现共有的最小集合；C5/P4 路由另由各端点契约定义。
 
 设备对象：`{ "id", "name", "capabilities", "connected": true, "lastSeenAt", "sessionActive": bool }`。`name` 是裁剪后的值（见"设备名长度按裁剪后计"）。不得暴露内部会话 ID 字段。
 
@@ -146,7 +145,7 @@
 | `429` | 设备数量已达 64 个（`device_limit`），或同时处理的 HTTP 请求已达 64 个（`request_limit`） |
 | `500` | 实现内部错误；不得泄漏内部细节 |
 
-错误响应统一为 `{ "error": { "code", "message" } }`。
+错误响应统一为 `{ "error": { "code", "message" } }`。客户端以 `code` 作为机器判断依据，不应解析 `message`；为保持 Gateway 实现间一致的用户提示，JSON 错误的 `message` 文本属于可观察契约，必须与 TypeScript 参考实现一致。
 
 **畸形百分号编码的例外。** 对非法转义序列（如 `%A` 只含一个十六进制位）有两种合规实现：
 （a）在 HTTP 解析/传输层拒绝，返回 `400` 纯文本（Go `net/http` 的行为，畸形 request-target 不进入应用代码）；

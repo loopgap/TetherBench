@@ -326,7 +326,7 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
       const [relativePath, contentType] = staticFile;
       const file = staticAssetFiles?.get(pathname) ?? new URL(relativePath, import.meta.url);
       const content = staticAssetCache ? await readStaticAsset(pathname, file) : await readFile(file);
-      response.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
+      response.writeHead(200, { 'Content-Type': contentType });
       response.end(content);
       return;
     }

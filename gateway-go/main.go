@@ -493,9 +493,11 @@ func rejectsExpectation(r *http.Request) bool {
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
+	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	requestAcquired := g.requests.tryAcquire()
 	if requestAcquired {
 		defer g.requests.release()
@@ -657,7 +659,6 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) *httpError {
 			return fail(500, "internal_error", "Gateway request failed.")
 		}
 		w.Header().Set("Content-Type", st.contentType)
-		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		w.Write(data)
 		return nil

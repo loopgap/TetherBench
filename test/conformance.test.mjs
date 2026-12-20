@@ -51,6 +51,14 @@ async function api(path, { method = 'GET', body, headers = {}, raw, signal } = {
   return { status: response.status, headers: response.headers, body: parsed, text };
 }
 
+function assertSecurityHeaders(response, label) {
+  assert.equal(response.headers.get('cache-control'), 'no-store', `${label}: cache policy`);
+  assert.equal(response.headers.get('cross-origin-resource-policy'), 'same-origin', `${label}: resource policy`);
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff', `${label}: content type policy`);
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer', `${label}: referrer policy`);
+  assert.match(response.headers.get('content-security-policy') ?? '', /^default-src 'self'/, `${label}: CSP`);
+}
+
 function uniqueId(prefix) {
   return `${prefix}-${randomUUID().slice(0, 8)}`;
 }
@@ -348,11 +356,16 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     assert.equal(typeof health.body.sessions, 'number');
   });
 
-  it('sends security headers on every response', async () => {
+  it('sends security headers on successful and rejected API responses', async () => {
     const health = await api('/api/v1/health');
-    assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
-    assert.equal(health.headers.get('referrer-policy'), 'no-referrer');
-    assert.match(health.headers.get('content-security-policy') ?? '', /default-src 'self'/);
+    assert.equal(health.status, 200);
+    assertSecurityHeaders(health, 'health');
+
+    const missing = await api('/api/v1/no-such-route');
+    assert.equal(missing.status, 404);
+    assert.equal(typeof missing.body.error.message, 'string');
+    assert.ok(missing.body.error.message.length > 0);
+    assertSecurityHeaders(missing, 'not found');
   });
 
   it('rejects a foreign Host and a foreign Origin', async () => {
@@ -515,6 +528,8 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       const result = await api('/api/v1/devices', { method: 'POST', body: vectors.invalid[name] });
       assert.equal(result.status, status, `${name} expected ${status}, got ${result.status}`);
       assert.equal(result.body.error.code, code, `${name} expected code ${code}`);
+      assert.equal(typeof result.body.error.message, 'string', `${name} error message must be display text`);
+      assert.ok(result.body.error.message.length > 0, `${name} error message must not be empty`);
     }
 
     const missingBody = await api('/api/v1/devices', { method: 'POST', raw: '' });
@@ -804,11 +819,11 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     }
   });
 
-  it('serves the console static files with no-store', async () => {
+  it('serves console static files with security headers and no-store', async () => {
     const page = await fetch(new URL('/', baseUrl));
     assert.equal(page.status, 200);
     assert.match(page.headers.get('content-type') ?? '', /text\/html/);
-    assert.equal(page.headers.get('cache-control'), 'no-store');
+    assertSecurityHeaders(page, '/');
     const html = await page.text();
     // 断言语言中立：控制台经历过中文化重设计，写死英文文案会把一次纯文案改动判为
     // 回归。钉住与语言无关的稳定结构——文档类型、产品名、主挂载点、可跳过链接。
@@ -820,7 +835,7 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     for (const path of ['/app.js', '/styles.css']) {
       const asset = await fetch(new URL(path, baseUrl));
       assert.equal(asset.status, 200, `${path} must be served`);
-      assert.equal(asset.headers.get('cache-control'), 'no-store');
+      assertSecurityHeaders(asset, path);
       await asset.text();
     }
 

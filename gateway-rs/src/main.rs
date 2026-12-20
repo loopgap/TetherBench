@@ -195,6 +195,8 @@ fn render(resp: &Response, keep_alive: bool, head_only: bool) -> Vec<u8> {
     out.extend_from_slice(b"X-Content-Type-Options: nosniff\r\n");
     out.extend_from_slice(b"Referrer-Policy: no-referrer\r\n");
     let _ = write!(out, "Content-Security-Policy: {}\r\n", CSP);
+    out.extend_from_slice(b"Cache-Control: no-store\r\n");
+    out.extend_from_slice(b"Cross-Origin-Resource-Policy: same-origin\r\n");
     let _ = write!(out, "Content-Type: {}\r\n", resp.content_type);
     for (k, v) in &resp.headers {
         let _ = write!(out, "{}: {}\r\n", k, v);
@@ -903,7 +905,7 @@ fn serve_static(srv: &Server, idx: usize) -> Res<Response> {
     Ok(Response {
         status: 200,
         content_type: ctype,
-        headers: vec![("Cache-Control".to_string(), "no-store".to_string())],
+        headers: Vec::new(),
         body: bytes,
     })
 }
@@ -2185,16 +2187,32 @@ mod tests {
 
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        // 同一连接连发两个请求：keep-alive 必须可用；坏 Host 必须 421。
+        // 同一连接连发三个请求：普通响应、静态资源与错误响应都必须带全局头。
         let req = format!(
             "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n\
+             GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n\
              GET /api/v1/health HTTP/1.1\r\nHost: 10.0.0.5:9999\r\nConnection: close\r\n\r\n"
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
-        assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 1);
+        assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 2);
         assert_eq!(out.matches("HTTP/1.1 421").count(), 1);
+        let response_headers: Vec<_> = out
+            .split("HTTP/1.1 ")
+            .skip(1)
+            .map(|response| response.split("\r\n\r\n").next().unwrap())
+            .collect();
+        assert_eq!(response_headers.len(), 3);
+        for headers in response_headers {
+            assert_eq!(headers.matches("Cache-Control: no-store\r\n").count(), 1);
+            assert_eq!(
+                headers
+                    .matches("Cross-Origin-Resource-Policy: same-origin\r\n")
+                    .count(),
+                1
+            );
+        }
         assert!(out.contains("X-Content-Type-Options: nosniff"));
         assert!(out.contains("Referrer-Policy: no-referrer"));
         assert!(out.contains("default-src 'self'"));

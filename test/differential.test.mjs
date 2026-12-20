@@ -81,6 +81,8 @@ async function probe(baseUrl, path, { method = 'GET', body, raw, headers } = {})
     // 逐字节比对仅在响应不含时间戳/随机会话 ID 时有意义（见 bytesComparable）。
     raw: text,
     contentLength: response.headers.get('content-length'),
+    cacheControl: response.headers.get('cache-control'),
+    corp: response.headers.get('cross-origin-resource-policy'),
     nosniff: response.headers.get('x-content-type-options'),
     referrer: response.headers.get('referrer-policy'),
     cspSelf: (response.headers.get('content-security-policy') ?? '').startsWith("default-src 'self'"),
@@ -332,6 +334,8 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
         diverged = expected.status !== actual.status
           || expected.code !== actual.code
           || JSON.stringify(expected.shape) !== JSON.stringify(actual.shape)
+          || expected.cacheControl !== actual.cacheControl
+          || expected.corp !== actual.corp
           || expected.nosniff !== actual.nosniff
           || expected.referrer !== actual.referrer
           || expected.cspSelf !== actual.cspSelf

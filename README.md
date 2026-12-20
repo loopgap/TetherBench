@@ -41,7 +41,7 @@ npm run cli -- watch                           # 实时打印设备/会话变化
 ## 架构状态
 
 - **Gateway 与控制台：**本机回环 HTTP API（TypeScript 参考实现）、设备会话、C5 TLS 路由、C5 与目标 MCU OTA 状态/上传恢复、USB/IP 主机模型及 TypeScript 控制台；API 仍是本地 Gateway 接口，不是固件协议。
-- **等价实现与验证：**Go 版（`gateway-go/`）与 Rust 版（`gateway-rs/`）Gateway 均零第三方依赖，与 TypeScript 参考实现一起通过黑盒等价性门禁（一致性、差分、稳定性）。三者用于 ADR 0001 的生产语言等价实验，基准工具在 `bench/`，裁决方法见 [ADR 0010](docs/adr/0010-conformance-and-differential-testing.md)。本机测试为五层：TypeScript 单元、黑盒一致性、差分等价、稳定性、端到端集成。
+- **等价实现与验证：**Go 版（`gateway-go/`）与 Rust 版（`gateway-rs/`）Gateway 均零第三方依赖；三个实现共享黑盒一致性和差分套件。当前 `npm run check` 与 CI 对 TypeScript 参考实现运行稳定性套件；该套件可通过 `TETHERBENCH_TARGET_URL` 单独指向其他实现，但 Go/Rust 的当前 CI 作业只运行一致性与差分。ADR 0001 记录了 2026-12-02 三者通过稳定性等多层测试的历史快照。基准工具在 `bench/`，裁决方法见 [ADR 0010](docs/adr/0010-conformance-and-differential-testing.md)。本机 Node 全套覆盖五层：TypeScript 单元、黑盒一致性、差分等价、稳定性、端到端集成。
 - **Probe C5：**独立 ESP-IDF 6.1.1 组件工程，包含 TLS RPC、可配置 GPIO 总线、CMSIS-DAP、签名双槽 OTA、目标 MCU UART/SPI OTA 转发和 STA 切频协调；详细范围与验证状态见 [C5 协议](firmware/probe-c5/docs/protocol.md) 和 [验收记录](firmware/probe-c5/docs/validation.md)。
 - **硬件限制：**P4/AP/STA 中转路径已通过 HE20 和无线 DAP INFO；Windows 热点仍未提供固件要求的 HE20，纯 C5 直连与双端切频仍待验收。STM32F405 已完成部分 SWD/DAP、寄存器、硬件断点、DWT 观察点和 SRAM 验收；完整 GDB 工作流、目标 Flash 写入、其他总线、目标 bootloader 的 OTA 安装/续传/掉电回滚、P4 原生 CMSIS-DAP v2 枚举/驱动互操作、板级电气和有效带宽，以及 USB/IP 的 VHCI 驱动枚举仍待验证。
 - **待完成：**连接有可恢复固件和明确接线的授权目标 MCU，完成真实调试与目标 OTA 恢复验收；并独立完成原生 USB DAP 与 USB/IP 系统枚举验收。正式 Gateway 语言的最终锁定（等价实验数据已产出，方向倾向 Rust，但待调试后端接入路径验证）。不要用主机模拟、DAP INFO 或 C5 OTA 验证/取消替代这些结果。
