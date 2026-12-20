@@ -134,10 +134,11 @@ the AP C5. The UART/USB handles were closed after each check.
 
 `tools/hil-chain.ts --cycles 1000 --pyocd-python <local-python>` used the actual
 Gateway on loopback and forbade creation of a direct computer/C5 Wi-Fi client.
+The chain runner reuses `apps/gateway/c5-ota-manifest.ts` to build OTA requests.
 The optional `--pyocd-python` step runs `firmware/probe-c5/tools/hil_pyocd.py`
 with the supplied interpreter to query pyOCD INFO through the Gateway adapter.
-This is a host-side HIL tool dependency only; the P4 firmware build does not
-depend on Probe C5 source. Omitting the option leaves the TCP DAP cross-check.
+These are host-side HIL dependencies only; neither is part of the independently
+buildable P4 firmware. Omitting the option leaves the TCP DAP cross-check.
 Both C5 identities and roles, STA HE20, lease acquire/exclusion/renew/release,
 reserved-pin rejection, TCP DAP, actual pyOCD 0.46.1 INFO and serial reconnect
 passed. The computer retained its original WLAN throughout. Measurements before
