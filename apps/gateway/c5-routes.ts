@@ -39,11 +39,15 @@ function targetProtocol(value: unknown): 2 | 3 {
   if (value === 'spi') return 3;
   fail(400, 'invalid_target_protocol', 'Target OTA protocol must be UART or SPI.');
 }
-function targetJob(value: unknown): bigint {
-  if (typeof value !== 'string' || !/^[0-9]{1,20}$/.test(value) || BigInt(value) === 0n || BigInt(value) > 0xffffffffffffffffn) {
+function parseOtaJobId(value: unknown): bigint {
+  if (typeof value !== 'string' || !/^[0-9]{1,20}$/.test(value)) {
     fail(400, 'invalid_job', 'jobId must be a nonzero unsigned 64-bit decimal string.');
   }
-  return BigInt(value);
+  const jobId = BigInt(value);
+  if (jobId === 0n || jobId > 0xffffffffffffffffn) {
+    fail(400, 'invalid_job', 'jobId must be a nonzero unsigned 64-bit decimal string.');
+  }
+  return jobId;
 }
 async function p4Transport(value: unknown, bridge: P4Bridge, record: C5DeviceRecord, registry: C5Registry, sessionId?: string): Promise<C5RpcTransport | undefined> {
   if (value === undefined) return undefined;
@@ -296,7 +300,7 @@ export async function handleC5({ request, response, pathname, registry, adapters
     } else if (action === 'target-ota/status') {
       op = OP.TARGET_OTA_STATUS; payload = protocol === undefined ? Buffer.alloc(0) : Buffer.from([protocol]);
     } else {
-      payload = Buffer.alloc(8); payload.writeBigUInt64LE(targetJob(body.jobId));
+      payload = Buffer.alloc(8); payload.writeBigUInt64LE(parseOtaJobId(body.jobId));
       op = action.endsWith('activate') ? OP.TARGET_OTA_ACTIVATE : OP.TARGET_OTA_ABORT;
     }
     const transport = await p4Transport(body.transport, p4Bridge, record, registry, sessionId);
@@ -351,11 +355,7 @@ export async function handleC5({ request, response, pathname, registry, adapters
   } else if (request.method === 'POST' && action === 'dap') { payload = hex(body.data, 1024); op = OP.DAP; }
   else if (request.method === 'POST' && action === 'wifi/scan') { payload = Buffer.alloc(0); op = OP.WIFI_SCAN; }
   else if (request.method === 'POST' && ['ota/activate', 'ota/abort'].includes(action)) {
-    const jobId = body.jobId;
-    if (typeof jobId !== 'string' || !/^[0-9]{1,20}$/.test(jobId) || BigInt(jobId) > 0xffffffffffffffffn || BigInt(jobId) === 0n) {
-      fail(400, 'invalid_job', 'jobId must be a nonzero unsigned 64-bit decimal string.');
-    }
-    payload = Buffer.alloc(8); payload.writeBigUInt64LE(BigInt(jobId)); op = action.endsWith('activate') ? OP.OTA_ACTIVATE : OP.OTA_ABORT;
+    payload = Buffer.alloc(8); payload.writeBigUInt64LE(parseOtaJobId(body.jobId)); op = action.endsWith('activate') ? OP.OTA_ACTIVATE : OP.OTA_ABORT;
   } else if (request.method === 'POST' && ['boot-confirm', 'reboot'].includes(action)) {
     payload = Buffer.alloc(0); op = action === 'reboot' ? OP.REBOOT : OP.BOOT_CONFIRM;
   } else fail(404, 'not_found', 'C5 endpoint was not found.');

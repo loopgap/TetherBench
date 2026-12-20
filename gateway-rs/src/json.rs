@@ -117,12 +117,8 @@ impl<'a> P<'a> {
             self.i += 1;
             self.ws();
             let v = self.value()?;
-            // 与 JSON.parse 一致：重复键后者覆盖前者。
-            if let Some(pos) = obj.iter().position(|(ek, _)| *ek == k) {
-                obj[pos].1 = v;
-            } else {
-                obj.push((k, v));
-            }
+            // 顺序追加；get 倒序查找，仍保留 JSON.parse 的后键优先语义并避免逐项回扫。
+            obj.push((k, v));
             self.ws();
             match self.b.get(self.i) {
                 Some(b',') => self.i += 1,

@@ -20,10 +20,11 @@ function run(command, args, options = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], ...options });
     let out = '';
+    let timedOut = false;
     child.stdout.on('data', (chunk) => { out += chunk; });
     child.stderr.on('data', (chunk) => { out += chunk; });
-    const killer = setTimeout(() => child.kill('SIGKILL'), options.timeoutMs ?? 40_000);
-    child.on('close', (code) => { clearTimeout(killer); resolve({ code, out }); });
+    const killer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, options.timeoutMs ?? 40_000);
+    child.on('close', (code) => { clearTimeout(killer); resolve({ code, out, timedOut }); });
   });
 }
 
@@ -137,9 +138,17 @@ describe('end-to-end closed loop', { skip: enabled ? false : 'set TETHERBENCH_IN
     assert.ok(target, 'a simulated probe must become free, otherwise exclusivity is unverified');
     const first = parseJson((await cli('acquire', '--id', target.id, '--json')).out);
     assert.ok(first?.id);
-    const second = await cli('acquire', '--id', target.id, '--json');
-    assert.notEqual(second.code, 0, 'second acquire must fail with session_busy');
-    await cli('release', '--session', first.id, '--json');
+    try {
+      const second = await cli('acquire', '--id', target.id, '--json');
+      assert.equal(second.timedOut, false, 'second acquire must return promptly, not be killed by the test timeout');
+      assert.notEqual(second.code, 0, 'second acquire must fail with session_busy');
+      const failure = parseJson(second.out);
+      assert.match(failure?.error?.message ?? '', /HTTP 409 session_busy/);
+      assert.match(failure?.error?.message ?? '', /Server says: Device already has an active session/);
+    } finally {
+      const released = await cli('release', '--session', first.id, '--json');
+      assert.equal(released.code, 0, `release failed: ${released.out}`);
+    }
   });
 
   it('serves the browser console with correct types, no-store, and CSP', async () => {

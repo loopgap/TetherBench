@@ -874,6 +874,27 @@ test('Gateway exposes target OTA upload and status routes with protocol selectio
   } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); registry.close(); }
 });
 
+test('OTA action routes reject invalid job IDs before sending a C5 command', async () => {
+  const { registry, clients } = fixtures(); const server = createGatewayServer({ c5Registry: registry });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); const base = loopbackUrl(server);
+  try {
+    await registry.refresh(); const session = await registry.acquire('probe-1');
+    let commands = 0; const rpc = clients[0].rpc.bind(clients[0]);
+    clients[0].rpc = (...args: unknown[]) => { commands++; return rpc(...args); };
+    for (const action of ['ota/activate', 'ota/abort', 'target-ota/activate', 'target-ota/abort']) {
+      for (const jobId of ['0', 'not-decimal', '18446744073709551616']) {
+        const response = await fetch(`${base}/api/v1/c5/probe-1/${action}`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: session.id, jobId }),
+        });
+        assert.equal(response.status, 400, `${action} with ${jobId}`);
+        assert.equal((await response.json() as { error: { code: string } }).error.code, 'invalid_job');
+        assert.equal(commands, 0, `${action} with ${jobId} sent a C5 command`);
+      }
+    }
+  } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); registry.close(); }
+});
+
 test('OTA upload rejects an inconsistent checkpoint from the C5', async () => {
   const { registry, clients } = fixtures();
   try {
