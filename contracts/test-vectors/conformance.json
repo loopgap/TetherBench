@@ -32,7 +32,6 @@
     "notAnObject": [1, 2, 3],
     "nullBody": null
   },
-  "oversizeName": "0123456789012345678901234567890123456789012345678901234567890123456789",
   "nameTrim": {
     "nelWrapped": {
       "input": "\u0085ab\u0085",

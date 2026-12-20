@@ -81,6 +81,8 @@ async function probe(baseUrl, path, { method = 'GET', body, raw, headers } = {})
     // 逐字节比对仅在响应不含时间戳/随机会话 ID 时有意义（见 bytesComparable）。
     raw: text,
     contentLength: response.headers.get('content-length'),
+    cacheControl: response.headers.get('cache-control'),
+    corp: response.headers.get('cross-origin-resource-policy'),
     nosniff: response.headers.get('x-content-type-options'),
     referrer: response.headers.get('referrer-policy'),
     cspSelf: (response.headers.get('content-security-policy') ?? '').startsWith("default-src 'self'"),
@@ -192,6 +194,19 @@ const CORPUS = [
   ['id-ok-cap-bad', 'POST', '/api/v1/devices', { body: { id: 'ok-id2', name: 'ok', capabilities: ['BAD'] } }],
   ['name-and-cap-bad', 'POST', '/api/v1/devices', { body: { id: 'ok-id3', name: '', capabilities: ['BAD'] } }],
   ['dup-and-too-many-cap', 'POST', '/api/v1/devices', { body: { id: 'ok-id4', name: 'ok', capabilities: [...Array(17).keys()].map((n) => `c${n % 3}`) } }],
+  ['capabilities-at-limit', 'POST', '/api/v1/devices', {
+    body: {
+      ...vectors.device,
+      id: 'diff-cap-limit',
+      capabilities: Array.from(
+        { length: vectors.limits.maxCapabilities },
+        (_, index) => 'cap' + index,
+      ),
+    },
+  }],
+  ['too-many-unique-capabilities', 'POST', '/api/v1/devices', {
+    body: { ...vectors.invalid.tooManyCapabilities, id: 'diff-cap-over' },
+  }],
   ['array-body', 'POST', '/api/v1/devices', { body: [1, 2, 3] }],
   ['null-body', 'POST', '/api/v1/devices', { raw: 'null' }],
   ['empty-body', 'POST', '/api/v1/devices', { raw: '' }],
@@ -319,6 +334,8 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
         diverged = expected.status !== actual.status
           || expected.code !== actual.code
           || JSON.stringify(expected.shape) !== JSON.stringify(actual.shape)
+          || expected.cacheControl !== actual.cacheControl
+          || expected.corp !== actual.corp
           || expected.nosniff !== actual.nosniff
           || expected.referrer !== actual.referrer
           || expected.cspSelf !== actual.cspSelf

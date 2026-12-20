@@ -22,7 +22,7 @@
 - `Host` 必须是当前实际监听端口的 `127.0.0.1:<port>` 或 `localhost:<port>`。不支持反向代理、端口转发或 LAN 发布。
 - 有 `Origin` 时必须与请求的 `http://<Host>` 完全匹配，两个 loopback 别名也属于不同 origin；`null` origin 不接受。
 - 浏览器 `Sec-Fetch-Site` 为 `cross-site` 或 `same-site` 时拒绝。`same-origin`、地址栏导航的 `none` 及不发送此头的本机命令行客户端可继续，但仍须通过其余校验。
-- 响应统一带 `Cache-Control: no-store`、`Cross-Origin-Resource-Policy: same-origin`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 和现有 CSP。不返回跨源访问许可。
+- 所有进入 Gateway 应用处理器的响应统一带 `Cache-Control: no-store`、`Cross-Origin-Resource-Policy: same-origin`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 和现有 CSP。不返回跨源访问许可。HTTP 解析器在应用处理前生成的帧错误响应可能不含这些应用层头；它们仍须满足下文规定的状态码、连接处置和错误响应完整送达要求。
 
 这些限制防止网页跨源调用或错误暴露端口，不能鉴别本机用户或本机程序。会话 ID 是本机 bearer capability；能够读取本机进程或主动调用本机接口的程序仍处于信任范围内。不得把本边界描述为远程认证或多用户隔离。
 
