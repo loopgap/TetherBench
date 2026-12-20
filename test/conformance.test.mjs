@@ -404,7 +404,9 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
 
   it('completes the device and session lifecycle', async () => {
     const id = uniqueId('lifecycle');
+    const secondId = uniqueId('lifecycle-second');
     const registered = await registerDevice({ ...vectors.device, id });
+    let secondRegistered;
     const assertPublicDevice = (device, sessionActive) => {
       assert.deepEqual(Object.keys(device).sort(), [...vectors.publicDeviceFields].sort());
       assert.equal(device.id, id);
@@ -416,6 +418,7 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       assert.ok(Number.isFinite(Date.parse(device.lastSeenAt)), 'lastSeenAt must be a parseable timestamp');
     };
     try {
+      secondRegistered = await registerDevice({ ...vectors.secondDevice, id: secondId });
       assertPublicDevice(registered, false);
       assert.equal('sessionId' in registered, false, 'internal session id must not leak');
 
@@ -425,6 +428,9 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       const found = listed.body.devices.find((device) => device.id === id);
       assert.ok(found, 'registered device must appear in the list');
       assert.equal('sessionId' in found, false);
+      assert.equal(secondRegistered.name, vectors.secondDevice.name);
+      const listedIds = listed.body.devices.map((device) => device.id);
+      assert.ok(listedIds.indexOf(id) < listedIds.indexOf(secondId), 'devices must retain registration order');
 
       const duplicate = await api('/api/v1/devices', { method: 'POST', body: { ...vectors.device, id } });
       assert.equal(duplicate.status, 409);
@@ -470,7 +476,7 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       assert.equal(reacquired.status, 201, 'session must be acquirable again after release');
       await api(`/api/v1/sessions/${reacquired.body.id}`, { method: 'DELETE' });
     } finally {
-      await cleanupDevice(id);
+      await Promise.all([cleanupDevice(id), cleanupDevice(secondId)]);
     }
   });
 
@@ -537,6 +543,20 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
 
       const listed = await api('/api/v1/devices');
       assert.equal(listed.body.devices.find((device) => device.id === id)?.name, stored);
+    } finally {
+      await cleanupDevice(id);
+    }
+  });
+
+  it('accepts exactly the capability limit', async () => {
+    const id = uniqueId('capability-limit');
+    const capabilities = Array.from(
+      { length: vectors.limits.maxCapabilities },
+      (_, index) => 'cap' + index,
+    );
+    try {
+      const registered = await registerDevice({ ...vectors.device, id, capabilities });
+      assert.deepEqual(registered.capabilities, capabilities);
     } finally {
       await cleanupDevice(id);
     }

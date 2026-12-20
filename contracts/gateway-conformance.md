@@ -109,7 +109,7 @@
 | 方法与路径 | 请求体 | 成功响应 |
 |---|---|---|
 | `GET /api/v1/health` | 无 | `200` `{ "state": "prototype", "version", "devices", "sessions" }` |
-| `GET /api/v1/devices` | 无 | `200` `{ "devices": [设备对象] }` |
+| `GET /api/v1/devices` | 无 | `200` `{ "devices": [设备对象] }`，设备按成功注册顺序返回 |
 | `POST /api/v1/devices` | 设备注册对象 | `201` 设备对象 |
 | `POST /api/v1/devices/{id}/heartbeat` | 必须为空 | `200` 设备对象（与注册返回同形状，`lastSeenAt` 已刷新） |
 | `DELETE /api/v1/devices/{id}` | 必须为空 | `200` `{ "disconnected": true, "releasedSession": bool }` |

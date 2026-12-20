@@ -3,7 +3,7 @@
 TetherBench 是面向嵌入式调试探针的本地优先工作台。规划中的系统由电脑端 Gateway、可独立构建的无线探针、成熟调试工具和浏览器控制台组成；项目不重新实现 OpenOCD、pyOCD、probe-rs 或厂商烧录器。
 
 **版本：**`0.0.1-alpha`（唯一来源为 `VERSION`）
-**当前验收（2026-12-17）：**Node 24.24.0 和 26.15.0（npm 12.2.3）全套检查均为 647/647。Go 1.27.5 与 Rust 1.100.1 的 Windows/amd64 构建均通过契约 47/47、差分 20/20；两种后端目标的集成检查也各通过 5/5。详见[任务看板](docs/TASK_BOARD.md)。
+**本机软件复验（2026-12-21）：**Node 24.24.0、npm 12.2.3 下 `npm run check` 为 **650/650**，启用集成后 **5/5**。Windows/amd64 上 Go 1.27.5 与 Rust 1.97.1 的本机构建及专项检查通过；契约各 **48/48**、差分各 **20/20**，Go 集成 **5/5**。Rust 集成最近一次 **5/5** 为 2026-12-17 历史实测。详见[任务看板](docs/TASK_BOARD.md)。
 
 硬件验收仍按具体路径标注：STM32F405 的部分 SWD/DAP、寄存器、硬件断点、DWT 观察点与 SRAM 已于 2026-12-13 验证；C5 USB Serial/JTAG 单板调试于 2026-12-16 验证，但本机热点未与设备协商所需 HE20。ESP-IDF 6.1.1 的 P4 固件构建通过；C5 默认构建因静态 board profile 尚未完成验证而停止。目标 Flash 写入、bootloader OTA 安装与掉电恢复、P4 原生 USB DAP 枚举和 USB/IP 系统驱动仍待硬件验收，本轮未烧录固件。详细证据见[实现与验收进度](docs/development/implementation-status.md)。
 

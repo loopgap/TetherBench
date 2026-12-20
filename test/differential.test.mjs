@@ -192,6 +192,19 @@ const CORPUS = [
   ['id-ok-cap-bad', 'POST', '/api/v1/devices', { body: { id: 'ok-id2', name: 'ok', capabilities: ['BAD'] } }],
   ['name-and-cap-bad', 'POST', '/api/v1/devices', { body: { id: 'ok-id3', name: '', capabilities: ['BAD'] } }],
   ['dup-and-too-many-cap', 'POST', '/api/v1/devices', { body: { id: 'ok-id4', name: 'ok', capabilities: [...Array(17).keys()].map((n) => `c${n % 3}`) } }],
+  ['capabilities-at-limit', 'POST', '/api/v1/devices', {
+    body: {
+      ...vectors.device,
+      id: 'diff-cap-limit',
+      capabilities: Array.from(
+        { length: vectors.limits.maxCapabilities },
+        (_, index) => 'cap' + index,
+      ),
+    },
+  }],
+  ['too-many-unique-capabilities', 'POST', '/api/v1/devices', {
+    body: { ...vectors.invalid.tooManyCapabilities, id: 'diff-cap-over' },
+  }],
   ['array-body', 'POST', '/api/v1/devices', { body: [1, 2, 3] }],
   ['null-body', 'POST', '/api/v1/devices', { raw: 'null' }],
   ['empty-body', 'POST', '/api/v1/devices', { raw: '' }],
