@@ -16,7 +16,7 @@
 
 | 检查 | 结果 | 范围与限制 |
 |---|---|---|
-| Node 全套 | 2026-12-21 在当前工作区以 Node **24.24.0**、npm **12.2.3** 运行 `npm run check`：**650/650**；另启用集成场景运行 `npm run test:integration`：**5/5** | `npm run check` 包含类型检查、Web 构建、单元、契约、差分和稳定性测试；本轮补入设备列表注册顺序及 16/17 个唯一 capability 边界回归；端到端集成需 `TETHERBENCH_INTEGRATION=1` 单独启用；本轮未重跑 Node 26 |
+| Node 全套 | 2026-12-21 在当前工作区以 Node **24.24.0**、npm **12.2.3** 运行 `npm run check`：**651/651**；另启用集成场景运行 `npm run test:integration`：**5/5** | `npm run check` 包含类型检查、Web 构建、单元、契约、差分和稳定性测试；本轮覆盖设备列表注册顺序、16/17 个唯一 capability 边界，以及会话互斥测试必须在未超时的情况下报告 `409 session_busy`；端到端集成需 `TETHERBENCH_INTEGRATION=1` 单独启用；本轮未重跑 Node 26 |
 | 控制台刷新竞态 | 当前新增回归 **7/7**，已纳入 Node 全套 | Gateway 切换后，延迟的模拟器健康、P4 状态和端口请求不得覆盖新 Gateway；此前会话和探针刷新回归仍保留 |
 | CLI 与模拟器 | CLI **38/38**、模拟器 **9/9**，CLI 的 TS 类型检查和定向测试于 2026-12-17 通过 | CLI 生产入口、命令、工具和回归测试使用 TypeScript；入口仍限回环 URL（远端需显式开启），响应按实际读取字节限制为 128 KiB，健康计数必须为非负整数。模拟器校验注册/心跳状态码、公开字段与设备 ID，重注册失败后先重试注册再恢复心跳，错误回调抛错后停心跳、先注销再传播原错 |
 | Go Gateway | 2026-12-21，Go **1.27.5** / Windows amd64：单测、race、vet、gofmt、构建通过；conformance **48/48**、differential **20/20**；集成 **5/5** | 请求体读取期间释放会话或删除设备后，迟到的 exchange 不再继续执行；日志位于忽略目录 `build/go-blackbox-20261220174013-qleh32/`；远端 Linux CI 未运行 |
