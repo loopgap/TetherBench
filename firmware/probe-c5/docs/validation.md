@@ -448,25 +448,33 @@ COM7/AP 使用 RTS 复位；COM8/STA 被动采集。两份文件时间均为本�
 
 ## 2026-12-22 三 ESP 被动复核（无线状态未能判定）
 
-当前 pyserial 仅枚举到 COM7 `1A86:55D3`（CH343 USB-UART）、COM8 `303A:1001` 和 COM9 `303A:1001`；没有独立 P4 应用 CDC `303A:4001`。COM8/COM9 的 USB 序列号与既有 STA C5/P4 记录相符；本轮未用会触发芯片复位的 `esptool chip_id` 重新探测。COM7、COM8、COM9 分别被动打开 5 秒，DTR/RTS 均保持低，读取均为 0 B。
+本轮三条 COM 就是三块已接入的板：COM7/AP C5、COM8/STA C5、COM9/P4 USB Serial/JTAG。`303A:4001` 是同一块 P4 可能额外枚举的应用 CDC 逻辑接口，历史上曾分配为 COM10，不代表第四块板。刷写前 pyserial 仅枚举到 COM7 `1A86:55D3`（CH343 USB-UART）、COM8 `303A:1001` 和 COM9 `303A:1001`，但未枚举该 P4 应用 CDC 接口。COM8/COM9 的 USB 序列号与既有 STA C5/P4 记录相符；本轮未用会触发芯片复位的 `esptool chip_id` 重新探测。刷写前 COM7、COM8、COM9 分别被动打开 5 秒，DTR/RTS 均保持低，读取均为 0 B；刷后仍没有 `303A:4001`，且 COM9 被动打开 5 秒后仍读取 0 B（DTR/RTS 低、未发送数据）。
 
 随后以 `python -B firmware/probe-c5/tools/hil_two_c5.py --ap-port COM7 --sta-port COM8 --seconds 60 --output-dir firmware/probe-c5/.local` 被动同步采集 60 秒，DTR/RTS 均关闭、未发送数据。采集退出 1，报 `missing AP 802.11ax/20 MHz station association`；AP 与 STA 日志均为 0 B，文件为 `two-c5-20261222T061238.322259Z-ap.log` 和 `two-c5-20261222T061238.322259Z-sta.log`。没有关联记录不等于无线链路断开，本轮结果为**证据不足/未判定**。
 
-由于没有 P4 应用 CDC 端口，本轮无法运行 P4 PING 或三设备链路预检；未发送 C5 RPC、未取得租约、未配置 GPIO、未重启/烧录，也未执行 DAP 或目标操作。
+由于没有 P4 应用 CDC 端口，本轮无法运行 P4 PING 或三设备链路预检；未发送 C5 RPC、未取得租约、未配置 GPIO、未重启或烧录 C5，也未执行 DAP 或目标操作。P4 的独立应用区刷写记录见 [P4 validation](../../bridge-p4/docs/validation.md)；本轮没有写入 C5。
 
 ## 2026-12-22 Current-source ESP-IDF build and board-profile gate
+
+稍后再次以同一 AP/STA 端口被动采集 60 秒，AP 与 STA 日志仍各为 0 B；文件为 two-c5-20261222T102146.941574Z-ap.log 和 two-c5-20261222T102146.941574Z-sta.log，关联验证仍因缺少 AP HE20 记录而未判定。
 
 本机 `D:\esp-idf\v6.1.1\esp-idf` 的准确标签为 `v6.1.1`，配套 Python
 环境为 3.14.11。`IDF_TOOLS_PATH` 指向包含 `tools/` 的根目录 `C:\Espressif`。
 较早的激活尝试曾在 GCC 版本检查时报 Windows **WinError 623**；随后本机
 RISC-V 和 Xtensa GCC 均可直接输出版本 **15.2.0**，正式 IDF 激活也成功。
-此前错误未能复现，原因不明；没有安装或替换工具链。
+此前错误曾暂时未复现；2026-12-22 隔离 P4 全量构建再次在 IDF 激活阶段
+遇到 WinError 623，未进入 CMake。当日激活输出报告 Windows 启动
+`riscv32-esp-elf-gcc.exe` 时发生 `Illegal System DLL Relocation`，ESP-IDF 将该
+`OSError` 包装成“工具未找到”；2026-12-17 保留的隔离日志也记录了同一错误。
+GCC 文件与版本目录存在，IDF Python 为 64 位且可启动。现有证据没有指向
+仓库源码缺陷，Windows DLL/策略根因仍未确定，没有安装或替换工具链。
 
 本轮正式 `tools/build.ps1` 完成 ESP-IDF 激活与 CMake 配置，并执行 ESP32-C5
 目标编译；编译在 `main/board_profile.h:42` 按预期触发
 `PROBE_BOARD_IDENTIFIED=0` 的安全门禁并退出 **1**。没有绕过门禁或猜测 GPIO。
 本轮没有生成新的 C5 应用镜像；忽略目录中现存 `build/tetherbench_probe_c5.bin`
-时间为 2026-12-11，不作为本轮构建结果。本轮未烧录。
+时间为 2026-12-11，不作为本轮构建结果。本轮未烧录 C5。P4 的独立应用区
+刷写不改变这一 C5 门禁结论。
 配置后忽略目录中的 `.local/sdkconfig` 修改时间更新到本轮；开始前未记录哈希，
 因此无法判断内容是否改变。保留当前本机配置。
 

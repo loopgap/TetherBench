@@ -299,24 +299,55 @@ reports Python 3.14.11. `IDF_TOOLS_PATH` is the root containing `tools/`
 (`C:\Espressif` on this host). An earlier attempt with the corrected root
 failed during GCC version detection with Windows **WinError 623**. Later, both
 installed GCC executables returned version 15.2.0 directly and IDF environment
-activation completed; the earlier error did not reproduce, and its cause is
-unknown. No compiler or component was installed or replaced.
+activation completed; the earlier error was temporarily not reproducible, and
+its cause remained unknown. No compiler or component was installed or replaced.
 
 The formal `tools/build.ps1` invocation with explicit `-IdfPath`, `-ToolsPath`,
 `-PythonEnv`, and the existing `-ExtraComponentDirs` cache exited **0**. Ninja
 reported the P4 project build complete; the application image is **274,112 B**
 and the smallest app partition has **83%** free. This was an incremental build: the
 existing image was already up to date, so this invocation did not recompile P4
-source files. No image was flashed.
+source files. This build invocation did not flash an image.
 
-Current pyserial enumeration still showed COM7 `1A86:55D3`, COM8 and COM9
-`303A:1001`, with no P4 application CDC endpoint `303A:4001`. The local P4
+A later attempt used an isolated temporary build directory and a copy of the
+existing local sdkconfig to force a full P4 source rebuild. IDF activation
+failed before CMake with WinError 623, so no P4 sources were recompiled and no
+new image was emitted. The 2026-12-22 activation output reported Windows
+`Illegal System DLL Relocation` while ESP-IDF version-checked
+`riscv32-esp-elf-gcc.exe`; ESP-IDF wrapped that `OSError` as a tool-not-found
+diagnostic. A retained 2026-12-17 isolated-build log records the same Windows
+message. Neither log identifies a repository source defect or the Windows
+policy/DLL cause, so no toolchain or firmware workaround was applied.
+
+After that failed full-build attempt, the existing `build/tetherbench_bridge_p4.bin`
+(cached artifact timestamp 2026-12-19 06:49:06) was written to the previously
+identified ESP32-P4 v3.2 USB Serial/JTAG device on COM9 (MAC
+`80:f1:b2:d7:2b:b4`) as a separate, application-only reflash. The write started
+at `0x10000`, covered **274,112 B**, and esptool's post-write hash verification
+passed; the normal hard reset occurred after the write. A separate esptool
+readback after the write identified ESP32-P4 v3.2 with MAC
+`80:f1:b2:d7:2b:b4`, read the full **274,112 B** application range, and matched
+the same SHA-256, `F0720F75A3657AA08737BE7E574A271953D51C788330AE0EDCA40AF410B73699`.
+The readback used a temporary ignored build artifact, which was deleted after
+hash comparison. The bootloader, partition table, and both C5 devices were not
+written. Because the
+full source rebuild did not complete, this flash is evidence of the cached
+image write only, not of a current-source rebuild.
+
+The three enumerated COM ports are the three connected boards: COM7 is the AP
+C5, COM8 is the STA C5, and COM9 is the P4 USB Serial/JTAG interface. The P4
+application CDC endpoint `303A:4001` is an additional logical interface of
+that same P4 board when it enumerates; it is not a fourth board. Current
+pyserial enumeration still showed COM7 `1A86:55D3`, COM8 and COM9
+`303A:1001`, without that P4 application CDC endpoint. The local P4
 Python suite passed **13/13** and Gateway HIL chain software tests passed
-**79/79**; these do not replace live P4/C5 preflight. No image was flashed and
-no device state was changed.
+**79/79**; these do not replace live P4/C5 preflight. The post-flash enumeration
+still lacked `303A:4001`, so no P4 application frame or C5 RPC was sent. A
+passive COM9 startup-log capture then opened with DTR/RTS low, sent no data,
+and read **0 B** over five seconds.
 
 ## 2026-12-22 三 ESP P4 应用链路预检未启动
 
-当前 pyserial 枚举到 COM7 `1A86:55D3`、COM8 `303A:1001`、COM9 `303A:1001`，未枚举 P4 固件要求的应用 CDC `303A:4001`。COM9 USB 序列号与历史 P4 Serial/JTAG 记录相符，但 P4 应用接口缺席，因此没有把 COM9 当作应用 CDC 端口使用。COM7/8/9 各被动读取 5 秒均为 0 B，DTR/RTS 保持低；COM7/AP 与 COM8/STA 的 60 秒同步采集也均为 0 B，关联验证因缺少 AP 802.11ax/20 MHz join 记录而停止。
+本轮三条 COM 就是三块已接入的板：COM7/AP C5、COM8/STA C5、COM9/P4 USB Serial/JTAG。`303A:4001` 是同一块 P4 可能额外枚举的应用 CDC 逻辑接口，历史上曾分配为 COM10，不代表第四块板。刷写前 pyserial 枚举到 COM7 `1A86:55D3`、COM8 `303A:1001`、COM9 `303A:1001`，但未枚举该 P4 应用 CDC 接口。COM9 USB 序列号与历史 P4 Serial/JTAG 记录相符，因此没有把 COM9 当作应用 CDC 端口使用。刷写前 COM7/8/9 各被动读取 5 秒均为 0 B，DTR/RTS 保持低；COM7/AP 与 COM8/STA 的 60 秒同步采集也均为 0 B，关联验证因缺少 AP 802.11ax/20 MHz join 记录而停止。刷写后仍未枚举 `303A:4001`；随后 COM9 被动打开 5 秒，DTR/RTS 保持低、未发送数据，读取仍为 0 B。再后一次只读诊断打开 COM9 返回 `PermissionError(13)`；进程/端口信息查询受限，未查明占用者，无法区分隐藏占用与系统/驱动权限限制。该诊断没有发送数据、结束进程或修改驱动。
 
-本轮没有打开 P4 数据链路、发送 TBLK PING、启动 Gateway/C5 RPC 或获取任何设备租约。OTA 上传（会写入 C5 非活动槽）、`--reboot-sta`、刷写、目标 GPIO 和目标 SWD 均未执行。该结果只表明当前没有可用的 P4 应用 CDC 入口，不能推断 P4 芯片离线或 C5 无线链路失败。
+本轮没有打开 P4 应用 CDC 数据链路、发送 TBLK PING、启动 Gateway/C5 RPC 或获取任何设备租约。前述刷写仅写入 COM9 的 P4 应用区；没有写入 bootloader、分区表或 C5。OTA 上传（会写入 C5 非活动槽）、`--reboot-sta`、目标 GPIO 和目标 SWD 均未执行。该结果只表明当前没有可用的 P4 应用 CDC 入口，不能推断 P4 芯片离线或 C5 无线链路失败。
