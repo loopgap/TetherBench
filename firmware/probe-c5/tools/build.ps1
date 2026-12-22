@@ -4,7 +4,8 @@ $ErrorActionPreference='Stop'
 # Where ESP-IDF lives (drive, directory, version) is per-machine state, not a repo
 # decision, so nothing here hardcodes an install path. Defaults come from ESP-IDF's
 # own environment (activate IDF first); otherwise pass them explicitly:
-#   .\tools\build.ps1 -IdfPath '<yours>\esp-idf' -ToolsPath '<yours>\tools' -PythonEnv '<yours>\venv'
+#   .\tools\build.ps1 -IdfPath '<yours>\esp-idf' -ToolsPath '<IDF_TOOLS_PATH root>' -PythonEnv '<IDF Python venv>'
+# ToolsPath is the IDF_TOOLS_PATH root containing tools\, not the tools\ directory itself.
 # ASCII-only comments: Windows PowerShell 5.1 reads .ps1 as ANSI, so non-ASCII text
 # here corrupts parsing.
 if (-not $IdfPath -or !(Test-Path -LiteralPath (Join-Path $IdfPath 'export.ps1'))) {

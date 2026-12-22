@@ -453,3 +453,29 @@ COM7/AP 使用 RTS 复位；COM8/STA 被动采集。两份文件时间均为本�
 随后以 `python -B firmware/probe-c5/tools/hil_two_c5.py --ap-port COM7 --sta-port COM8 --seconds 60 --output-dir firmware/probe-c5/.local` 被动同步采集 60 秒，DTR/RTS 均关闭、未发送数据。采集退出 1，报 `missing AP 802.11ax/20 MHz station association`；AP 与 STA 日志均为 0 B，文件为 `two-c5-20261222T061238.322259Z-ap.log` 和 `two-c5-20261222T061238.322259Z-sta.log`。没有关联记录不等于无线链路断开，本轮结果为**证据不足/未判定**。
 
 由于没有 P4 应用 CDC 端口，本轮无法运行 P4 PING 或三设备链路预检；未发送 C5 RPC、未取得租约、未配置 GPIO、未重启/烧录，也未执行 DAP 或目标操作。
+
+## 2026-12-22 Current-source ESP-IDF build and board-profile gate
+
+本机 `D:\esp-idf\v6.1.1\esp-idf` 的准确标签为 `v6.1.1`，配套 Python
+环境为 3.14.11。`IDF_TOOLS_PATH` 指向包含 `tools/` 的根目录 `C:\Espressif`。
+较早的激活尝试曾在 GCC 版本检查时报 Windows **WinError 623**；随后本机
+RISC-V 和 Xtensa GCC 均可直接输出版本 **15.2.0**，正式 IDF 激活也成功。
+此前错误未能复现，原因不明；没有安装或替换工具链。
+
+本轮正式 `tools/build.ps1` 完成 ESP-IDF 激活与 CMake 配置，并执行 ESP32-C5
+目标编译；编译在 `main/board_profile.h:42` 按预期触发
+`PROBE_BOARD_IDENTIFIED=0` 的安全门禁并退出 **1**。没有绕过门禁或猜测 GPIO。
+本轮没有生成新的 C5 应用镜像；忽略目录中现存 `build/tetherbench_probe_c5.bin`
+时间为 2026-12-11，不作为本轮构建结果。本轮未烧录。
+配置后忽略目录中的 `.local/sdkconfig` 修改时间更新到本轮；开始前未记录哈希，
+因此无法判断内容是否改变。保留当前本机配置。
+
+使用同一 IDF Python 运行 `firmware/probe-c5/tools/test_core.py` 退出 0；完整
+输出包含生产 C host harness 检查和 **52** 项 Python 回归。这些主机检查不等于
+C5 目标编译通过或当前三设备 HIL 通过。
+
+另以 IDF Python 和本机 MinGW GCC 运行现有
+`test_service_policy.ServicePolicyTests.test_normal_build_rejects_incomplete_board_profile`，
+专项 **1/1** 通过：默认 profile 被拒绝，主机开发模式可通过，定义
+`ESP_PLATFORM=1` 后不能用 `PROBE_BOARD_PROFILE_REQUIRED=0` 绕过。正式 ESP-IDF
+目标编译也到达同一安全门禁；该 profile 尚未补齐，不能生成可运行 C5 固件。

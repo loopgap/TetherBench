@@ -26,12 +26,13 @@
 | 浏览器 | 2026-12-16 Codex 内置浏览器复验：**1280×900** 桌面代表页面、**390×844** 移动五个主导航、模拟器注册/获取会话/中文回显/释放、跳过导航的可见键盘焦点均通过；测量页面无横向溢出 | 空 C5 配置、本机回环服务；P4 仅验证未连接、链路未验证及连接按钮禁用。未连接实体 P4/C5，未验收真实文件上传；临时视口已恢复 |
 | C5 双机硬件复核 | 2026-12-22，COM7/AP 与 COM8/STA 被动同步采集 60 秒；AP 与 STA 日志各 **0 B**，缺少 AP 802.11ax/20 MHz 关联行，结果未判定 | 该次结果不证明无线链路失败或通过。2026-12-17 的历史配对采集曾通过 HE20、信道 6/20 MHz、STA `192.168.4.2`，仅证明当时 AP/STA Wi-Fi 链路；TLS INFO/RPC、Gateway 会话和 DAP/目标操作仍未验收 |
 | Gateway/C5 应用链路续验 | 2026-12-22 阻塞在 P4 CDC 前置：当前枚举 COM7 `1A86:55D3`、COM8/COM9 `303A:1001`，没有 `303A:4001` P4 应用端点；三个串口各被动读取 5 秒均为 **0 B** | 未发送 P4 PING、C5 TLS RPC 或 Gateway 路由请求；未变更 Wi-Fi、租约或 GPIO。更早 P4/C5 结果仅作历史证据 |
-| P4 无 HIL 验证 | 2026-12-17，ESP-IDF 6.1.1、ESP32-P4 High-Speed profile build 通过；应用镜像 **274,112 B**，输出在忽略目录 `firmware/bridge-p4/build/nohil-20261217-direct/` | Python 主机测试 **11/11**、P4 bridge/TBLK/chain 软件测试 **41/41**；新增 SPI device/semaphore 初始化失败清理回归。未烧录；实机 USB、SPI 与 P4/C5 链路仍未验收，详见 [P4 validation](../firmware/bridge-p4/docs/validation.md) |
-| P4/C5 HIL 主机回归 | 2026-12-22：Gateway HIL 链路测试 **79/79**；C5 预检/端口检测 **8/8**；P4 TBLK Python **6/6** | 都使用 mock、内存串流或状态矩阵；不替代本日被动实机采集，也不宣称当前三设备链路通过 |
+| ESP-IDF 6.1.1 本机复验 | 2026-12-22：IDF `v6.1.1`、Python **3.14.11**；P4 正式 `tools/build.ps1` 退出 **0**（Ninja 增量检查完成，应用为 **274,112 B**）；C5 完成环境激活、CMake 配置和目标编译直到默认 profile 门禁 | 较早尝试曾报 WinError 623；当前两只 GCC `--version` 与正式构建均可启动，未定位此前错误原因。C5 在 `board_profile.h:42` 按预期拒绝不完整静态 profile，退出 **1**；未生成本轮 C5 应用镜像，已有忽略目录旧镜像不作为当前结果。未改工具链、未烧录 |
+| P4 无 HIL 验证 | 2026-12-22 当前 P4 IDF 增量构建通过；应用镜像 **274,112 B**、分区剩余 **83%**。文件位于忽略目录 `firmware/bridge-p4/build/`；本轮未重新编译源文件 | P4 应用 CDC 当日未枚举，实机 USB、SPI 与 P4/C5 链路仍未验收，详见 [P4 validation](../firmware/bridge-p4/docs/validation.md) |
+| P4/C5 HIL 主机回归 | 2026-12-22：Gateway HIL 链路测试 **79/79**；C5 `test_core.py` 退出 0（含 **52** 项 Python 回归）；P4 Python 单测 **13/13** | 使用 mock、内存串流或主机替身；不替代当前三设备链路验收。C5 ESP-IDF 当前源构建到 profile 编译门禁后按设计拒绝 |
 | 最低 Node 版本 | `engines.node >=24.24.0`，README、环境说明和 CI 主 Node 作业已同步 | 旧 24.15.0 拒绝合法 Content-Length 外层 HTAB；[实测记录](upstream/2026-12-14-node-http-ows.md) 保留版本对照，不修改全局运行时 |
-| 文档与仓库检查 | 2026-12-21 `docs-check.mjs` 通过：**75** 个 Markdown 文件、**264** 个相对链接；当前工作区 `git diff --check` 通过 | `VERSION` 仍为唯一版本来源；本轮未重跑安全扫描脚本 |
+| 文档与仓库检查 | 2026-12-22 `docs-check.mjs` 通过：**75** 个 Markdown 文件、**264** 个相对链接；当前工作区 `git diff --check` 通过 | `VERSION` 仍为唯一版本来源；本轮未重跑安全扫描脚本 |
 
-Gateway 的契约、共享向量、一致性和差分用例已同步，裁决见 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。Gateway 与前后端软件续检只使用本地回环服务；P4 固件于 2026-12-17 在独立目录完成无 HIL 构建，未烧录，也未进行 P4 实机验收。2026-12-17 的 C5 无线通过记录和 2026-12-22 的空日志未判定结果见上表；模拟器和编译结果不证明真实探针链路可用。Node、Go 和 Rust 的临时 Gateway 与相关测试进程均已结束，已检查端口无监听。远端 CI 配置已更新，尚未在 GitHub Actions 执行。
+Gateway 的契约、共享向量、一致性和差分用例已同步，裁决见 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。Gateway 与前后端软件续检只使用本地回环服务；2026-12-22 P4 IDF 增量构建完成、C5 当前源码按不完整静态板级 profile 门禁拒绝，均未烧录。此前 WinError 623 在后续 GCC 启动和正式构建中未复现，根因未确定；C5 无线被动日志仍未判定，P4 应用 CDC 未枚举。模拟器与主机替身不证明真实探针链路可用，详见上表和两份固件验收记录。Node、Go 和 Rust 的临时 Gateway 与相关测试进程均已结束，已检查端口无监听。远端 CI 配置已更新，尚未在 GitHub Actions 执行。
 
 2026-12-15 续检补充：Node 24/26 全套检查各 **631/631**；Go/Rust 专项、契约和差分检查已按表中日期重新运行。Gateway 集成与浏览器结果沿用表内较早验收记录；本次未重跑集成场景或浏览器验收。文档链接检查与工作区空白检查已在本次执行。CL+TE 及其与未知 `Expect`、不支持 `Content-Encoding` 的校验优先级已补充到契约、向量、原始套接字回归和 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。控制台无线扫描解码拒绝非字符串、非法十六进制和奇数长度输入，生成 JavaScript 为 **98,295 B**，预算为 **98,304 B**；CLI 对非法 UTF-8 响应和轮询中的畸形超限响应保留数据错误退出码。
 
@@ -216,7 +217,7 @@ node apps/cli/tetherbench.ts selftest --url ... # 任意实现的 31 步冒烟
 ## 2026-12-02 至 2026-12-03 阻塞记录
 
 以下保留当时的工具链和数据面结论。后续实现见当前 `contracts/` 与固件项目文档。
-2026-12-14 初始盘点只检查 PATH，因而漏掉了已存在于 `build/toolchains/go` 的 Go 1.27.5；此项已完成本机验证，详见上方复核表。PATH 未提供 `idf.py` 也不代表 SDK 未安装：本机 ESP-IDF 6.1.1 的 P4 构建已通过，C5 默认构建仍受完整静态板级 profile 门禁阻止；本轮未烧录固件。真实硬件状态见上方复核表和带日期的验收记录。
+2026-12-14 初始盘点只检查 PATH，因而漏掉了已存在于 `build/toolchains/go` 的 Go 1.27.5；此项已完成本机验证，详见上方复核表。PATH 未提供 `idf.py` 也不代表 SDK 未安装：2026-12-17 本机 ESP-IDF 6.1.1 的 P4 历史构建已通过；2026-12-22 P4 增量构建也已通过，C5 当前源码则按完整静态板级 profile 门禁停止。此前 WinError 623 未能复现，未烧录固件。真实硬件状态见上方复核表和带日期的验收记录。
 
 - 无 ESP-IDF：Probe C5 固件仅能宿主语法检查，`idf.py build` 未验证。
 - 无 OpenOCD/pyOCD/probe-rs 及 STM32/C5 硬件：ADR 0001 调试后端**生态集成成本的桌面研究已于 2026-12-03 完成**（结论：probe-rs 给 Rust 一条 Go 无等价物的原生路径，强化而非推翻 Rust 倾向；关键事实经 `gh api` 复核，见 [`upstream/research.md`](upstream/research.md)）。**但硬件互操作验证仍阻塞**——probe-rs "支持 ESP32-C5" 目前仅是上游 target 文件在树，未经任何硬件验证，故语言最终选型据此保留。中间步骤：CMSIS-DAP TCP 帧协议层可先以软件对软件方式验证（无需硬件），数据面本身待 ADR 0002。

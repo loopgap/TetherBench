@@ -292,6 +292,29 @@ and no serial ports, Wi-Fi, or physical hardware were accessed during this
 software-validation run. The build and software tests do not establish USB
 enumeration or a working P4-to-C5 physical link.
 
+## 2026-12-22 Current-source IDF build and P4 port check
+
+The local ESP-IDF worktree is tag `v6.1.1`; its configured Python environment
+reports Python 3.14.11. `IDF_TOOLS_PATH` is the root containing `tools/`
+(`C:\Espressif` on this host). An earlier attempt with the corrected root
+failed during GCC version detection with Windows **WinError 623**. Later, both
+installed GCC executables returned version 15.2.0 directly and IDF environment
+activation completed; the earlier error did not reproduce, and its cause is
+unknown. No compiler or component was installed or replaced.
+
+The formal `tools/build.ps1` invocation with explicit `-IdfPath`, `-ToolsPath`,
+`-PythonEnv`, and the existing `-ExtraComponentDirs` cache exited **0**. Ninja
+reported the P4 project build complete; the application image is **274,112 B**
+and the smallest app partition has **83%** free. This was an incremental build: the
+existing image was already up to date, so this invocation did not recompile P4
+source files. No image was flashed.
+
+Current pyserial enumeration still showed COM7 `1A86:55D3`, COM8 and COM9
+`303A:1001`, with no P4 application CDC endpoint `303A:4001`. The local P4
+Python suite passed **13/13** and Gateway HIL chain software tests passed
+**79/79**; these do not replace live P4/C5 preflight. No image was flashed and
+no device state was changed.
+
 ## 2026-12-22 三 ESP P4 应用链路预检未启动
 
 当前 pyserial 枚举到 COM7 `1A86:55D3`、COM8 `303A:1001`、COM9 `303A:1001`，未枚举 P4 固件要求的应用 CDC `303A:4001`。COM9 USB 序列号与历史 P4 Serial/JTAG 记录相符，但 P4 应用接口缺席，因此没有把 COM9 当作应用 CDC 端口使用。COM7/8/9 各被动读取 5 秒均为 0 B，DTR/RTS 保持低；COM7/AP 与 COM8/STA 的 60 秒同步采集也均为 0 B，关联验证因缺少 AP 802.11ax/20 MHz join 记录而停止。

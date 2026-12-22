@@ -46,7 +46,8 @@
 
 `firmware/*/tools/build.ps1` **不写死任何安装路径**：默认值取自 ESP-IDF 自己的环境
 变量（`IDF_PATH` / `IDF_TOOLS_PATH` / `IDF_PYTHON_ENV_PATH`，先激活 IDF 即可），也可显式传
-`-IdfPath` / `-ToolsPath` / `-PythonEnv`。未指定且环境里没有可用 IDF 时脚本会明确报错，
+`-IdfPath` / `-ToolsPath` / `-PythonEnv`。`-ToolsPath` 必须指向 `IDF_TOOLS_PATH` 根目录
+（其下包含 `tools/`），不要传入 `tools/` 子目录。未指定且环境里没有可用 IDF 时脚本会明确报错，
 不猜路径。安装在哪台机器的哪个盘、哪个版本，属本机状态，不由仓库规定。
 
 构建 C5 需要一个支持 `esp32c5` 的 ESP-IDF（P4 需要 `esp32p4`）。`components/soc/esp32c5`
@@ -59,7 +60,7 @@ C5 还需要先运行 [provision.py](../../firmware/probe-c5/tools/provision.py)
 [board_profile.h](../../firmware/probe-c5/main/board_profile.h) 中的完整静态板级 profile。当前
 `PROBE_BOARD_IDENTIFIED=0`，默认构建会在这一编译门禁停止。已确认的 WT9932C5-TINY
 板型与运行时 F405 SWD 接线尚未补齐全部静态字段，未验证引脚继续保持 `PROBE_PIN_UNSET`。
-当前结果见 [2026-12-14 C5 默认构建与板卡保护记录](../../firmware/probe-c5/docs/validation.md#2026-12-14-c5-默认构建与板卡保护)。
+板级保护门禁的历史依据见 [2026-12-14 C5 默认构建与板卡保护记录](../../firmware/probe-c5/docs/validation.md#2026-12-14-c5-默认构建与板卡保护)；本机当前源复验见该文档的 2026-12-22 记录。
 
 ## 硬件在环记录（历史证据，带日期）
 
