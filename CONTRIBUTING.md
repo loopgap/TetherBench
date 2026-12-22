@@ -33,11 +33,11 @@ implementation to test it instead of the Node reference.
 
 ```powershell
 npm run check                                   # typecheck + console build + TS suites + conformance/differential/stability (Node reference) + CLI; integration self-skips
-node --test test/conformance.test.mjs           # 30 contract checks against any impl
+node --test test/conformance.test.mjs           # 50 top-level contract tests against any impl
 node --test test/differential.test.mjs          # field-by-field equivalence vs the reference
 TETHERBENCH_SOAK=high node --test test/stability.test.mjs
 node bench/compare.mjs                          # ADR 0001 build/memory/latency/throughput comparison
-node apps/cli/tetherbench.ts selftest          # 32-step lifecycle smoke test, any impl via --url
+node apps/cli/tetherbench.ts selftest          # 31-step lifecycle smoke test, any impl via --url
 ```
 
 The integration suite spans components (gateway + mock probes + CLI +
@@ -51,7 +51,7 @@ TETHERBENCH_INTEGRATION=1 node --test test/integration.test.mjs
 | Layer | File | Runs in `npm run check` | What it proves |
 |---|---|---|---|
 | Unit | `test/*.test.ts` (gateway, simulator, c5, p4, console, …), `apps/cli/cli.test.ts` | yes | reference-server lifecycle, C5/P4/console behavior, CLI argument/exit-code contract |
-| Conformance | `test/conformance.test.mjs` | yes | one implementation satisfies the contract (30 checks) |
+| Conformance | `test/conformance.test.mjs` | yes | one implementation satisfies the contract (50 top-level tests) |
 | Differential | `test/differential.test.mjs` | yes (reference vs itself) | a port is *equivalent* to the reference, field by field |
 | Stability | `test/stability.test.mjs` | yes | concurrent load + hostile input leaves no leaked state |
 | Integration | `test/integration.test.mjs` | no (opt-in) | components work together end to end |

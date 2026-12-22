@@ -12,7 +12,8 @@
   "publicDeviceFields": ["id", "name", "capabilities", "connected", "lastSeenAt", "sessionActive"],
   "exchange": {
     "data": "串口 mock 数据 ✓",
-    "loneSurrogate": "\ud800"
+    "loneSurrogate": "\ud800",
+    "lineSeparators": "before\u2028middle\u2029after"
   },
   "exchangeSessionRevocation": {
     "data": "pending exchange",
@@ -82,6 +83,14 @@
       { "name": "empty value", "value": "" }
     ],
     "status": 400
+  },
+  "duplicateContentLength": {
+    "value": "0",
+    "sameValueStatuses": [400, 404]
+  },
+  "connectionClose": {
+    "fields": ["keep-alive", "CLOSE"],
+    "combined": "keep-alive, ClOsE"
   },
   "expectation": {
     "validContinue": "100-continue",

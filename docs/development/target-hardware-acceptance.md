@@ -1,6 +1,6 @@
 # 目标板人工接入与验收
 
-更新：2026-12-13。状态：**现有 F405 接线已通过真实 SWD/DAP、23760 B Flash 比对、CPU 停机/单步、硬件断点、DWT 观察点、可恢复 SRAM 写读及 1000 次实际目标内存读取；其他板卡仍需单独确认**。实测范围及原始证据见 [C5 验收记录](../../firmware/probe-c5/docs/validation.md#2026-12-13-f405-swd-dap-补充实测与恢复核验)。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)，不能把 INFO 或主机模型当作目标调试通过。
+更新：2026-12-22。状态：**现有 F405 接线已通过真实 SWD/DAP、23760 B Flash 比对、CPU 停机/单步、硬件断点、DWT 观察点、可恢复 SRAM 写读及 1000 次实际目标内存读取；其他板卡仍需单独确认。2026-12-22 的三 ESP 被动复核未取得无线关联日志，且没有 P4 应用 CDC 端口，因此没有新的应用链路 HIL 结果**。实测范围及原始证据见 [C5 验收记录](../../firmware/probe-c5/docs/validation.md#2026-12-13-f405-swd-dap-补充实测与恢复核验)。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)，不能把 INFO 或主机模型当作目标调试通过。
 
 ## 先确认人工条件
 
@@ -23,6 +23,8 @@ node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <
 这个入口会开一个临时 loopback Gateway，验证 P4 PING，经 `p4-local` / `p4-peer` 读取两块 C5 的 INFO、CONFIG 和 C5 OTA 状态，检查固定硬件 ID、AP/STA 角色、STA HE20、空闲租约、无切频/待启动 OTA、OTA 服务可用及四条未配置的目标引脚记录。C5 与 P4 主机预检回归共用 `contracts/test-vectors/hil-preflight.json` 的安全状态案例，各自保留原始响应解码和类型化快照检查。成功输出 `mode=preflight-only`、两路快照和 `targetIo=false`。它不获取租约、不发送 DAP/PINS、不上传/激活 OTA；链路离线时直接失败，不自动重连或重放。结束时关闭本次 Gateway 与串口。`--preflight-only` 不能与 OTA 参数、`--pyocd-python` 或 `--reboot-sta` 同用，混用在打开串口前拒绝。
 
 如果预检失败，先检查本次错误记录。仅在请求已完整结束且结果明确时，再核实拥有者/更新状态；超时、网络失败、无法解析响应或报告结果未知时，不继续发 RPC，按下述停止要求处理。不为了让预检通过而清除配置、终止别人的租约或 ABORT 未知更新。TARGET OTA 的持久锁不由此入口完整核实；后续 PINS 仍由固件作最终资源校验，拒绝时停止并按对应更新记录恢复。
+
+2026-12-22 三 ESP 被动复核枚举到 COM7 `1A86:55D3`、COM8 `303A:1001` 和 COM9 `303A:1001`，但没有 `303A:4001` P4 应用 CDC。三个串口各被动读取 5 秒均为 0 B；COM7/AP 与 COM8/STA 同步采集 60 秒也各为 0 B，日志保存在 C5 忽略目录。验证器因缺少 AP 的 802.11ax/20 MHz 关联记录而停止。该采集**未证明无线链路通过或失败**；由于 P4 应用端口未枚举，本轮没有运行 P4 PING、C5 TLS RPC、Gateway 路由、DAP 或目标操作。
 
 预检通过后，可另行运行原有 HIL（去掉 `--preflight-only`），验收租约、DAP INFO、同步/异步 INFO 字节比对、保留引脚拒绝和断开重连；这是主动测试，仍不证明目标 SWD。原有 HIL 不用于已经配置目标引脚或有其他拥有者的设备。
 

@@ -1431,6 +1431,43 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     assert.equal(firstStatus(response), 400, `conflicting Content-Length must yield 400, got ${firstStatus(response)}`);
   });
 
+  it('handles duplicate identical zero Content-Length without weakening bodyless-route priority', async () => {
+    const length = vectors.duplicateContentLength.value;
+    const response = await rawSend([
+      'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
+      rawHost(),
+      `Content-Length: ${length}`,
+      `Content-Length: ${length}`,
+      'Connection: close',
+      '',
+      '',
+    ].join('\r\n'));
+    assert.ok(response.length > 0, 'must answer, not close with zero bytes');
+    assert.ok(vectors.duplicateContentLength.sameValueStatuses.includes(firstStatus(response)),
+      `duplicate identical Content-Length must be rejected or reach the empty-body route; got ${firstStatus(response)}`);
+  });
+
+  it('honors Connection: close in repeated fields and comma-separated options', async () => {
+    const headerForms = [
+      vectors.connectionClose.fields.map((value) => `Connection: ${value}`),
+      [`Connection: ${vectors.connectionClose.combined}`],
+    ];
+    for (const headers of headerForms) {
+      const request = [
+        'GET /api/v1/health HTTP/1.1',
+        rawHost(),
+        ...headers,
+        '',
+        '',
+      ].join('\r\n');
+      const { data, closed } = await rawExchange(Number(new URL(baseUrl).port), request);
+      const statuses = [...data.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((match) => Number(match[1]));
+      assert.deepEqual(statuses, [200], `valid request with Connection: close must get one response, got ${JSON.stringify(statuses)}`);
+      assert.match(data.split('\r\n\r\n', 1)[0], /connection:\s*close/i);
+      assert.equal(closed, true, 'the connection must close after the first response');
+    }
+  });
+
   it('rejects a duplicated Origin header rather than checking only the first', async () => {
     // 只查首个 Origin 是 CSRF 绕过：恶意值放第二个头即可。
     const response = await rawSend([

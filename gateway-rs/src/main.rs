@@ -612,8 +612,16 @@ impl RequestHead {
     }
 
     fn wants_keepalive(&self) -> bool {
-        let conn = self.header("connection").unwrap_or("");
-        let has = |t: &str| conn.split(',').any(|x| x.trim().eq_ignore_ascii_case(t));
+        let has = |token: &str| {
+            self.headers
+                .iter()
+                .filter(|(name, _)| name == "connection")
+                .any(|(_, value)| {
+                    value
+                        .split(',')
+                        .any(|option| option.trim().eq_ignore_ascii_case(token))
+                })
+        };
         if has("close") {
             return false;
         }
@@ -1824,6 +1832,23 @@ mod tests {
     /// 并行时一个测试的 store(true) 会让另一个刚起的 accept 循环立刻退出。
     /// 中毒锁用 into_inner 恢复，避免前一个测试 panic 后连锁失败。
     static SERVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn connection_close_token_in_any_field_disables_keepalive() {
+        let head = RequestHead {
+            method: "GET".into(),
+            path: "/api/v1/health".into(),
+            version: "HTTP/1.1".into(),
+            headers: vec![
+                ("connection".into(), "keep-alive".into()),
+                ("connection".into(), "upgrade, CLOSE".into()),
+            ],
+            content_length: None,
+            has_transfer_encoding: false,
+        };
+
+        assert!(!head.wants_keepalive());
+    }
 
     #[test]
     fn iso_string_matches_js() {

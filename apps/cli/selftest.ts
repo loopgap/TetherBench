@@ -3,7 +3,7 @@
 // error code against contracts/gateway-conformance.md. Exits non-zero on any
 // FAIL so CI can use it as a smoke test via --url.
 
-import process from 'node:process';
+import { randomUUID } from 'node:crypto';
 import { emitText, repoVersion, MAX_DATA_BYTES } from './lib.ts';
 import type { CommandResult, GatewayResponse, SelftestContext } from './lib.ts';
 import type { CommandSpec } from './commands.ts';
@@ -73,7 +73,7 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
   const steps: SelftestStep[] = [];
   const runner = createRunner(ctx, steps);
   const { step, note } = runner;
-  const id = `cli-selftest-${process.pid}`;
+  const id = `cli-selftest-${randomUUID()}`;
   const dev = (sub = '') => `/api/v1/devices/${enc(id)}${sub}`;
   const sess = (sessionId: string, sub = '') => `/api/v1/sessions/${enc(sessionId)}${sub}`;
 
@@ -108,16 +108,8 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
       async () => health);
   }
 
-  // 1. Clean slate (a previous crashed run may have left the device behind).
-  await step('pre-clean: DELETE device (200 or 404 device_not_found)',
-    (r) => {
-      if (r.status === 200 || (r.status === 404 && r.code === 'device_not_found')) return true;
-      r.note = `unexpected ${r.status} ${r.code ?? ''}`;
-      return false;
-    },
-    () => ctx.send('DELETE', dev()));
-
-  let registered = false;
+  let lastOwnedSessionId: string | null = null;
+  let deviceDeleted = false;
   if (health) {
     // 2. Register + validation contract.
     await step('register invalid id -> 400 invalid_device_id', statusIs(400, 'invalid_device_id'),
@@ -145,9 +137,7 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
         return true;
       },
       () => ctx.send('POST', '/api/v1/devices', { id, name: 'CLI selftest device', capabilities: ['uart', 'cmsis-dap'] }));
-    registered = Boolean(reg);
-
-    if (registered) {
+    if (reg) {
       await step('duplicate register -> 409 device_exists', statusIs(409, 'device_exists'),
         () => ctx.send('POST', '/api/v1/devices', { id, name: 'Dup', capabilities: [] }));
 
@@ -170,13 +160,14 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
         (r) => {
           if (r.status !== 201) { r.note = `expected 201, got ${r.status} ${r.code ?? ''}`; return false; }
           const s = r.body;
-          if (typeof s?.id !== 'string' || s.deviceId !== id || typeof s.createdAt !== 'string') {
+          if (typeof s?.id !== 'string' || s.id.length === 0 || s.deviceId !== id || typeof s.createdAt !== 'string') {
             r.note = `session object malformed: ${JSON.stringify(s).slice(0, 120)}`;
             return false;
           }
           return true;
         },
         () => ctx.send('POST', dev('/sessions')));
+      if (session) lastOwnedSessionId = session.body!.id;
       await step('second acquire -> 409 session_busy', statusIs(409, 'session_busy'),
         () => ctx.send('POST', dev('/sessions')));
       await step('device list shows sessionActive=true without leaking session id',
@@ -221,10 +212,20 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
           () => ctx.send('DELETE', sess(session.body!.id)));
         await step('release again -> 404 session_not_found', statusIs(404, 'session_not_found'),
           () => ctx.send('DELETE', sess(session.body!.id)));
-        const reacquired = await step('re-acquire after release -> 201 (invariant 4)', statusIs(201),
+        const reacquired = await step('re-acquire after release -> 201 (invariant 4)', (r) => {
+          if (r.status !== 201) { r.note = 'expected 201, got ' + r.status + ' ' + (r.code ?? ''); return false; }
+          if (typeof r.body?.id !== 'string' || r.body.id.length === 0 || r.body.deviceId !== id) {
+            r.note = 'session object malformed: ' + JSON.stringify(r.body).slice(0, 120);
+            return false;
+          }
+          return true;
+        },
           () => ctx.send('POST', dev('/sessions')));
-        if (reacquired) await step('release re-acquired session -> 200', statusIs(200),
-          () => ctx.send('DELETE', sess(reacquired.body!.id)));
+        if (reacquired) {
+          lastOwnedSessionId = reacquired.body!.id;
+          await step('release re-acquired session -> 200', statusIs(200),
+            () => ctx.send('DELETE', sess(reacquired.body!.id)));
+        }
       }
       await step('exchange on unknown session -> 404 session_not_found', statusIs(404, 'session_not_found'),
         () => ctx.send('POST', sess('no-such-session', '/exchange'), { data: 'x' }));
@@ -242,29 +243,52 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
 
       // 8. Unregister force-releases an active session; the session dies with
       //    the device (invariant 4).
-      const live = await step('acquire session for force-release test -> 201', statusIs(201),
+      const live = await step('acquire session for force-release test -> 201', (r) => {
+        if (r.status !== 201) { r.note = 'expected 201, got ' + r.status + ' ' + (r.code ?? ''); return false; }
+        if (typeof r.body?.id !== 'string' || r.body.id.length === 0 || r.body.deviceId !== id) {
+          r.note = 'session object malformed: ' + JSON.stringify(r.body).slice(0, 120);
+          return false;
+        }
+        return true;
+      },
         () => ctx.send('POST', dev('/sessions')));
-      await step('unregister device with active session -> 200 releasedSession=true',
+      if (live) {
+        lastOwnedSessionId = live.body!.id;
+        await step('unregister device with active session -> 200 releasedSession=true',
         (r) => {
           if (r.status === 200 && r.body?.disconnected === true && r.body?.releasedSession === true) return true;
-          r.note = `expected 200 disconnected/releasedSession=true, got ${r.status} ${JSON.stringify(r.body ?? null).slice(0, 120)}`;
+          r.note = 'expected 200 disconnected/releasedSession=true, got ' + r.status + ' ' + JSON.stringify(r.body ?? null).slice(0, 120);
           return false;
         },
-        () => ctx.send('DELETE', dev()));
-      registered = false;
-      if (live) await step('session of deleted device -> 404 session_not_found', statusIs(404, 'session_not_found'),
-        () => ctx.send('POST', sess(live.body!.id, '/exchange'), { data: 'x' }));
+        async () => {
+          const result = await ctx.send('DELETE', dev());
+          if (result.status === 200) {
+            deviceDeleted = true;
+          }
+          return result;
+        });
+      }
+      if (deviceDeleted && live) {
+        await step('session of deleted device -> 404 session_not_found', statusIs(404, 'session_not_found'),
+          () => ctx.send('POST', sess(live.body!.id, '/exchange'), { data: 'x' }));
+        await step('deleted device is absent from device list', (r) => {
+          const devices = r.body?.devices;
+          if (Array.isArray(devices) && !devices.some((device: GatewayResponse['body']) => device?.id === id)) return true;
+          r.note = 'deleted device is still listed';
+          return false;
+        }, () => ctx.send('GET', '/api/v1/devices'));
+      }
     }
   }
 
   // 9. Post-conditions.
-  await step('unregister again -> 404 device_not_found', statusIs(404, 'device_not_found'),
-    () => ctx.send('DELETE', dev()));
   await step('gateway still healthy after full lifecycle', statusIs(200),
     () => ctx.send('GET', '/api/v1/health'));
 
-  // Best-effort cleanup if a mid-run failure left the device registered.
-  if (registered) await ctx.send('DELETE', dev());
+  // A stale ID can only return 404; exact-ID cleanup cannot release a later lease.
+  if (lastOwnedSessionId) {
+    try { await ctx.send('DELETE', sess(lastOwnedSessionId)); } catch { /* best effort */ }
+  }
 
   const failures = runner.failures;
   const passed = steps.filter((s) => s.result === 'PASS').length;
@@ -289,6 +313,6 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
 export const SELFTEST_SPEC: CommandSpec = {
   usage: 'selftest',
   summary: 'Run the full lifecycle (register, heartbeat, acquire, exchange, release, unregister) plus contract error paths against the gateway. PASS/FAIL per step; exits 1 on any failure.',
-  detail: 'Usable as a CI smoke test against any conforming implementation (Node, Go, Rust) via --url. Uses device id cli-selftest-<pid> and always cleans up after itself.',
+  detail: 'Usable as a CI smoke test against any conforming implementation (Node, Go, Rust) via --url. Uses a per-run UUID device id, releases only sessions it acquired, and verifies device removal with a read-only check.',
   options: {},
 };

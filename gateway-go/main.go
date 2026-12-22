@@ -274,7 +274,7 @@ func isoTime(t time.Time) string {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false) // match JSON.stringify: no <-style escaping
+	enc.SetEscapeHTML(false) // Match JSON.stringify's non-HTML escaping; Go still escapes U+2028/U+2029.
 	if err := enc.Encode(v); err != nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)

@@ -417,6 +417,12 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
       assert.equal(exchange.shape.byteLength, 3);
       assert.ok([vectors.exchange.loneSurrogate, '\ufffd'].includes(exchange.shape.data),
         'Gateway may preserve an unpaired surrogate or replace it with U+FFFD');
+      const lineSeparators = await probe(baseUrl, `/api/v1/sessions/${session.id}/exchange`, {
+        method: 'POST', body: { data: vectors.exchange.lineSeparators },
+      });
+      assert.equal(lineSeparators.status, 200);
+      assert.equal(lineSeparators.shape.data, vectors.exchange.lineSeparators);
+      assert.equal(lineSeparators.shape.byteLength, Buffer.byteLength(vectors.exchange.lineSeparators, 'utf8'));
     }
 
     const referenceActiveHeartbeat = await probe(referenceUrl, `/api/v1/devices/${activeId}/heartbeat`, { method: 'POST' });
@@ -512,6 +518,30 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     const target = rawStatusAndBody(await rawRequest(portOf(targetUrl), rawRequestFor(targetUrl, build)));
     assert.equal(ref.status, 400, 'reference must reject a duplicated Host with 400');
     assert.equal(target.status, ref.status, `duplicate-Host divergence: reference ${ref.status}, target ${target.status} (accepting the first Host is a DNS-rebinding bypass)`);
+  });
+
+  it('honors Connection: close in repeated fields and comma-separated options', async () => {
+    for (const [label, baseUrl] of [['reference', referenceUrl], ['target', targetUrl]]) {
+      const headerForms = [
+        vectors.connectionClose.fields.map((value) => `Connection: ${value}`),
+        [`Connection: ${vectors.connectionClose.combined}`],
+      ];
+      for (const headers of headerForms) {
+        const request = [
+          'GET /api/v1/health HTTP/1.1',
+          `Host: 127.0.0.1:${portOf(baseUrl)}`,
+          ...headers,
+          '',
+          '',
+        ].join('\r\n');
+        const { data, closed } = await rawExchange(portOf(baseUrl), request);
+        const statuses = [...data.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((match) => Number(match[1]));
+        assert.deepEqual(statuses, [200], `${label}: valid request with Connection: close must get one response, got ${JSON.stringify(statuses)}`);
+        assert.match(data.split('\r\n\r\n', 1)[0], /connection:\s*close/i,
+          `${label}: response must advertise connection close`);
+        assert.equal(closed, true, `${label}: connection must close after the first response`);
+      }
+    }
   });
 
   it('rejects whitespace between a header field name and its colon in every Gateway', async () => {
@@ -891,17 +921,17 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
       `${chunk(payload.slice(0, half))}${chunk(payload.slice(half))}0\r\n\r\n`,
     ];
 
-    // 重复且**相同**的 Content-Length：(a) 去重后接受（Go/Rust，本例体被正常读取，
+    // 重复且**相同**的 Content-Length：(a) 去重后接受空体请求（Go/Rust，
     // 随后因设备不存在给 404）；(b) 对任何重复 CL 一律 400（Node llhttp）。
-    // 契约两种都判合规，参考实现恰好是拒绝方——故"可去重接受"不等于"必须接受"。
+    // 使用空体避免与无体 heartbeat 的 unexpected_body 校验优先级冲突。
     const dupSameClBuild = ({ port }) => [
       'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
       `Host: 127.0.0.1:${port}`,
-      'Content-Length: 5',
-      'Content-Length: 5',
+      `Content-Length: ${vectors.duplicateContentLength.value}`,
+      `Content-Length: ${vectors.duplicateContentLength.value}`,
       'Connection: close',
       '',
-      'AAAAA',
+      '',
     ];
     // 其他 Transfer-Encoding 值（identity）与 CL 并存：Node/Rust 400，Go 501。
     // 契约只强制 chunked 的处置，其余 TE 值同样实现自定。
@@ -918,7 +948,7 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     for (const [name, build, allowed] of [
       ['obs-fold header', foldBuild, [400, 200]],
       ['chunked request body', chunkedBuild, [201, 501]],
-      ['duplicate identical Content-Length', dupSameClBuild, [400, 404]],
+      ['duplicate identical Content-Length', dupSameClBuild, vectors.duplicateContentLength.sameValueStatuses],
       ['Transfer-Encoding: identity with CL', teIdentityBuild, [400, 501]],
     ]) {
       for (const [label, base] of [['reference', referenceUrl], ['target', targetUrl]]) {

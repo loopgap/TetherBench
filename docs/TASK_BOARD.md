@@ -12,25 +12,26 @@
 
 ## 前后端续检与修复验收
 
-本节记录当前工作区的续检结果；Node 和文档检查于 2026-12-21 复验。下方 Go、Rust 和硬件记录保留各自的实际检查日期与范围。
+本节记录当前工作区的续检结果；软件与文档检查于 2026-12-22 复验。硬件记录保留各自的实际检查日期与范围。
 
 | 检查 | 结果 | 范围与限制 |
 |---|---|---|
-| Node 全套 | 2026-12-21 在当前工作区以 Node **24.24.0**、npm **12.2.3** 运行 `npm run check`：**651/651**；另启用集成场景运行 `npm run test:integration`：**5/5** | `npm run check` 包含类型检查、Web 构建、单元、契约、差分和稳定性测试；本轮覆盖设备列表注册顺序、16/17 个唯一 capability 边界，以及会话互斥测试必须在未超时的情况下报告 `409 session_busy`；端到端集成需 `TETHERBENCH_INTEGRATION=1` 单独启用；本轮未重跑 Node 26 |
+| Node 全套 | 2026-12-22 在当前工作区以 Node **24.24.0**、npm **12.2.3** 运行 `npm run check`：**658/658**；设置 `TETHERBENCH_INTEGRATION=1` 后运行 `npm run test:integration`：**5/5** | `npm run check` 包含类型检查、Web 构建、单元、契约、差分和稳定性测试；端到端集成单独启用；未重跑 Node 26 |
 | 控制台刷新竞态 | 当前新增回归 **7/7**，已纳入 Node 全套 | Gateway 切换后，延迟的模拟器健康、P4 状态和端口请求不得覆盖新 Gateway；此前会话和探针刷新回归仍保留 |
-| CLI 与模拟器 | CLI **38/38**、模拟器 **9/9**，CLI 的 TS 类型检查和定向测试于 2026-12-17 通过 | CLI 生产入口、命令、工具和回归测试使用 TypeScript；入口仍限回环 URL（远端需显式开启），响应按实际读取字节限制为 128 KiB，健康计数必须为非负整数。模拟器校验注册/心跳状态码、公开字段与设备 ID，重注册失败后先重试注册再恢复心跳，错误回调抛错后停心跳、先注销再传播原错 |
-| Go Gateway | 2026-12-21，Go **1.27.5** / Windows amd64：单测、race、vet、gofmt、构建通过；conformance **48/48**、differential **20/20**；集成 **5/5** | 请求体读取期间释放会话或删除设备后，迟到的 exchange 不再继续执行；日志位于忽略目录 `build/go-blackbox-20261220174013-qleh32/`；远端 Linux CI 未运行 |
-| Rust Gateway | 2026-12-21，Rust **1.97.1** / Windows amd64：离线单测 **19/19**、fmt、clippy（`-D warnings`）、release build 通过；conformance **48/48**、differential **20/20** | 与 Go 一致验证会话失效后的 exchange 行为；Rust 集成最近一次 **5/5** 为 2026-12-17 历史实测；契约裁决见 ADR 0010 |
+| CLI 与模拟器 | CLI **42/42**、模拟器 **9/9**；CLI selftest 对 Node、Go、Rust 均 **31/31**（2026-12-22） | CLI 使用 UUID 隔离本次设备；仅在成功取得匹配会话后注销，删除后用只读设备列表检查，避免误删已有设备或竞争客户端会话 |
+| Go Gateway | 2026-12-22，Go **1.27.5** / Windows amd64：单测、race、vet、gofmt、构建通过；conformance **50/50**、differential **21/21** | 新构建二进制的本机黑盒结果；远端 Linux CI 未运行 |
+| Rust Gateway | 2026-12-22，Rust **1.100.1** / Windows amd64：离线单测 **20/20**、fmt、clippy（`-D warnings`）、release build 通过；conformance **50/50**、differential **21/21** | 新构建二进制的本机黑盒结果；契约裁决见 ADR 0010；远端 CI 未运行 |
 | Gateway 响应安全头 | 2026-12-21，Node、Go、Rust 的一致性测试检查 API 成功、404 和静态响应的五项安全头；差分检查比较 `no-store` 与 CORP；Rust 套接字测试还检查普通、静态及 421 响应各只有一份头 | 仅对进入应用处理器的响应要求这五项头；解析器分派前生成的帧错误由帧规则约束，不继承应用层头要求 |
-| 集成闭环 | Node **2026-12-21** 和 Go **2026-12-21** 均 **5/5**；Rust 最近于 **2026-12-17** 实测 **5/5** | 当前 Node/Go 与 Rust 历史端口均已释放；Go 日志见 `build/go-blackbox-20261220174013-qleh32/`，较早 Node/Rust 日志见下方记录 |
+| 集成闭环 | Node **2026-12-22** **5/5**；Go **2026-12-21** **5/5**；Rust 最近于 **2026-12-17** 实测 **5/5** | 本轮 Node 集成端口已释放；Go/Rust 集成结果是各自历史实测 |
 | 浏览器 | 2026-12-16 Codex 内置浏览器复验：**1280×900** 桌面代表页面、**390×844** 移动五个主导航、模拟器注册/获取会话/中文回显/释放、跳过导航的可见键盘焦点均通过；测量页面无横向溢出 | 空 C5 配置、本机回环服务；P4 仅验证未连接、链路未验证及连接按钮禁用。未连接实体 P4/C5，未验收真实文件上传；临时视口已恢复 |
-| C5 双机硬件复核 | 2026-12-17，COM7/AP 与 COM8/STA 同步采集 60 秒；配对链路验证通过：HE20、信道 6/20 MHz、STA `192.168.4.2`，就绪后无断连 | 仅证明两台 C5 的 AP/STA Wi-Fi 链路；当前电脑的广播 discovery 为空，TLS INFO/RPC、Gateway 会话和 DAP/目标操作未验收。C5 主机回归 **54/54** 通过 |
-| Gateway/C5 应用链路续验 | 2026-12-17 阻塞：当前串口枚举仅有 COM8 `303A:1001`（Espressif C5 USB Serial/JTAG）与 COM7 `1A86:55D3`（已知 C5 AP 串口）；没有 P4 CDC 应用端点（历史 VID/PID `303A:4001`，常见 COM10） | 电脑仍在 `192.168.31.155/24`，C5 AP/STA 为 `192.168.4.0/24`；按协作约束未更改 Wi-Fi，未发送 P4 路由命令。本次 P4 PING/INFO 与 Gateway/TLS INFO/RPC 未验证；更早 P4 验收记录为历史证据 |
+| C5 双机硬件复核 | 2026-12-22，COM7/AP 与 COM8/STA 被动同步采集 60 秒；AP 与 STA 日志各 **0 B**，缺少 AP 802.11ax/20 MHz 关联行，结果未判定 | 该次结果不证明无线链路失败或通过。2026-12-17 的历史配对采集曾通过 HE20、信道 6/20 MHz、STA `192.168.4.2`，仅证明当时 AP/STA Wi-Fi 链路；TLS INFO/RPC、Gateway 会话和 DAP/目标操作仍未验收 |
+| Gateway/C5 应用链路续验 | 2026-12-22 阻塞在 P4 CDC 前置：当前枚举 COM7 `1A86:55D3`、COM8/COM9 `303A:1001`，没有 `303A:4001` P4 应用端点；三个串口各被动读取 5 秒均为 **0 B** | 未发送 P4 PING、C5 TLS RPC 或 Gateway 路由请求；未变更 Wi-Fi、租约或 GPIO。更早 P4/C5 结果仅作历史证据 |
 | P4 无 HIL 验证 | 2026-12-17，ESP-IDF 6.1.1、ESP32-P4 High-Speed profile build 通过；应用镜像 **274,112 B**，输出在忽略目录 `firmware/bridge-p4/build/nohil-20261217-direct/` | Python 主机测试 **11/11**、P4 bridge/TBLK/chain 软件测试 **41/41**；新增 SPI device/semaphore 初始化失败清理回归。未烧录；实机 USB、SPI 与 P4/C5 链路仍未验收，详见 [P4 validation](../firmware/bridge-p4/docs/validation.md) |
+| P4/C5 HIL 主机回归 | 2026-12-22：Gateway HIL 链路测试 **79/79**；C5 预检/端口检测 **8/8**；P4 TBLK Python **6/6** | 都使用 mock、内存串流或状态矩阵；不替代本日被动实机采集，也不宣称当前三设备链路通过 |
 | 最低 Node 版本 | `engines.node >=24.24.0`，README、环境说明和 CI 主 Node 作业已同步 | 旧 24.15.0 拒绝合法 Content-Length 外层 HTAB；[实测记录](upstream/2026-12-14-node-http-ows.md) 保留版本对照，不修改全局运行时 |
 | 文档与仓库检查 | 2026-12-21 `docs-check.mjs` 通过：**75** 个 Markdown 文件、**264** 个相对链接；当前工作区 `git diff --check` 通过 | `VERSION` 仍为唯一版本来源；本轮未重跑安全扫描脚本 |
 
-Gateway 的契约、共享向量、一致性和差分用例已同步，裁决见 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。Gateway 与前后端软件续检只使用本地回环服务；P4 固件于 2026-12-17 在独立目录完成无 HIL 构建，未烧录，也未进行 P4 实机验收；同日 C5 无线链路复核见上表。模拟器和编译结果不证明真实探针链路可用。Node、Go 和 Rust 的临时 Gateway 与相关测试进程均已结束，已检查端口无监听。远端 CI 配置已更新，尚未在 GitHub Actions 执行。
+Gateway 的契约、共享向量、一致性和差分用例已同步，裁决见 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。Gateway 与前后端软件续检只使用本地回环服务；P4 固件于 2026-12-17 在独立目录完成无 HIL 构建，未烧录，也未进行 P4 实机验收。2026-12-17 的 C5 无线通过记录和 2026-12-22 的空日志未判定结果见上表；模拟器和编译结果不证明真实探针链路可用。Node、Go 和 Rust 的临时 Gateway 与相关测试进程均已结束，已检查端口无监听。远端 CI 配置已更新，尚未在 GitHub Actions 执行。
 
 2026-12-15 续检补充：Node 24/26 全套检查各 **631/631**；Go/Rust 专项、契约和差分检查已按表中日期重新运行。Gateway 集成与浏览器结果沿用表内较早验收记录；本次未重跑集成场景或浏览器验收。文档链接检查与工作区空白检查已在本次执行。CL+TE 及其与未知 `Expect`、不支持 `Content-Encoding` 的校验优先级已补充到契约、向量、原始套接字回归和 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。控制台无线扫描解码拒绝非字符串、非法十六进制和奇数长度输入，生成 JavaScript 为 **98,295 B**，预算为 **98,304 B**；CLI 对非法 UTF-8 响应和轮询中的畸形超限响应保留数据错误退出码。
 
@@ -147,7 +148,7 @@ GDB、最终 OpenOCD 复位及 45 秒串口启动采集均退出零；恢复日�
 | 6 | 稳定性/压力测试 | 协调者 | `test/stability.test.mjs` | ✅ | 并发混合负载 + 故障注入 + 敌意输入 |
 | 7 | 端到端集成测试 | 协调者 | `test/integration.test.mjs` | ✅ | gateway+simulator+CLI+console 闭环 5/5 |
 | 8 | 基准套件（ADR 0001 数据） | 协调者 | `bench/` | ✅ | 三实现 ×3 取中位，见下表 |
-| 9 | CLI 客户端 | cli-agent | `apps/cli/` | ✅ | selftest 对 Node/Go/Rust 三实现均 32/0 |
+| 9 | CLI 客户端 | cli-agent | `apps/cli/` | ✅ | 2026-12-22 selftest 对 Node/Go/Rust 三实现均 31/0 |
 | 10 | 模拟器多探针 + 故障注入 | simulator-agent | `apps/simulator/` | ✅ | 52 契约断言全过；64 上限钳制；5 回归测试 |
 | 11 | 控制台 UI 硬化与重设计 | console-agent + 协调者修 | `apps/console/` | ✅ | 第一轮 2H+2M、第二轮 1 MEDIUM+3 LOW 全修；XSS/CSP/会话令牌零暴露（浏览器实测）；溢出修复 1024px+375px 双视口实测 |
 | 12 | CI 管线硬化 | ci-agent | `.github/` | ✅ | 8 作业；firmware 作业覆盖 C5 core、provision、peer transport、P4 host checks 与 pyOCD 可用性 |
@@ -189,7 +190,7 @@ GDB、最终 OpenOCD 复位及 45 秒串口启动采集均退出零；恢复日�
 ```powershell
 npm run check                                    # 类型检查、Web 构建与全套测试
 node bench/compare.mjs                           # 三实现等价对比
-node apps/cli/tetherbench.ts selftest --url ... # 任意实现的 32 步冒烟
+node apps/cli/tetherbench.ts selftest --url ... # 任意实现的 31 步冒烟
 ```
 
 ## 关键决策与发现

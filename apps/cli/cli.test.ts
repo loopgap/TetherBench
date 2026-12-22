@@ -13,9 +13,11 @@ import { PassThrough } from 'node:stream';
 import type { Server } from 'node:http';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createGatewayServer } from '../gateway/server.ts';
 import { CliError, DEFAULT_URL, gatewayRequest, resolveBaseUrl } from './lib.ts';
 import { cmdExchange, cmdHeartbeat, cmdWatch, formatWatchSummary, readExchangeData, readStdin, retainWatchChange, sleep } from './commands.ts';
 import type { CommandResult, ParsedCommandArgs } from './lib.ts';
+import { runSelftest } from './selftest.ts';
 
 interface CliProcessResult { code: number | null; stdout: string; stderr: string }
 interface CliRunOptions { env?: NodeJS.ProcessEnv; timeoutMs?: number; interruptAfterMs?: number; nodeArgs?: string[] }
@@ -685,5 +687,178 @@ describe('CLI regressions (adversarial review fixes)', () => {
     const r = await run(['health'], { env: { TETHERBENCH_URL: '' } });
     assert.notEqual(r.code, 2);
     assert.doesNotMatch(r.stderr, /Invalid gateway URL/);
+  });
+
+  it('selftest preserves a pre-existing device and its session', async () => {
+    const server = createGatewayServer();
+    stubs.push(server);
+    const baseUrl = await listenUrl(server);
+    const requestContext = { baseUrl, timeoutMs: 5000 };
+    const existingId = 'cli-selftest-' + process.pid;
+    const existingSessionResult = await gatewayRequest(requestContext, 'POST', '/api/v1/devices', {
+      id: existingId, name: 'Existing selftest device', capabilities: ['uart'],
+    });
+    assert.equal(existingSessionResult.status, 201);
+    const existingSession = await gatewayRequest(requestContext, 'POST', '/api/v1/devices/' + existingId + '/sessions');
+    assert.equal(existingSession.status, 201);
+    const existingSessionId = existingSession.body?.id;
+    if (typeof existingSessionId !== 'string') throw new Error('Gateway did not return a session id.');
+
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const result = await runSelftest({
+      ...requestContext,
+      json: true,
+      send: (method, path, body) => {
+        calls.push({ method, path, body });
+        return gatewayRequest(requestContext, method, path, body);
+      },
+    });
+    const registration = calls.find((call) => call.method === 'POST' && call.path === '/api/v1/devices'
+      && (call.body as { id?: string } | undefined)?.id?.startsWith('cli-selftest-'));
+    const selftestId = (registration?.body as { id?: string } | undefined)?.id;
+
+    try {
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.document.total, 31);
+      assert.ok(typeof selftestId === 'string' && /^cli-selftest-[0-9a-f-]{36}$/.test(selftestId));
+      assert.equal(calls.filter((call) => call.method === 'DELETE' && call.path === '/api/v1/devices/' + selftestId).length, 1,
+        'selftest should delete its own device once and use a read-only postcondition');
+
+      const devices = await gatewayRequest(requestContext, 'GET', '/api/v1/devices');
+      assert.deepEqual(devices.body?.devices?.map((device: { id: string }) => device.id), [existingId]);
+      assert.equal(devices.body?.devices?.[0]?.sessionActive, true);
+      const exchange = await gatewayRequest(requestContext, 'POST', '/api/v1/sessions/' + existingSessionId + '/exchange', { data: 'still active' });
+      assert.equal(exchange.status, 200);
+      assert.equal(exchange.body?.data, 'still active');
+    } finally {
+      if (typeof selftestId === 'string') await gatewayRequest(requestContext, 'DELETE', '/api/v1/devices/' + selftestId);
+      await gatewayRequest(requestContext, 'DELETE', '/api/v1/devices/' + existingId);
+    }
+  });
+
+  it('selftest does not unregister a device when a competing session blocks its force-release check', async () => {
+    const server = createGatewayServer();
+    stubs.push(server);
+    const baseUrl = await listenUrl(server);
+    const requestContext = { baseUrl, timeoutMs: 5000 };
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    let successfulReleases = 0;
+    let competingSessionId: string | undefined;
+    const result = await runSelftest({
+      ...requestContext,
+      json: true,
+      send: async (method, path, body) => {
+        calls.push({ method, path, body });
+        if (method === 'POST' && path.startsWith('/api/v1/devices/') && path.endsWith('/sessions')
+          && successfulReleases === 2 && competingSessionId === undefined) {
+          const competing = await gatewayRequest(requestContext, method, path, body);
+          assert.equal(competing.status, 201);
+          competingSessionId = competing.body?.id;
+        }
+        const response = await gatewayRequest(requestContext, method, path, body);
+        if (method === 'DELETE' && path.startsWith('/api/v1/sessions/') && response.status === 200) successfulReleases += 1;
+        return response;
+      },
+    });
+    const registration = calls.find((call) => call.method === 'POST' && call.path === '/api/v1/devices'
+      && (call.body as { id?: string } | undefined)?.id?.startsWith('cli-selftest-'));
+    const selftestId = (registration?.body as { id?: string } | undefined)?.id;
+
+    try {
+      assert.equal(result.exitCode, 1);
+      assert.ok(typeof selftestId === 'string');
+      assert.ok(typeof competingSessionId === 'string');
+      assert.equal(calls.filter((call) => call.method === 'DELETE' && call.path === '/api/v1/devices/' + selftestId).length, 0,
+        'a failed acquire must not force-release another client session');
+      const device = await gatewayRequest(requestContext, 'GET', '/api/v1/devices');
+      const retained = device.body?.devices?.find((item: { id: string }) => item.id === selftestId);
+      assert.equal(retained?.sessionActive, true);
+      const exchange = await gatewayRequest(requestContext, 'POST', '/api/v1/sessions/' + competingSessionId + '/exchange', { data: 'other client' });
+      assert.equal(exchange.status, 200);
+      assert.equal(exchange.body?.data, 'other client');
+    } finally {
+      if (typeof selftestId === 'string') await gatewayRequest(requestContext, 'DELETE', '/api/v1/devices/' + selftestId);
+    }
+  });
+
+  it('selftest cleans up only its last acquired session after an ambiguous release response', async () => {
+    const server = createGatewayServer();
+    stubs.push(server);
+    const baseUrl = await listenUrl(server);
+    const requestContext = { baseUrl, timeoutMs: 5000 };
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    let selftestId: string | undefined;
+    let ownedSessionId: string | undefined;
+    let releaseReplies = 0;
+    const result = await runSelftest({
+      ...requestContext,
+      json: true,
+      send: async (method, path, body) => {
+        calls.push({ method, path, body });
+        if (method === 'DELETE' && ownedSessionId && path === '/api/v1/sessions/' + ownedSessionId) {
+          releaseReplies += 1;
+          if (releaseReplies === 1) return { status: 200, code: null, body: { released: true, id: ownedSessionId }, elapsedMs: 0 };
+          if (releaseReplies === 2) return { status: 404, code: 'session_not_found', body: null, elapsedMs: 0 };
+        }
+        if (method === 'POST' && path === '/api/v1/devices') {
+          selftestId = (body as { id?: string } | undefined)?.id;
+        }
+        const response = await gatewayRequest(requestContext, method, path, body);
+        if (method === 'POST' && path.endsWith('/sessions') && response.status === 201 && !ownedSessionId) {
+          ownedSessionId = response.body?.id;
+        }
+        return response;
+      },
+    });
+
+    try {
+      assert.equal(result.exitCode, 1, 'the server left the session active after a reported release');
+      assert.ok(typeof selftestId === 'string');
+      assert.ok(typeof ownedSessionId === 'string');
+      assert.equal(releaseReplies, 3, 'the final cleanup retries the exact session id once');
+      assert.equal(calls.filter((call) => call.method === 'DELETE' && call.path === '/api/v1/devices/' + selftestId).length, 0,
+        'cleanup must not delete the device to release a session');
+      const devices = await gatewayRequest(requestContext, 'GET', '/api/v1/devices');
+      const retained = devices.body?.devices?.find((item: { id: string }) => item.id === selftestId);
+      assert.equal(retained?.sessionActive, false, 'the exact owned session should be released');
+    } finally {
+      if (typeof selftestId === 'string') await gatewayRequest(requestContext, 'DELETE', '/api/v1/devices/' + selftestId);
+    }
+  });
+
+  it('selftest rejects an empty session id without sending an ambiguous delete', async () => {
+    const server = createGatewayServer();
+    stubs.push(server);
+    const baseUrl = await listenUrl(server);
+    const requestContext = { baseUrl, timeoutMs: 5000 };
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    let selftestId: string | undefined;
+    const result = await runSelftest({
+      ...requestContext,
+      json: true,
+      send: async (method, path, body) => {
+        calls.push({ method, path, body });
+        if (method === 'POST' && path === '/api/v1/devices') selftestId = (body as { id?: string } | undefined)?.id;
+        const response = await gatewayRequest(requestContext, method, path, body);
+        if (method === 'POST' && path.endsWith('/sessions') && response.status === 201) {
+          return { ...response, body: response.body ? { ...response.body, id: '' } : null };
+        }
+        return response;
+      },
+    });
+
+    try {
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.document.steps.find((item: { step: string }) => item.step.startsWith('acquire session ->'))?.result, 'FAIL');
+      assert.ok(typeof selftestId === 'string');
+      assert.equal(calls.some((call) => call.method === 'DELETE' && call.path === '/api/v1/devices/' + selftestId), false,
+        'a malformed acquire response must not trigger device-wide cleanup');
+      assert.equal(calls.some((call) => call.method === 'DELETE' && call.path.startsWith('/api/v1/sessions/')), false,
+        'the empty session id must not produce an ambiguous release request');
+      const devices = await gatewayRequest(requestContext, 'GET', '/api/v1/devices');
+      assert.equal(devices.body?.devices?.find((item: { id: string }) => item.id === selftestId)?.sessionActive, true);
+    } finally {
+      if (typeof selftestId === 'string') await gatewayRequest(requestContext, 'DELETE', '/api/v1/devices/' + selftestId);
+    }
   });
 });

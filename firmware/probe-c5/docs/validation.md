@@ -445,3 +445,11 @@ python firmware/probe-c5/tools/serial_log.py --port COM8 --seconds 60 --output b
 COM7/AP 使用 RTS 复位；COM8/STA 被动采集。两份文件时间均为本地 **15:05:58–15:06:58**，确认采集窗口重叠；本次没有 Flash 读写/擦除，也没有目标 GPIO 或 SWD 操作。`python firmware/probe-c5/tools/verify_two_c5_link.py --ap-log build/c5-link-synchronized-20261217/ap.log --sta-log build/c5-link-synchronized-20261217/sta.log` 退出 0，报告 `passed`：STA MAC `cc:68:c7:2d:aa:b4`、IP `192.168.4.2`、信道 6、20 MHz、HE20，且就绪后无断连。AP 日志记录启动地址 `192.168.4.1` 和 STA 的 `ax, 20` join；STA 日志记录连接到 `TetherBench-C5-912D58`、信道 6/BW20 及 `PHY=HE20`。STA 在 ready 前有一次 `Disconnected (reason=201)` 并重试；验证器确认从 HE20 就绪后到采集结束没有再次断连。该结果仅通过两台 C5 之间的 AP/STA Wi-Fi 链路检查。
 
 电脑 WLAN 地址为 `192.168.31.155/24`；向对应广播地址 `192.168.31.255` 发送 C5 UDP discovery 返回 `[]`。这只能说明当前电脑网络未发现 C5，不能据此称设备离线。未取得电脑可达的 C5 地址，因此本轮没有运行设备 INFO、TLS RPC、租约、Gateway 会话或 DAP/目标操作。C5 主机回归 `python firmware/probe-c5/tools/test_core.py` 通过 **54/54**。旧的 Windows 热点 `he:0` 记录继续作为历史受阻结果保留；本轮通过的 AP/STA 链路不替代电脑到设备的应用层验收。
+
+## 2026-12-22 三 ESP 被动复核（无线状态未能判定）
+
+当前 pyserial 仅枚举到 COM7 `1A86:55D3`（CH343 USB-UART）、COM8 `303A:1001` 和 COM9 `303A:1001`；没有独立 P4 应用 CDC `303A:4001`。COM8/COM9 的 USB 序列号与既有 STA C5/P4 记录相符；本轮未用会触发芯片复位的 `esptool chip_id` 重新探测。COM7、COM8、COM9 分别被动打开 5 秒，DTR/RTS 均保持低，读取均为 0 B。
+
+随后以 `python -B firmware/probe-c5/tools/hil_two_c5.py --ap-port COM7 --sta-port COM8 --seconds 60 --output-dir firmware/probe-c5/.local` 被动同步采集 60 秒，DTR/RTS 均关闭、未发送数据。采集退出 1，报 `missing AP 802.11ax/20 MHz station association`；AP 与 STA 日志均为 0 B，文件为 `two-c5-20261222T061238.322259Z-ap.log` 和 `two-c5-20261222T061238.322259Z-sta.log`。没有关联记录不等于无线链路断开，本轮结果为**证据不足/未判定**。
+
+由于没有 P4 应用 CDC 端口，本轮无法运行 P4 PING 或三设备链路预检；未发送 C5 RPC、未取得租约、未配置 GPIO、未重启/烧录，也未执行 DAP 或目标操作。
