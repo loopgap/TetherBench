@@ -71,6 +71,38 @@ for (const completion of ['resolved', 'deferred', 'alternating'] as const) {
   });
 }
 
+test('DAP TCP clears the partial frame timeout during a command and rearms it for the next fragment', { timeout: 5000 }, async (t) => {
+  let peer!: Socket, timeoutDuringCommand: number | undefined;
+  const adapter = await startDapTcp(async (payload) => {
+    timeoutDuringCommand = peer.timeout;
+    return response(payload);
+  });
+  t.after(() => adapter.close());
+  let armed!: (socket: Socket) => void;
+  const original = Socket.prototype.setTimeout;
+  t.mock.method(Socket.prototype, 'setTimeout', function (this: Socket, ...args: Parameters<Socket['setTimeout']>) {
+    const result = Reflect.apply(original, this, args);
+    if (this.localPort === adapter.port && args[0] === 10000) armed(this);
+    return result;
+  });
+  const socket = await open(adapter.port);
+  t.after(() => socket.destroy());
+  const wire = frame(packets[1]);
+  const partial = new Promise<Socket>((resolve) => { armed = resolve; });
+  await write(socket, wire.subarray(0, 5));
+  peer = await partial;
+  await write(socket, wire.subarray(5));
+  assert.deepEqual(await receive(socket, wire.length), frame(response(packets[1]), 2));
+  assert.equal(timeoutDuringCommand, 0);
+
+  const next = new Promise<Socket>((resolve) => { armed = resolve; });
+  await write(socket, wire.subarray(0, 9));
+  assert.equal((await next).timeout, 10000);
+  const closed = once(socket, 'close');
+  peer.emit('timeout');
+  await closed;
+});
+
 for (const failure of ['throw', 'reject', 'empty', 'oversized'] as const) {
   test('DAP TCP discards queued commands after ' + failure + ' and accepts a fresh connection', { timeout: 5000 }, async (t) => {
     const seen: Buffer[] = [];

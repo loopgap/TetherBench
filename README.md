@@ -3,9 +3,9 @@
 TetherBench 是面向嵌入式调试探针的本地优先工作台。规划中的系统由电脑端 Gateway、可独立构建的无线探针、成熟调试工具和浏览器控制台组成；项目不重新实现 OpenOCD、pyOCD、probe-rs 或厂商烧录器。
 
 **版本：**`0.0.1-alpha`（唯一来源为 `VERSION`）
-**本机软件复验**　2026-12-26 使用 Node 24.24.0、npm 12.2.3 运行 `npm run check`，**679/679** 通过，另行启用的端到端集成测试 **5/5** 通过。Go 和 Rust 各通过契约 **50/50**、差分 **21/21**。CLI 回归 **43/43**，CLI selftest 对 Node、Go、Rust 均为 **31/31**。隔离检出后，P4 主机测试 **48/48**、C5 Python 测试 **90/90** 和已安装的 pyOCD 测试 **7/7** 通过。详见[任务看板](docs/TASK_BOARD.md)。
+**本机软件复验**　2026-12-26 使用 Node 24.24.0、npm 12.2.3 运行 `npm run check`，**680/680** 通过，另行启用的端到端集成测试 **5/5** 通过。Go 和 Rust 各通过契约 **50/50**、差分 **21/21**。CLI 回归 **43/43**，CLI selftest 对 Node、Go、Rust 均为 **31/31**。隔离检出后，P4 主机测试 **48/48**、C5 Python 测试 **90/90** 和已安装的 pyOCD 测试 **7/7** 通过。详见[任务看板](docs/TASK_BOARD.md)。
 
-**硬件验收**　2026-12-25 [P4 与双 C5 实机验收](firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)通过 SPI PING、Gateway 双路 RPC、无线 DAP_Info 和 STA 重启恢复。复合设备枚举、WinUSB 绑定及原生 USB DAP_Info 仅在临时复合 RAM 镜像上验证。测试结束后已恢复原 Flash 应用，HUSB 仅提供 CDC `303A:4001`。新版 P4 的 CDC 和复合固件均已构建，C5 仅完成两种角色的组件编译。新固件未上板。
+**硬件验收**　2026-12-25 [P4 与双 C5 实机验收](firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)通过 SPI PING、Gateway 双路 RPC、无线 DAP_Info 和 STA 重启恢复。复合设备枚举、WinUSB 绑定及原生 USB DAP_Info 仅在临时复合 RAM 镜像上验证。测试结束后已恢复原 Flash 应用，HUSB 仅提供 CDC `303A:4001`。12 月 26 日，[新版 P4 的两种 RAM 应用](firmware/bridge-p4/docs/validation.md#2026-12-26-新版-p4-ram-应用实测)完成 8,000 次稳态无线 DAP_Info 和 2,000 次 PING。新版 C5 仅完成两种角色的组件编译。
 
 已于 12 月 13 日验证 STM32F405 的部分 SWD/DAP、寄存器、硬件断点、DWT 观察点与 SRAM，12 月 16 日验证了 C5 USB Serial/JTAG 单板调试。目标 Flash 写入、bootloader OTA 安装与掉电恢复、经 P4 原生 USB 调试实体目标和 USB/IP 系统驱动仍待硬件验收。详细证据见[实现与验收进度](docs/development/implementation-status.md)。
 

@@ -43,6 +43,7 @@ export function startDapTcp(command: (payload: Buffer) => Promise<Buffer>): Prom
           const request = Buffer.from(buffer.subarray(payloadStart, payloadStart + count));
           readOffset += frameBytes;
           if (readOffset === writeOffset) readOffset = writeOffset = 0;
+          if (socket.timeout) socket.setTimeout(0);
           const response = await command(request);
           if (!Buffer.isBuffer(response) || response.length > MAX_DAP_PACKET_BYTES || !response.length) throw new Error('Invalid CMSIS-DAP response.');
           if (socket.destroyed || stopped) return;
@@ -62,7 +63,7 @@ export function startDapTcp(command: (payload: Buffer) => Promise<Buffer>): Prom
             if (socket.destroyed || stopped) return;
           }
         }
-        socket.setTimeout(writeOffset > readOffset ? 10000 : 0);
+        if (writeOffset > readOffset) socket.setTimeout(10000);
       } catch { socket.destroy(); }
       finally { processing = false; }
     }
