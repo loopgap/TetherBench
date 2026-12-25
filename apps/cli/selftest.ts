@@ -167,20 +167,20 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
           return true;
         },
         () => ctx.send('POST', dev('/sessions')));
-      if (session) lastOwnedSessionId = session.body!.id;
-      await step('second acquire -> 409 session_busy', statusIs(409, 'session_busy'),
-        () => ctx.send('POST', dev('/sessions')));
-      await step('device list shows sessionActive=true without leaking session id',
-        (r) => {
-          const d = r.body?.devices?.find((x: GatewayResponse['body']) => x?.id === id);
-          if (!d) { r.note = 'device missing from list'; return false; }
-          if (d.sessionActive !== true) { r.note = `sessionActive is ${d.sessionActive}`; return false; }
-          if (Object.keys(d).some((k) => /session[Ii]d/.test(k))) { r.note = 'leaks internal session id'; return false; }
-          return true;
-        },
-        () => ctx.send('GET', '/api/v1/devices'));
-
       if (session) {
+        lastOwnedSessionId = session.body!.id;
+        await step('second acquire -> 409 session_busy', statusIs(409, 'session_busy'),
+          () => ctx.send('POST', dev('/sessions')));
+        await step('device list shows sessionActive=true without leaking session id',
+          (r) => {
+            const d = r.body?.devices?.find((x: GatewayResponse['body']) => x?.id === id);
+            if (!d) { r.note = 'device missing from list'; return false; }
+            if (d.sessionActive !== true) { r.note = `sessionActive is ${d.sessionActive}`; return false; }
+            if (Object.keys(d).some((k) => /session[Ii]d/.test(k))) { r.note = 'leaks internal session id'; return false; }
+            return true;
+          },
+          () => ctx.send('GET', '/api/v1/devices'));
+
         // 5. Exchange: stateless echo, byteLength semantics, oversize.
         await step('exchange "ping" -> 200 echo with byteLength=4',
           (r) => {
@@ -243,7 +243,7 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
 
       // 8. Unregister force-releases an active session; the session dies with
       //    the device (invariant 4).
-      const live = await step('acquire session for force-release test -> 201', (r) => {
+      const live = session && await step('acquire session for force-release test -> 201', (r) => {
         if (r.status !== 201) { r.note = 'expected 201, got ' + r.status + ' ' + (r.code ?? ''); return false; }
         if (typeof r.body?.id !== 'string' || r.body.id.length === 0 || r.body.deviceId !== id) {
           r.note = 'session object malformed: ' + JSON.stringify(r.body).slice(0, 120);

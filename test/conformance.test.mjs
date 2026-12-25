@@ -472,10 +472,12 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       const afterAcquire = await api('/api/v1/devices');
       assert.equal(afterAcquire.body.devices.find((device) => device.id === id).sessionActive, true);
 
-      const exchanged = await api(`/api/v1/sessions/${acquired.body.id}/exchange`, { method: 'POST', body: vectors.exchange });
-      assert.equal(exchanged.status, 200);
-      assert.equal(exchanged.body.data, vectors.exchange.data);
-      assert.equal(exchanged.body.byteLength, Buffer.byteLength(vectors.exchange.data, 'utf8'));
+      for (const body of [vectors.exchange, { data: vectors.exchange.lineSeparators }]) {
+        const exchanged = await api(`/api/v1/sessions/${acquired.body.id}/exchange`, { method: 'POST', body });
+        assert.equal(exchanged.status, 200);
+        assert.equal(exchanged.body.data, body.data);
+        assert.equal(exchanged.body.byteLength, Buffer.byteLength(body.data, 'utf8'));
+      }
 
       const released = await api(`/api/v1/sessions/${acquired.body.id}`, { method: 'DELETE' });
       assert.equal(released.status, 200);

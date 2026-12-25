@@ -736,6 +736,28 @@ describe('CLI regressions (adversarial review fixes)', () => {
     }
   });
 
+  it('selftest does not retry or leak a session when the first acquire fails', async () => {
+    const server = createGatewayServer();
+    stubs.push(server);
+    const requestContext = { baseUrl: await listenUrl(server), timeoutMs: 5000 };
+    let acquires = 0;
+    const result = await runSelftest({
+      ...requestContext,
+      json: true,
+      send: async (method, path, body) => {
+        if (method === 'POST' && path.endsWith('/sessions') && ++acquires === 1) {
+          throw new Error('First acquire failed before reaching the gateway');
+        }
+        return gatewayRequest(requestContext, method, path, body);
+      },
+    });
+
+    const devices = await gatewayRequest(requestContext, 'GET', '/api/v1/devices');
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(devices.body?.devices?.map((device: { sessionActive: boolean }) => device.sessionActive), [false]);
+    assert.equal(acquires, 1);
+  });
+
   it('selftest does not unregister a device when a competing session blocks its force-release check', async () => {
     const server = createGatewayServer();
     stubs.push(server);
