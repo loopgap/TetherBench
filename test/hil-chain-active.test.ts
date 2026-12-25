@@ -1,11 +1,79 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import type { C5Session } from '../apps/gateway/c5.ts';
-import { checkReservedPins, renewHilSessions } from '../firmware/bridge-p4/tools/hil-chain.ts';
+import { checkPyocdReport, checkReservedPins, measureDap, renewHilSessions, tcpDap } from '../firmware/bridge-p4/tools/hil-chain.ts';
 import type { ChainDetail } from '../firmware/bridge-p4/tools/hil-preflight.ts';
+import { HilHttpClient, HilRequestUnknownError } from '../firmware/bridge-p4/tools/hil-recovery.ts';
 
 const devices = [{ id: 'ap', route: 'p4-local' as const }, { id: 'sta', route: 'p4-peer' as const }];
 const session = (id: string, deadline: number): C5Session => ({ id: id + '-session', deviceId: id, deadline });
+
+test('an incomplete or malformed DAP INFO reply stops the next exchange and lease cleanup', { timeout: 5000 }, async () => {
+  for (const reply of [Buffer.alloc(0), Buffer.from('4441500003000200000201', 'hex'),
+    Buffer.from('444150000400020000023000', 'hex')]) { // Right length, wrong capabilities.
+    let renewals = 0, requests = 0;
+    const http = new HilHttpClient('http://loopback', { fetch: async () => { requests++; throw Error('unexpected cleanup'); } });
+    const server = createServer((socket) => socket.once('data', () => socket.end(reply)));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const { port } = server.address() as AddressInfo;
+      await assert.rejects(tcpDap(port, http, async () => { renewals++; }), HilRequestUnknownError);
+      assert.equal(renewals, 1);
+      assert.equal(http.canContinue, false);
+      await assert.rejects(http.request('c5/sta/session/owner', 'DELETE'), HilRequestUnknownError);
+      assert.equal(requests, 0);
+    } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
+  }
+});
+
+test('steady DAP timing separates renewal from request latency and includes maintenance in throughput', async () => {
+  let clock = 0, calls = 0, renewals = 0;
+  const link = { channel: 6, apRssiDbm: -45, staRssiDbm: -47, pingMs: 4 };
+  const check = async () => { clock += 50; return link; };
+  const result = await measureDap(100, async () => { clock += 2; renewals++; },
+    async () => { clock += 100 - calls++; }, check, () => clock);
+  assert.equal(renewals, 100);
+  assert.equal(calls, 100);
+  assert.deepEqual(result.samplesMs, Array.from({ length: 100 }, (_, i) => 100 - i));
+  assert.deepEqual(result.latencyMs, { count: 100, min: 1, median: 50, p95: 95, p99: 99, max: 100 });
+  assert.deepEqual(result.windows, [{ through: 100, latencyMs: result.latencyMs, ...link }]);
+  assert.equal(result.elapsedMs, 5300);
+  assert.equal(result.requestsPerSecond, 100000 / 5300);
+  await assert.rejects(measureDap(100, async () => {}, async () => { calls++; throw Error('stop'); }, check), /stop/);
+  assert.equal(calls, 101);
+  const progress: number[][] = [];
+  const next = await measureDap(249, async () => {}, async (index) => { clock += index; },
+    async (through, latency) => {
+      progress.push([through, latency.count, latency.p95, latency.p99]);
+      return check();
+    }, () => clock);
+  assert.deepEqual(next.windows.map(w => [w.through, w.latencyMs.count]), [[100, 100], [249, 149]]);
+  assert.deepEqual(progress, [[100, 100, 95, 99], [249, 149, 242, 248]]);
+});
+
+test('DAP sampling stops at a channel mismatch before sending the next window', async () => {
+  let requests = 0;
+  const run = (count: number) => measureDap(count, async () => {}, async () => { requests++; },
+    async () => { throw Error('channel changed'); });
+  for (const count of [99, 6001, 101.5]) await assert.rejects(run(count), /dap-samples/);
+  assert.equal(requests, 0);
+  await assert.rejects(run(200), /channel changed/);
+  assert.equal(requests, 100);
+});
+
+test('pyOCD TCP evidence must match the STA profile and full C5 INFO even after exit zero', () => {
+  const report = { pyocd: '0.46.1', identity: 'sta', protocolVersion: [2, 1, 2],
+    packetSize: 1024, capabilities: 49, targetIo: false };
+  assert.deepEqual(checkPyocdReport(JSON.stringify(report), 'sta'), report);
+  for (const value of [{}, null, ...Object.keys(report).map(key => ({ ...report, [key]: null })),
+    { ...report, identity: 'ap' }, { ...report, packetSize: 512 }, { ...report, capabilities: 1 }]) {
+    assert.throws(() => checkPyocdReport(JSON.stringify(value), 'sta'), /pyOCD TCP/);
+  }
+});
 
 test('HIL renewal leaves preflight without sessions and fresh owner sessions untouched', async () => {
   let calls = 0;
@@ -75,6 +143,7 @@ function detail(isAp: boolean): ChainDetail {
 function reservedFixture(rejected: unknown = { error: { code: 'probe_3' } }) {
   const snapshots = devices.map(({ id: profile, route }) => ({ profile, route, detail: detail(route === 'p4-local') }));
   const current = snapshots.map(({ detail }) => structuredClone(detail));
+  for (const value of current) value.info.leaseActive = true;
   const calls: unknown[] = [];
   const api: Parameters<typeof checkReservedPins>[0] = async <T>(path: string, method = 'GET',
     route?: 'p4-local' | 'p4-peer', body?: unknown, expected = 200): Promise<T> => {
@@ -100,6 +169,20 @@ test('reserved-pin HIL requires C5 BUSY and reads both original CONFIG snapshots
     { path: 'c5/sta', method: 'GET', route: 'p4-peer', body: undefined, expected: 200 },
   ]);
   assert.deepEqual(snapshots, before);
+});
+
+test('reserved-pin readback also detects a transient link or lease change on either route', async () => {
+  for (const index of [0, 1]) for (const field of ['channel', 'lease', 'ip', 'he20']) {
+    if (index === 0 && field === 'he20') continue;
+    const { snapshots, current, calls, api } = reservedFixture();
+    const { info } = current[index];
+    if (field === 'channel') info.wifi.channel = 6;
+    if (field === 'lease') info.leaseActive = false;
+    if (field === 'ip') info.wifi.ip = '0.0.0.0';
+    if (field === 'he20') info.wifi.he20 = false;
+    await assert.rejects(checkReservedPins(api, snapshots, 'ap-owner', async () => {}), /channel|lease|IPv4|HE20/);
+    assert.equal(calls.length, index + 2);
+  }
 });
 
 test('unrelated HTTP 409 errors cannot pass reserved-pin HIL', async () => {

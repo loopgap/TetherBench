@@ -48,7 +48,7 @@ enum tb_status tb_dap_execute(const uint8_t *input, size_t size, uint8_t *output
     *length = result & 0xffffu;
     if (tb_dap_expired()) {
         tb_swd_off();
-        tb_dap_reset();
+        tb_dap_configure(hz);
         *length = 0;
         return TB_TIMEOUT;
     }

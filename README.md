@@ -3,9 +3,11 @@
 TetherBench 是面向嵌入式调试探针的本地优先工作台。规划中的系统由电脑端 Gateway、可独立构建的无线探针、成熟调试工具和浏览器控制台组成；项目不重新实现 OpenOCD、pyOCD、probe-rs 或厂商烧录器。
 
 **版本：**`0.0.1-alpha`（唯一来源为 `VERSION`）
-**本机软件复验（2026-12-22）：**Node 24.24.0、npm 12.2.3 下 `npm run check` 为 **658/658**，启用端到端集成后 **5/5**。Windows/amd64 上 Go 1.27.5 的单测、race、vet、gofmt、构建通过；Rust 1.100.1 的离线单测 **20/20**、fmt、clippy（`-D warnings`）和 release build 通过。Go 与 Rust 均通过契约 **50/50**、差分 **21/21**；CLI 回归套件为 **42/42**，CLI selftest 对 Node、Go、Rust 均为 **31/31**。这是本机软件验证，不代表远端 CI 或实体硬件已验收。详见[任务看板](docs/TASK_BOARD.md)。
+**本机软件复验**　2026-12-26 使用 Node 24.24.0、npm 12.2.3 运行 `npm run check`，**679/679** 通过，另行启用的端到端集成测试 **5/5** 通过。Go 和 Rust 各通过契约 **50/50**、差分 **21/21**。CLI 回归 **43/43**，CLI selftest 对 Node、Go、Rust 均为 **31/31**。隔离检出后，P4 主机测试 **48/48**、C5 Python 测试 **90/90** 和已安装的 pyOCD 测试 **7/7** 通过。详见[任务看板](docs/TASK_BOARD.md)。
 
-硬件验收仍按具体路径标注：STM32F405 的部分 SWD/DAP、寄存器、硬件断点、DWT 观察点与 SRAM 已于 2026-12-13 验证；C5 USB Serial/JTAG 单板调试于 2026-12-16 验证，但本机热点未与设备协商所需 HE20。ESP-IDF 6.1.1 的 P4 增量构建检查通过；全量源码构建在 IDF 激活阶段因 WinError 623 未进入 CMake。随后仅把缓存镜像写入 P4 应用区，C5 未烧录；P4 应用 CDC 和三设备 HIL 仍未验收。目标 Flash 写入、bootloader OTA 安装与掉电恢复、P4 原生 USB DAP 枚举和 USB/IP 系统驱动仍待硬件验收。详细证据见[实现与验收进度](docs/development/implementation-status.md)。
+**硬件验收**　2026-12-25 [P4 与双 C5 实机验收](firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)通过 SPI PING、Gateway 双路 RPC、无线 DAP_Info 和 STA 重启恢复。复合设备枚举、WinUSB 绑定及原生 USB DAP_Info 仅在临时复合 RAM 镜像上验证。测试结束后已恢复原 Flash 应用，HUSB 仅提供 CDC `303A:4001`。新版 P4 的 CDC 和复合固件均已构建，C5 仅完成两种角色的组件编译。新固件未上板。
+
+已于 12 月 13 日验证 STM32F405 的部分 SWD/DAP、寄存器、硬件断点、DWT 观察点与 SRAM，12 月 16 日验证了 C5 USB Serial/JTAG 单板调试。目标 Flash 写入、bootloader OTA 安装与掉电恢复、经 P4 原生 USB 调试实体目标和 USB/IP 系统驱动仍待硬件验收。详细证据见[实现与验收进度](docs/development/implementation-status.md)。
 
 ## 运行原型
 
@@ -43,8 +45,8 @@ npm run cli -- watch                           # 实时打印设备/会话变化
 - **Gateway 与控制台：**本机回环 HTTP API（TypeScript 参考实现）、设备会话、C5 TLS 路由、C5 与目标 MCU OTA 状态/上传恢复、USB/IP 主机模型及 TypeScript 控制台；API 仍是本地 Gateway 接口，不是固件协议。
 - **等价实现与验证：**Go 版（`gateway-go/`）与 Rust 版（`gateway-rs/`）Gateway 均零第三方依赖；三个实现共享黑盒一致性和差分套件。当前 `npm run check` 与 CI 对 TypeScript 参考实现运行稳定性套件；该套件可通过 `TETHERBENCH_TARGET_URL` 单独指向其他实现，但 Go/Rust 的当前 CI 作业只运行一致性与差分。ADR 0001 记录了 2026-12-02 三者通过稳定性等多层测试的历史快照。基准工具在 `bench/`，裁决方法见 [ADR 0010](docs/adr/0010-conformance-and-differential-testing.md)。本机 Node 全套覆盖五层：TypeScript 单元、黑盒一致性、差分等价、稳定性、端到端集成。
 - **Probe C5：**独立 ESP-IDF 6.1.1 组件工程，包含 TLS RPC、可配置 GPIO 总线、CMSIS-DAP、签名双槽 OTA、目标 MCU UART/SPI OTA 转发和 STA 切频协调；详细范围与验证状态见 [C5 协议](firmware/probe-c5/docs/protocol.md) 和 [验收记录](firmware/probe-c5/docs/validation.md)。
-- **硬件限制：**历史实测中 P4/AP/STA 中转路径曾通过 HE20 和无线 DAP INFO（2026-12-17）；Windows 热点仍未提供固件要求的 HE20，纯 C5 直连与双端切频仍待验收。STM32F405 已完成部分 SWD/DAP、寄存器、硬件断点、DWT 观察点和 SRAM 验收；完整 GDB 工作流、目标 Flash 写入、其他总线、目标 bootloader 的 OTA 安装/续传/掉电回滚、P4 原生 CMSIS-DAP v2 枚举/驱动互操作、板级电气和有效带宽，以及 USB/IP 的 VHCI 驱动枚举仍待验证。
-- **待完成：**连接有可恢复固件和明确接线的授权目标 MCU，完成真实调试与目标 OTA 恢复验收；并独立完成原生 USB DAP 与 USB/IP 系统枚举验收。正式 Gateway 语言的最终锁定（等价实验数据已产出，方向倾向 Rust，但待调试后端接入路径验证）。不要用主机模拟、DAP INFO 或 C5 OTA 验证/取消替代这些结果。
+- **硬件限制：**Windows 热点仍未提供固件要求的 HE20，纯 C5 直连与双端切频仍待验收。STM32F405 已完成部分 SWD/DAP、寄存器、硬件断点、DWT 观察点和 SRAM 验收；完整 GDB 工作流、目标 Flash 写入、其他总线、目标 bootloader 的 OTA 安装/续传/掉电回滚、板级电气和有效带宽，以及 USB/IP 的 VHCI 驱动枚举仍待验证。
+- **待完成：**连接有可恢复固件和明确接线的授权目标 MCU，完成真实调试与目标 OTA 恢复验收；分别验证原生 USB DAP 的实体目标操作和 USB/IP 系统枚举。正式 Gateway 语言的最终锁定（等价实验数据已产出，方向倾向 Rust，但待调试后端接入路径验证）。不要用主机模拟、DAP INFO 或 C5 OTA 验证/取消替代这些结果。
 
 ## 目录
 

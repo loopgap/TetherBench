@@ -97,6 +97,29 @@ class TargetFakeInterface(FakeInterface):
         return bytes((5, count, 1)) + b"".join(struct.pack("<I", value) for value in values)
 
 
+class FullDapInterface(TargetFakeInterface):
+    responses_by_request = {
+        b"\x00\xf0": b"\x00\x02\x31\x00",
+        b"\x00\x01": b"\x00\x0cTetherBench\0",
+        b"\x00\x02": b"\x00\x16C5 wireless CMSIS-DAP\0",
+        b"\x00\x04": b"\x00\x062.1.2\0",
+        b"\x01\x00\x01": b"\x01\x00",
+        b"\x06\x00\x02\x00\x02": b"\x06\x02\x00\x01" + struct.pack("<II", 0x2BA01477, 0x2BA01477),
+        b"\x08\x00\x00\x00\x00\x00": b"\x08\x00",
+        b"\x09\x01\x00": b"\x09\x00",
+        b"\x0a": b"\x0a\x00\x00",
+        b"\x10\x00\x00\x00\x00\x00\x00": b"\x10\xa3",
+        b"\x1d\x01\x88": b"\x1d\x00\x8a",
+        b"\x7f\x03\x00\xff\x01\x00\x00\x09\x01\x00": b"\x7f\x03\x00\x02\x00\x04\x01\x00\x09\x00",
+    }
+
+    def read(self):
+        request = self.writes[-1]
+        if request in self.responses_by_request:
+            return self.responses_by_request[request]
+        return super().read()
+
+
 class TimedTargetInterface(TargetFakeInterface):
     def __init__(self, clock, failure=None):
         super().__init__()
@@ -179,6 +202,64 @@ class SwdToolTests(unittest.TestCase):
             reader.transfer([(False, 0, None)], "must not run")
         self.assertEqual(len(interface.writes), 1)
         self.assertTrue(reader.disconnect_allowed)
+
+    def test_full_dap_covers_all_c5_commands_with_bounded_vectors(self):
+        interface = FullDapInterface()
+        result = verify("c5-sta", 12345, full_dap=True, interface_factory=lambda *_: interface)
+        self.assertEqual(result["result"], "passed", result.get("error"))
+        self.assertEqual(result["fullDap"], {
+            "result": "passed", "swjPinState": 0xA3, "swdInputSample": 0x8A, "resetTargetExecuted": False,
+            "opcodesSent": "00 01 02 03 04 05 06 08 09 0a 10 11 12 13 1d 7f".split(),
+        })
+        self.assertTrue(interface.responses_by_request.keys() <= set(interface.writes))
+        self.assertLess(interface.writes.index(b"\x1d\x01\x88"), interface.writes.index(b"\x12\x38" + b"\xff" * 7))
+        self.assertEqual(interface.writes[-1], b"\x03")
+        self.assertEqual(result["disconnect"], "acknowledged")
+        self.assertFalse(result["applicationWrites"] or result["haltRequested"] or result["resetRequested"])
+
+    def test_full_dap_checks_probe_profile_before_target_io(self):
+        interface = FullDapInterface()
+        interface.responses_by_request = {**interface.responses_by_request, b"\x00\x02": b"\x00\x03bad"}
+        result = verify("c5-sta", 12345, full_dap=True, interface_factory=lambda *_: interface)
+        self.assertEqual(result["result"], "failed")
+        self.assertFalse(result["targetIo"])
+        self.assertTrue(all(request[0] == 0 for request in interface.writes))
+
+    def test_full_dap_requires_explicit_enable(self):
+        interface = FullDapInterface()
+        result = verify("c5-sta", 12345, full_dap="false", interface_factory=lambda *_: interface)
+        self.assertEqual(result["failedStage"], "input validation")
+        self.assertEqual(interface.writes, [])
+        result = verify("c5-sta", 12345, interface_factory=lambda *_: interface)
+        self.assertEqual(result["result"], "passed")
+        self.assertNotIn("fullDap", result)
+        self.assertNotIn(b"\x0a", interface.writes)
+
+    def test_full_dap_rejections_and_unknown_outcomes_stop_immediately(self):
+        class FailedCommand(FullDapInterface):
+            def read(self):
+                if self.writes[-1][0] == command:
+                    if isinstance(failure, OSError):
+                        raise failure
+                    return failure
+                return super().read()
+
+        for command, failure, known in (
+                (0x10, b"\x10\xff", False), (0x1D, b"\x1d\x00", False),
+                (0x0A, b"\x0a\x00\x01", False), (8, b"\x08\xff", True), (8, b"\x08\x01", False),
+                (6, b"\x06\x01\x00\x02\x77\x14\xa0\x2b", True), (6, b"\x06\x00\x00\x04", True),
+                (6, b"\x06\x01\x00\x01\x77\x14\xa0\x2b", False), (6, b"\x06\x00\x01\x08", False),
+                (6, b"\x06\x02\x00\x01" + bytes(8), True), (6, OSError("lost response"), False),
+                (0x7F, b"\x7f\x03\x00\x02\x00\x04\x01\x00\x09\xff", False), (3, b"\x03", False)):
+            with self.subTest(command=command, failure=failure):
+                interface = FailedCommand()
+                result = verify("c5-sta", 12345, full_dap=True, interface_factory=lambda *_: interface)
+                self.assertEqual(result["result"], "failed")
+                self.assertEqual(result["fullDap"]["result"], "failed")
+                self.assertEqual(result["outcomeKnown"], known)
+                commands = [request[0] for request in interface.writes]
+                self.assertEqual(commands[commands.index(command):], [command, 3] if known else [command])
+                self.assertTrue(interface.closed)
 
     def test_unknown_outcome_closes_without_disconnect_or_replay(self):
         class BrokenTarget(TargetFakeInterface):

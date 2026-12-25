@@ -13,15 +13,20 @@ if not compiler:
     raise SystemExit("Install or select a host C compiler with CC; no firmware check was run.")
 with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
     executable = pathlib.Path(folder) / ("core_test.exe" if os.name == "nt" else "core_test")
+    # Only the Wi-Fi harness needs section GC. The same core object works for all six harnesses.
+    core_object = pathlib.Path(folder) / "probe_core.o"
     subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                    "-I", str(CORE / "include"), str(CORE / "probe_core.c"),
+                    "-ffunction-sections", "-fdata-sections", "-I", str(CORE / "include"),
+                    "-c", str(CORE / "probe_core.c"), "-o", core_object], check=True)
+    subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-I", str(CORE / "include"), core_object,
                     str(ROOT / "tests/core_test.c"), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
     io = ROOT / "components/probe_io"
     io_stubs = ROOT / "tests/probe_io_stubs"
     subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                     "-I", str(io_stubs), "-I", str(io / "include"), "-I", str(CORE / "include"),
-                    str(CORE / "probe_core.c"), str(io / "probe_io.c"),
+                    core_object, str(io / "probe_io.c"),
                     str(ROOT / "tests/probe_io_host_test.c"), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
     service = ROOT / "components/probe_service"
@@ -35,12 +40,12 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                     "-I", str(ROOT / "tests/wifi_stubs/include"), "-I", str(wifi / "include"),
                     "-I", str(CORE / "include"), str(ROOT / "tests/wifi_scan_test.c"),
-                    str(CORE / "probe_core.c"), "-o", str(executable)], check=True)
+                    core_object, "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
     subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                     "-I", str(ROOT / "tests/stubs"), "-I", str(CORE / "include"),
                     "-I", str(ROOT / "components/probe_ota/include"),
-                    str(CORE / "probe_core.c"), str(ROOT / "tests/ota_test.c"),
+                    core_object, str(ROOT / "tests/ota_test.c"),
                     "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
     link = ROOT / "components/probe_link"
@@ -57,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     "-I", str(CORE / "include"), "-I", str(ROOT / "components/probe_dap/include"),
                     "-I", str(ROOT / "components/probe_dap/private"),
                     "-I", str(ROOT / "tests"), "-I", str(vendor / "Include"),
-                    str(CORE / "probe_core.c"), str(vendor / "Source/DAP.c"), str(vendor / "Source/SW_DP.c"),
+                    core_object, str(vendor / "Source/DAP.c"), str(vendor / "Source/SW_DP.c"),
                     str(ROOT / "tests/dap_swd_model.c"), str(ROOT / "tests/dap_test.c"),
                     "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
@@ -68,13 +73,14 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     "-I", str(CORE / "include"), "-I", str(ROOT / "components/probe_dap/include"),
                     "-I", str(ROOT / "components/probe_dap/private"), "-I", str(ROOT / "tests"),
                     "-I", str(ROOT / "third_party/CMSIS-DAP/Include"),
-                    str(CORE / "probe_core.c"),
+                    core_object,
                     str(ROOT / "components/probe_dap/probe_dap.c"),
                     str(ROOT / "third_party/CMSIS-DAP/Source/DAP.c"),
                     str(ROOT / "third_party/CMSIS-DAP/Source/SW_DP.c"),
                     str(ROOT / "tests/probe_dap_host_test.c"), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
-    subprocess.run([sys.executable, str(ROOT / "tools/test_pyocd_transport.py")], check=True, timeout=15)
-    subprocess.run([sys.executable, str(ROOT / "tools/test_hil_swd.py")], check=True, timeout=15)
-    subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
-                    "-p", "test_*.py", "-v"], check=True, timeout=90)
+
+for suite in ("test_pyocd_transport.py", "test_hil_swd.py"):
+    subprocess.run([sys.executable, "-B", ROOT / "tools" / suite], check=True, timeout=15)
+subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+                "-p", "test_*.py", "-v"], check=True, timeout=90)

@@ -69,7 +69,7 @@ class TcpInterfaceTests(unittest.TestCase):
             daemon_threads = True
 
         server = Server(("127.0.0.1", 0), Handler)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         worker.start()
         interface = TcpInterface("probe-1", server.server_address[1])
         try:
@@ -182,7 +182,7 @@ class TcpInterfaceTests(unittest.TestCase):
             daemon_threads = True
 
         server = Server(("127.0.0.1", 0), Handler)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         worker.start()
         interface = TcpInterface("probe-1", server.server_address[1])
         try:

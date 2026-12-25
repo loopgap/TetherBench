@@ -3,10 +3,10 @@
 #include <assert.h>
 #include <string.h>
 
-/* Host-only SWD target model; no GPIO or attached MCU is accessed. */
+/* SWD target model for the host and C5 RAM self-test. It never accesses physical pins. */
 static struct
 {
-    bool clock_high, output_enabled, active, read, write_phase;
+    bool clock_high, output_enabled, active, read, write_phase, fault_rdbuff;
     uint8_t swdio, request;
     unsigned request_bits, response_bits, write_bits;
     uint8_t ack, override_ack, write_parity;
@@ -32,6 +32,31 @@ uint32_t tb_dap_model_memory_read(uint32_t address)
     return swd.memory[index];
 }
 
+/* Synthetic F405 identification words. Only the SRAM window is writable. */
+static bool read_word(uint32_t address, uint32_t *value)
+{
+    static const uint32_t vectors[8] = {0x20020000u, 0x08000255u};
+    static const uint32_t uid[] = {0x11223344u, 0x55667788u, 0x99aabbccu};
+    size_t index;
+    if (address & 3u)
+        return false;
+    if (memory_index(address, &index))
+        *value = swd.memory[index];
+    else if (address - 0x08000000u < sizeof vectors)
+        *value = vectors[(address - 0x08000000u) / 4];
+    else if (address - 0x1fff7a10u < sizeof uid)
+        *value = uid[(address - 0x1fff7a10u) / 4];
+    else if (address == 0x1fff7a20u)
+        *value = 1024u << 16; /* Flash size in KiB */
+    else if (address == 0xe000ed00u)
+        *value = 0x410fc241u; /* CPUID */
+    else if (address == 0xe0042000u)
+        *value = 0x10006413u; /* DBGMCU_IDCODE */
+    else
+        return false;
+    return true;
+}
+
 static bool ap_read(uint8_t address, uint32_t *value)
 {
     switch (address) {
@@ -41,15 +66,15 @@ static bool ap_read(uint8_t address, uint32_t *value)
     case 0x04:
         *value = swd.tar;
         return true;
-    case 0x0c: {
-        size_t index;
-        if (!memory_index(swd.tar, &index))
+    case 0x0c:
+        if (!read_word(swd.tar, value))
             return false;
-        *value = swd.memory[index];
         if (((swd.csw >> 4) & 3u) == 1u)
             swd.tar += 4;
         return true;
-    }
+    case 0xfc:
+        *value = 0x24770011u; /* AP0 IDR */
+        return true;
     default:
         return false;
     }
@@ -101,6 +126,11 @@ static void decode_request(void)
     if (swd.ack != 1u)
         return;
     if (ap) {
+        if (swd.select >> 24) {
+            swd.ack = 4u;
+            return;
+        }
+        address |= swd.select & 0xf0u;
         if (read) {
             uint32_t value;
             if (!ap_read(address, &value)) {
@@ -128,6 +158,11 @@ static void decode_request(void)
             swd.response_data = swd.select;
             break;
         case 0x0c:
+            if (swd.fault_rdbuff) {
+                swd.ack = DAP_TRANSFER_FAULT;
+                swd.fault_rdbuff = false;
+                break;
+            }
             swd.response_data = swd.rdbuff;
             break;
         default:
@@ -151,6 +186,11 @@ void tb_dap_model_set_ack(unsigned ack, unsigned count)
     assert(ack == 1u || ack == 2u || ack == 4u);
     swd.override_ack = (uint8_t)ack;
     swd.override_count = count;
+}
+
+void tb_dap_model_fault_next_rdbuff(void)
+{
+    swd.fault_rdbuff = true;
 }
 
 uint32_t tb_gpio_read(unsigned role)
@@ -205,7 +245,8 @@ void tb_gpio_write(unsigned role, uint32_t value)
                     if (ap)
                         ap_write(address, data);
                     else if (address == 0x04)
-                        swd.ctrl_stat = data;
+                        /* Reflect each DP power request in its adjacent read-only ACK bit. */
+                        swd.ctrl_stat = (data & ~0xa0000000u) | ((data & 0x50000000u) << 1);
                     else if (address == 0x08)
                         swd.select = data;
                 }
@@ -214,10 +255,11 @@ void tb_gpio_write(unsigned role, uint32_t value)
                 swd.request_bits = 0;
                 swd.request = 0;
             }
-        } else if (!swd.active && swd.request_bits < 8) {
-            swd.request |= (uint8_t)(swd.swdio << swd.request_bits);
-            if (++swd.request_bits == 8)
-                decode_request();
+        } else if (!swd.active) {
+            /* Only the eight clocks immediately before turnaround form an SWD request. */
+            swd.request = (uint8_t)((swd.request >> 1) | (swd.swdio << 7));
+            if (swd.request_bits < 8)
+                swd.request_bits++;
         }
     }
     swd.clock_high = high;
@@ -225,11 +267,14 @@ void tb_gpio_write(unsigned role, uint32_t value)
 
 void tb_swd_direction(bool output)
 {
+    if (output == swd.output_enabled)
+        return;
+    swd.output_enabled = output;
     if (!output) {
-        swd.output_enabled = false;
+        if (swd.request_bits == 8 && !swd.write_phase)
+            decode_request();
         return;
     }
-    swd.output_enabled = true;
     if (swd.active && swd.ack == 1u && !swd.read) {
         swd.write_phase = true;
         swd.write_data = 0;
@@ -247,6 +292,7 @@ void tb_swd_on(void)
 {
     swd.output_enabled = true;
     swd.active = false;
+    swd.write_phase = false;
     swd.request_bits = 0;
     swd.request = 0;
 }

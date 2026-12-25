@@ -6,22 +6,43 @@ The `WT9932P4-TINY` profile uses P4 GPIO16–20 for SPI and IRQ. GPIO21 is left 
 
 Build with ESP-IDF 6.1.1 using `tools/build.ps1 -ExtraComponentDirs <local-component-cache>`. The bridge firmware always selects the P4 High-Speed USB peripheral for DAP and protocol data. There is no full-speed business firmware profile. The separate FS USB connection is reserved for P4 flashing and board-level debugging. The build setting selects the HS peripheral; only host USB descriptor and link evidence can confirm High-Speed enumeration. Keep build output local and ignored.
 
-The HS CDC endpoint is a vendor-independent framed stream, not a native CMSIS-DAP v2 USB bulk interface. Legacy `DAP_REQUEST` remains offline. CMSIS-DAP requests and other supported C5 operations use the TBLK/TBC5 RPC path over HS USB and the wired P4–AP C5 link, then the selected AP-local or STA-peer route. Unit tests and firmware builds do not establish High-Speed enumeration, a working P4↔C5 signal path, or end-to-end SWD; see [the validation record](docs/validation.md).
+The default HS CDC build carries CMSIS-DAP and other C5 operations as TBLK/TBC5 frames over the wired P4–AP C5 link, then the selected AP-local or STA-peer route. Legacy `DAP_REQUEST` remains offline. The optional [native USB build](#native-usb-dap) adds a Bulk interface for the STA. See [the validation record](docs/validation.md) for hardware coverage.
 
-After flashing the P4 and enabling the AP C5 SPI profile, run `python tools/hil.py --port COM10` from this directory using a Python environment with pyserial. It uses only P4 USB CDC, verifies the AP PING diagnostics, and makes a local AP `INFO` RPC; it does not join Wi-Fi or replay a timed-out write.
+## Gateway over CDC
 
-For the real Gateway-to-STA path, run from the repository root:
+Connect the P4 HUSB data port and run `python -m serial.tools.list_ports -v` with pyserial. Confirm the P4 application CDC path in the current inventory (`303A:4001` on the tested board). If only the programming interface (`303A:1001`) appears for the P4, stop and check the HUSB cable and connector. Port numbers can change after reconnection.
+
+With the matching SPI profile enabled on the AP C5 and both hardware identities pinned in the local Gateway config, start with the read-only preflight from the repository root.
 
 ```powershell
-node firmware/bridge-p4/tools/hil-chain.ts --port COM10 --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --cycles 1000 --pyocd-python firmware/probe-c5/.local/debug-venv/Scripts/python.exe
+$p4Port = Read-Host 'Verified P4 application CDC path'
+node firmware/bridge-p4/tools/hil-chain.ts --port $p4Port --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --preflight-only
 ```
 
-The local config must pin both hardware identities. The tool explicitly rejects direct computer-to-C5 Wi-Fi clients. It requires idle devices with no configured target pins, verifies sessions and reserved-pin rejection, opens the actual pyOCD backend when requested, and checks serial reconnect. It emits PING and wireless DAP INFO timings; these do not measure target SWD speed or effective payload bandwidth. Credentials and raw evidence stay under ignored `.local/` directories. See [collaboration rules](../../docs/development/collaboration.md) for serial, build and file ownership.
+Preflight sends a TBLK PING and reads INFO, CONFIG and OTA status on both P4 routes. Both C5 devices must have assigned IPv4 addresses and report the same nonzero channel as PING. The tool checks identities, AP/STA roles, STA HE20, idle leases, band and OTA state, and four empty target pin maps. For an AP-only check, `python firmware/bridge-p4/tools/hil.py --port $p4Port` verifies PING diagnostics and reads AP INFO.
+
+After preflight passes, run the active session, reserved-pin, DAP INFO and reconnect checks. The example includes optional pyOCD verification.
+
+```powershell
+node firmware/bridge-p4/tools/hil-chain.ts --port $p4Port --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --cycles 1000 --dap-samples 1000 --pyocd-python firmware/probe-c5/.local/debug-venv/Scripts/python.exe
+```
+
+The active test sends 31 DAP requests via `p4-peer`, checking CONFIG before and after. With target pins unmapped, `DAP_Info` (eight selectors), `HostStatus` and `Disconnect` execute. The other 13 supported opcodes must return HTTP 409 with `probe_8`. Four malformed or unsupported requests must return 422 with `probe_1`. These rejections test pin protection and input validation. Positive SWD transactions require a verified target. TCP sequential and pipelined replies must each match the expected bytes in order.
+
+`--cycles` counts P4-to-AP PINGs. Optional `--dap-samples` runs 100–6,000 consecutive STA `DAP_Info(0xff)` checks independently of the periodic INFO calls and cannot be combined with `--preflight-only`. `steadyDap.samplesMs` preserves request order. P50, P95 and P99 use nearest rank. Single-request latency excludes lease renewal and diagnostics. Throughput divides the sample count by the full sampling period, including both. The top-level elapsed time starts before CDC connect and ends after the last check.
+
+With `--pyocd-python` the tool checks the interpreter, pyOCD 0.46.1 and TCP adapter imports before reading the profiles or opening CDC. A failed check leaves the devices untouched.
+
+After every 100 samples the tool records PING latency, channel and both RSSI readings in `steadyDap.windows` and checks the STA lease, HE20, IP, pin maps and OTA state. A remainder below 100 joins the preceding window. Each verified window also prints its progress, latency percentiles and link readings to stderr. Redirect stdout to save the final JSON report. AP RSSI is the weakest associated station. These are snapshots. PING stops the run on a channel change, and the tool never initiates a switch. See the [measurement and recovery policy](docs/validation.md#无线信道与恢复策略).
+
+After serial reconnect the tool repeats the checks on each route, expecting an active lease before renewal and an idle device after release. All C5 traffic goes through the P4. Keep credentials and raw evidence under ignored `.local/` directories. See [collaboration rules](../../docs/development/collaboration.md) for serial, build and file ownership.
+
+If a request's outcome is unknown, stop. The chain tool closes local resources and suppresses further RPCs, including renewal and cleanup. Wait for lease expiry and inspect device state before another run.
 
 To explicitly add one STA C5 reboot and recovery check, run:
 
 ```powershell
-node firmware/bridge-p4/tools/hil-chain.ts --port COM10 --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --cycles 20 --reboot-sta
+node firmware/bridge-p4/tools/hil-chain.ts --port $p4Port --config firmware/probe-c5/.local/gateway-chain.json --ap c5-ap --sta c5-sta --cycles 20 --reboot-sta
 ```
 
 The tool releases any AP lease it owns and checks both devices' idle state before
@@ -32,16 +53,14 @@ and the final idle refresh. Preparation before REBOOT is outside this budget.
 Each recovery HTTP request uses at most 32 seconds or the remaining budget,
 whichever is smaller; response bodies count toward the deadline. Only complete,
 explicit transient HTTP errors permit bounded sequential read-only observation
-retries. A timeout, network failure, unparseable response or reported unknown
-outcome stops the run without further RPCs, including renewal or cleanup. The
-tool only closes local resources; wait for lease expiry and inspect the device
-manually before another run. Budget expiry also stops further requests.
+retries. A device timeout, network failure, unparseable response, reported
+unknown outcome or budget expiry stops further requests.
 `--reboot-sta` is off by default and cannot be combined with `--preflight-only`;
 preflight-only also excludes OTA and debugger checks. Software tests do not prove
 that real STA recovery completes within 90 seconds.
 
-To verify C5 OTA on the same hardware path, add both
-`--ota-image firmware/probe-c5/.local/profiles/sta/application.bin` and
+For a separately authorized C5 OTA test, verify the STA application image against its build manifest and supply both
+`--ota-image <verified-sta-image.bin>` and
 `--ota-key firmware/probe-c5/.local/profiles/sta/update.key`. This explicitly
 writes the STA's inactive slot. It requires an empty OTA journal and a matching
 project, board and running version, signs the existing 176-byte manifest with
@@ -74,3 +93,30 @@ credentials in arguments or commit raw diagnostics. Explicit Node arguments can
 override report options. A diagnostic report is not a crash dump and may be
 absent after a native fail-fast. See the [Windows Node exit investigation](../../docs/upstream/2026-11-29-node-windows-exit.md)
 for the reproduced runtime scenario and its limits.
+
+## Native USB DAP
+
+Add `-NativeDap` to the PowerShell build command to generate the composite image in `build/native-dap/`. With that image running, verify the HUSB CDC port (`303A:4021`) and WinUSB binding on interface 2. Close other CDC clients. Run the following from the repository root with pyserial and a pyOCD 0.46.1 environment. Use the provisioned hardware IDs in `c5-xxxxxxxxxxxx` format.
+
+```powershell
+$p4Port = Read-Host 'P4 composite CDC port'
+$apId = Read-Host 'AP hardware ID'
+$staId = Read-Host 'STA hardware ID'
+python firmware/bridge-p4/tools/native_dap.py --port $p4Port --ap-id $apId --sta-id $staId --pyocd-python firmware/probe-c5/.local/debug-venv/Scripts/python.exe
+```
+
+With `--pyocd-python`, the controller checks the interpreter, pyOCD version and PyUSBv2 import before opening CDC. It then checks both devices, leases the STA and matches the Bulk interface by CDC serial number. The command above checks DAP_Info with all target pins unconfigured. To test all 16 C5 commands, append `--swd-f405` after verifying the F405, 3.3 V I/O, common ground, STA GPIO9 to SWCLK, GPIO8 to SWDIO and disconnected NRST. The test configures SWD at 1 MHz, checks target identity and vectors, and verifies that ResetTarget reports no reset.
+
+The automated F405 check sends one 136-clock SWJ sequence before the first DP read. The controller checks both successful and failed reports against the recorded requests and replies in memory, including the target identity, command order and Disconnect. If the trace cannot confirm the reported outcome, the controller stops without CLOSE or another device query. The controller allows at most 20 DP power polls within 15 seconds. On timeout it records the elapsed wait in `powerTimeoutMs`, including scheduling gaps. Offline verification uses that value and the recorded transfer durations without sending more requests. While Bulk owns the lease, CDC TBLK is busy. The controller compares channel and device state before binding and after CLOSE.
+
+To measure native Bulk latency, run the following command with pyserial and pyOCD 0.46.1 available in the same interpreter. It requires empty pin maps and runs independently of the interactive, debugger and F405 modes.
+
+```powershell
+python firmware/bridge-p4/tools/native_dap.py --port $p4Port --ap-id $apId --sta-id $staId --dap-samples 6000
+```
+
+The test accepts 100–6,000 requests. It alternates two-byte and zero-padded 512-byte INFO requests across five selectors and checks each reply. It verifies CDC BUSY once, renews the lease between completed requests and reports progress to stderr every 100 requests. Save stdout as JSON. A successful report requires CLOSE and the final idle checks on the original channel. The 600 s sampling limit is checked between operations. For 6,000 requests, `within210s` separately records whether the run met the historical time budget.
+
+`writeMs` and `readMs` measure time in the host calls. The read includes waiting for the bridge and both C5s. `samplesMs` excludes KEEP, while `seconds` includes KEEP and loop overhead. `keepAfterSamples` and `keepMs` locate renewals. The bridge removes padding before forwarding, so these measurements only apply to short INFO payloads.
+
+For an interactive debugger, replace `--pyocd-python <path>` with `--seconds 60`. Exit the debugger before the window closes. Normal completion releases the lease and checks both devices again. On an unknown outcome, stop the debugger, wait 60 s for lease expiry and verify INFO and CONFIG before rewiring. A short or missing Bulk IN transfer requires HUSB re-enumeration. See the [session contract](../../contracts/bridge-p4.md#optional-native-usb-dap-session).

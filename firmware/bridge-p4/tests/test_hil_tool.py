@@ -4,6 +4,7 @@ import struct
 import sys
 import unittest
 import zlib
+from unittest.mock import Mock, patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TBLK_VECTOR = ROOT.parents[1] / "contracts" / "test-vectors" / "tblk.json"
@@ -12,6 +13,52 @@ import hil
 
 
 class HilToolTests(unittest.TestCase):
+    def test_only_opens_an_explicit_enumerated_non_jtag_port(self):
+        serial = Mock()
+        serial.tools.list_ports.comports.return_value = [
+            Mock(device="COM9", vid=0x303A, pid=0x1001),
+            Mock(device="COM10", vid=0x303A, pid=0x4001),
+            Mock(device="COM11", vid=None, pid=None),
+        ]
+        with patch.dict(sys.modules, {"serial": serial, "serial.tools": serial.tools}):
+            with self.assertRaisesRegex(ValueError, "USB Serial/JTAG"):
+                hil.Bridge("COM9")
+            with self.assertRaisesRegex(ValueError, "enumerated"):
+                hil.Bridge("COM12")
+            serial.Serial.assert_not_called()
+            for name in ("COM10", "COM11"):
+                bridge = hil.Bridge(name, timeout=7)
+                serial.Serial.assert_called_with(port=None, baudrate=115200, timeout=0, write_timeout=7)
+                self.assertEqual(bridge.port.port, name)
+                self.assertFalse(bridge.port.dtr)
+                self.assertFalse(bridge.port.rts)
+                bridge.close()
+
+    def test_partial_write_stops_without_read_or_replay(self):
+        bridge = hil.Bridge.__new__(hil.Bridge)
+        bridge.port = Mock()
+        bridge.port.write.return_value = hil.FRAME_SIZE - 1
+        bridge.timeout = 8
+        with self.assertRaises(TimeoutError):
+            bridge.exchange(1, 17)
+        bridge.port.write.assert_called_once()
+        bridge.port.read.assert_not_called()
+
+    def test_ping_validates_ap_profile_channel_and_signed_rssi(self):
+        bridge = hil.Bridge.__new__(hil.Bridge)
+        data = bytearray([1, 1, 1, 6, 129, 0, 0, 0])
+        bridge.exchange = Mock(return_value={"total": 8, "offset": 0, "data": data})
+        self.assertEqual(bridge.ping()["rssiDbm"], -127)
+        data[4] = 0
+        self.assertEqual(bridge.ping()["rssiDbm"], 0)
+        for index, value in ((0, 0), (1, 0), (2, 0), (3, 0), (4, 1), (4, 128), (7, 1)):
+            with self.subTest(index=index, value=value):
+                original = data[index]
+                data[index] = value
+                with self.assertRaises(ValueError):
+                    bridge.ping()
+                data[index] = original
+
     def test_info_releases_cached_result_before_the_next_rpc(self):
         class FakeBridge(hil.Bridge):
             def __init__(self):

@@ -117,11 +117,21 @@ int main(void) {
     rising_edge();
     assert(tb_bridge_link_wait_ready(2));
     assert(tb_bridge_link_wait_ready(2));
+    /* CDC closed before CS was asserted. The C5 is still waiting for the same transfer. */
+    tb_bridge_link_release_ready();
+    assert(!tb_bridge_link_transfer(tx, rx));
+    assert(tb_bridge_link_wait_ready(2));
     assert(tb_bridge_link_is_online() && tb_bridge_link_transfer(tx, rx));
     assert(!memcmp(tx, rx, sizeof(tx)));
     /* Slave post_trans ISR may not have run when master DMA returns. */
+    tb_bridge_link_release_ready();
     assert(irq_level == 1 && !tb_bridge_link_wait_ready(2));
     assert(!tb_bridge_link_transfer(tx, rx));
+    rising_edge();
+    assert(tb_bridge_link_wait_ready(2));
+    irq_level = 0;
+    tb_bridge_link_release_ready();
+    assert(!signal_token && !tb_bridge_link_wait_ready(2));
     /* A full low/high pulse before wait_ready is retained by the token. */
     rising_edge();
     assert(tb_bridge_link_wait_ready(2));

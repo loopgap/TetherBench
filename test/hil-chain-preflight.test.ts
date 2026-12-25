@@ -67,6 +67,20 @@ test('chain preflight rejects the shared unsafe-state matrix', () => {
   }
 });
 
+test('reconnected devices must retain the lease until release and still meet every other preflight check', () => {
+  for (const scenario of matrix.cases) {
+    const value = matrixDetail(scenario);
+    const isAp = value.info.wifi.ap;
+    const expectsSafeState = scenario.accept || scenario.info?.leaseActive === true;
+    value.info.leaseActive = true;
+    if (expectsSafeState) validateChainPreflight(value, identity, isAp, 'active');
+    else assert.throws(() => validateChainPreflight(value, identity, isAp, 'active'), scenario.name);
+    assert.throws(() => validateChainPreflight(value, identity, isAp), scenario.name);
+    value.info.leaseActive = false;
+    assert.throws(() => validateChainPreflight(value, identity, isAp, 'active'), scenario.name);
+  }
+});
+
 test('chain preflight retains P4-specific identity, route and capability checks', () => {
   const value = detail();
   const changes: Array<(value: ChainDetail) => void> = [
@@ -83,15 +97,44 @@ test('chain preflight retains P4-specific identity, route and capability checks'
   assert.throws(() => validateChainPreflight(detail(true), identity, false), /role must match/);
 });
 
-test('preflight CLI rejects debugger and OTA modes before loading credentials or opening a port', () => {
+test('both HIL routes must have an assigned IPv4 address on the P4 PING channel, including after reconnect', () => {
+  for (const isAp of [false, true]) for (const lease of ['idle', 'active'] as const) {
+    const value = detail(isAp);
+    value.info.leaseActive = lease === 'active';
+    validateChainPreflight(value, identity, isAp, lease, 36);
+    assert.throws(() => validateChainPreflight(value, identity, isAp, lease, 6), /channel/);
+    value.info.wifi.channel = 0;
+    assert.throws(() => validateChainPreflight(value, identity, isAp, lease, 0), /channel/);
+    value.info.wifi.channel = 36;
+    value.info.wifi.ip = '0.0.0.0';
+    assert.throws(() => validateChainPreflight(value, identity, isAp, lease, 36), /IPv4/);
+  }
+});
+
+test('preflight CLI rejects DAP sampling, debugger and OTA modes before loading credentials or opening a port', () => {
   const script = fileURLToPath(new URL('../firmware/bridge-p4/tools/hil-chain.ts', import.meta.url));
-  for (const options of [['--pyocd-python', 'unused-python'], ['--ota-image', 'unused-image', '--ota-key', 'unused-key']]) {
+  for (const options of [['--dap-samples', '100'], ['--pyocd-python', 'unused-python'], ['--pyocd-python', ''],
+    ['--ota-image', 'unused-image', '--ota-key', 'unused-key']]) {
     const child = spawnSync(process.execPath, [script, '--port', 'must-not-open', '--config', 'must-not-load.json',
       '--ap', 'ap', '--sta', 'sta', '--preflight-only', ...options], { encoding: 'utf8', timeout: 5000, windowsHide: true });
     assert.ifError(child.error);
     assert.equal(child.status, 1);
-    assert.match(child.stderr, /--preflight-only cannot be combined with OTA or debugger checks/);
+    assert.match(child.stderr, options[0] === '--dap-samples' ? /--dap-samples requires active HIL/
+      : /--preflight-only cannot be combined with OTA or debugger checks/);
     assert.doesNotMatch(child.stderr, /ENOENT|no such file|must-not-load.json.*not found/);
+    assert.equal(child.stdout, '');
+  }
+});
+
+test('active HIL rejects an unusable pyOCD interpreter before reading the profile or opening CDC', () => {
+  const script = fileURLToPath(new URL('../firmware/bridge-p4/tools/hil-chain.ts', import.meta.url));
+  for (const python of ['', 'missing-tetherbench-python', process.execPath]) {
+    const child = spawnSync(process.execPath, [script, '--port', 'must-not-open', '--config', 'must-not-load.json',
+      '--ap', 'ap', '--sta', 'sta', '--pyocd-python', python], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+    assert.ifError(child.error);
+    assert.equal(child.status, 1);
+    assert.match(child.stderr, /--pyocd-python.*pyOCD 0\.46\.1/);
+    assert.doesNotMatch(child.stderr, /must-not-load|must-not-open|missing-tetherbench-python|unknown outcome/);
     assert.equal(child.stdout, '');
   }
 });

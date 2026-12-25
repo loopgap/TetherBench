@@ -6,6 +6,12 @@
 #include <string.h>
 
 static unsigned expiry_calls, expiry_after;
+static uint32_t ticks;
+uint32_t tb_timestamp(void)
+{
+    return ++ticks;
+}
+
 bool tb_dap_expired(void)
 {
     return expiry_after && ++expiry_calls >= expiry_after;
@@ -17,6 +23,7 @@ static void execute(const uint8_t *input, size_t size)
     memset(guarded, 0xa5, sizeof guarded);
     assert(tb_dap_validate(input, size, 4000000));
     uint32_t result = DAP_ExecuteCommand(input, guarded);
+    assert((result >> 16) == size);
     assert((result & 0xffff) <= TB_DAP_PACKET);
     for (unsigned i = TB_DAP_PACKET; i < sizeof guarded; i++)
         assert(guarded[i] == 0xa5);
@@ -29,11 +36,11 @@ static void sequence_deadline(void)
     expiry_calls = 0;
     expiry_after = 3;
     DAP_ExecuteCommand(read_sequence, response);
-    assert(expiry_calls == 3);
+    assert(expiry_calls == 4); /* The segment ends on check 3, then the dispatcher stops before changing direction. */
     expiry_calls = 0;
     expiry_after = 3;
     DAP_ExecuteCommand(write_sequence, response);
-    assert(expiry_calls == 3);
+    assert(expiry_calls == 4);
     expiry_calls = 0;
     expiry_after = 0;
 }
@@ -125,6 +132,10 @@ static void dap_controls(void)
     command_response(reset, sizeof reset, reset_stub, sizeof reset_stub);
     const uint8_t pins[] = {0x10, 0, 0, 0, 0, 0, 0}, pin_state[] = {0x10, 0xa3};
     command_response(pins, sizeof pins, pin_state, sizeof pin_state);
+    const uint8_t pins_high[] = {0x10, 0x83, 0x83, 100, 0, 0, 0};
+    ticks = 0;
+    command_response(pins_high, sizeof pins_high, pin_state, sizeof pin_state);
+    assert(ticks == 1);
     const uint8_t clock[] = {0x11, 0x40, 0x42, 0x0f, 0}, clocked[] = {0x11, 0};
     command_response(clock, sizeof clock, clocked, sizeof clocked);
     const uint8_t sequence[] = {0x12, 8, 0}, sequenced[] = {0x12, 0};
@@ -186,6 +197,24 @@ static void transfer_timestamp_and_match(void)
     match[4] ^= 1;
     const uint8_t mismatched[] = {5, 0, DAP_TRANSFER_OK | DAP_TRANSFER_MISMATCH};
     command_response(match, sizeof match, mismatched, sizeof mismatched);
+    tb_dap_model_set_ack(DAP_TRANSFER_FAULT, 1);
+    const uint8_t fault[] = {5, 0, DAP_TRANSFER_FAULT};
+    command_response(match, sizeof match, fault, sizeof fault);
+}
+
+static void interrupted_posted_read(void)
+{
+    const uint8_t followups[] = {0, DAP_TRANSFER_RnW | DAP_TRANSFER_MATCH_VALUE};
+    for (size_t i = 0; i < sizeof followups; i++) {
+        DAP_Setup();
+        tb_dap_model_reset();
+        const uint8_t connect[] = {2, 1}, connected[] = {2, 1};
+        command_response(connect, sizeof connect, connected, sizeof connected);
+        const uint8_t batch[] = {0x7f, 2, 5, 0, 2, 3, followups[i], 0, 0, 0, 0, 0, 0xff};
+        const uint8_t expected[] = {0x7f, 2, 5, 1, DAP_TRANSFER_FAULT, 0, 2, 0, 4};
+        tb_dap_model_fault_next_rdbuff();
+        command_response(batch, sizeof batch, expected, sizeof expected);
+    }
 }
 
 static void swd_target_model(void)
@@ -263,6 +292,7 @@ int main(void)
 {
     DAP_Setup();
     tb_dap_model_reset();
+    interrupted_posted_read();
     dap_controls();
     transfer_timestamp_and_match();
     puts("DAP controls: INFO, host status, connect/disconnect, timing, sequences, abort, batch, timestamp and match "

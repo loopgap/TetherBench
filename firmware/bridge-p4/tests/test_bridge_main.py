@@ -22,7 +22,8 @@ struct mock_queue { unsigned count, item_size; uint8_t data[4][1200]; };
 static struct mock_queue queues[2];
 static unsigned queue_count, queue_create_calls, queue_deletes, fail_queue_at;
 static unsigned ticks, wait_calls, transfer_calls, request_transfers;
-static unsigned requested_timeout[3], wait_delays[3], respond_on = 2;
+static unsigned requested_timeout[3], wait_delays[3], respond_on = 2, response_delay;
+static bool stale_reply;
 static unsigned online_checks;
 static bool first_wait_fails, transfer_fails, change_epoch_on_wait;
 static bool link_online = true, link_init_result = true;
@@ -32,6 +33,10 @@ static unsigned tx_calls, tx_limit = 1024, tx_clears, rx_clears;
 static uint8_t output[8192];
 static size_t output_size;
 static struct tb_link_frame expected;
+#if CONFIG_TINYUSB_VENDOR_COUNT
+static bool testing_native;
+#include "native_bridge_fixture.c"
+#endif
 
 QueueHandle_t xQueueCreate(unsigned count, unsigned item_size) {
     assert(count == 4 && item_size <= 1200);
@@ -83,6 +88,13 @@ bool tb_bridge_link_init(void) { return link_init_result; }
 void tb_bridge_link_stop(void) {}
 bool tb_bridge_link_is_online(void) { ++online_checks; return link_online; }
 bool tb_bridge_link_wait_ready(uint32_t timeout) {
+#if CONFIG_TINYUSB_VENDOR_COUNT
+    if (testing_native) {
+        assert(timeout > 0 && timeout <= 6000);
+        if (change_epoch_on_wait) reset_cdc_connection();
+        return true;
+    }
+#endif
     assert(wait_calls < 3 && timeout > 0);
     unsigned index = wait_calls++;
     requested_timeout[index] = timeout;
@@ -98,6 +110,9 @@ bool tb_bridge_link_transfer(const uint8_t tx[TB_BRIDGE_LINK_TRANSACTION_BYTES],
                              uint8_t rx[TB_BRIDGE_LINK_TRANSACTION_BYTES]) {
     ++transfer_calls;
     stub_ready_reserved = false;
+#if CONFIG_TINYUSB_VENDOR_COUNT
+    if (testing_native) return native_spi(tx, rx);
+#endif
     if (!memcmp(tx, "TBLK", 4)) {
         struct tb_link_frame request;
         assert(tb_link_decode(tx, &request));
@@ -108,10 +123,12 @@ bool tb_bridge_link_transfer(const uint8_t tx[TB_BRIDGE_LINK_TRANSACTION_BYTES],
     }
     if (transfer_fails) return false;
     memset(rx, 0, TB_LINK_FRAME_BYTES);
-    if (transfer_calls == respond_on) {
+    if (transfer_calls == respond_on || (stale_reply && transfer_calls == 1)) {
+        ticks += response_delay;
         struct tb_link_frame response = {.op = expected.op, .sequence = expected.sequence,
                                          .flags = TB_LINK_RESPONSE_FLAG, .total = 1,
                                          .length = 1, .data = {0xa5}};
+        if (transfer_calls == 1) response.data[0] = 0x5a;
         assert(tb_link_encode(&response, rx));
     }
     return true;
@@ -143,6 +160,19 @@ int main(int argc, char **argv) {
     atomic_store(&connection_epoch, 1); active_epoch = 1;
     expected = (struct tb_link_frame){.op = TB_LINK_LOCAL_WRITE, .sequence = 77,
                                      .total = 24, .length = 24};
+    if (!strcmp(argv[1], "native")) {
+#if CONFIG_TINYUSB_VENDOR_COUNT
+        testing_native = true;
+        exercise_native();
+#else
+        struct tb_bridge_frame control = {.opcode = TB_BRIDGE_NATIVE_OPEN, .sequence = 7, .length = 8};
+        process_legacy(&control);
+        assert(tb_bridge_decode(output, &control));
+        assert(control.opcode == TB_BRIDGE_ERROR && control.payload[0] == TB_BRIDGE_BAD_VERSION);
+        assert(transfer_calls == 0);
+#endif
+        return 0;
+    }
     if (!strcmp(argv[1], "first-wait")) {
         first_wait_fails = true;
         process_link(&expected, 0);
@@ -160,6 +190,22 @@ int main(int argc, char **argv) {
         respond_on = 3;
         process_link(&expected, 0);
         assert(transfer_calls == 3 && request_transfers == 1 && response().data[0] == 0xa5);
+    } else if (!strcmp(argv[1], "stale-reply")) {
+        stale_reply = true;
+        process_link(&expected, 0);
+        assert(transfer_calls == 2 && request_transfers == 1 && response().data[0] == 0xa5);
+    } else if (!strcmp(argv[1], "reply-before-deadline") || !strcmp(argv[1], "reply-at-deadline")) {
+        const bool late = !strcmp(argv[1], "reply-at-deadline");
+        const unsigned queued_at = UINT_MAX - 999;
+        ticks = queued_at + 4000;
+        respond_on = 3;
+        wait_delays[2] = 1998;
+        response_delay = late ? 2 : 1;
+        process_link(&expected, queued_at);
+        assert(transfer_calls == 3 && request_transfers == 1);
+        assert(ticks - queued_at == (late ? 6000u : 5999u));
+        if (late) assert((response().flags & 255) == TB_LINK_TIMEOUT && !response().length);
+        else assert(response().flags == TB_LINK_RESPONSE_FLAG && response().data[0] == 0xa5);
     } else if (!strcmp(argv[1], "deadline")) {
         wait_delays[0] = 3500; wait_delays[1] = 3000;
         process_link(&expected, 0);
@@ -298,6 +344,8 @@ int xQueueReceive(QueueHandle_t, void *, unsigned);
 int xQueueReset(QueueHandle_t);
 ''',
             "freertos/task.h": "#pragma once\nunsigned xTaskGetTickCount(void);\nvoid vTaskDelay(unsigned);\n",
+            "esp_random.h": "#include <stdint.h>\nstatic inline uint32_t esp_random(void) { return UINT32_MAX; }\n",
+            "esp_timer.h": "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
             "tinyusb.h": r'''
 #pragma once
 #include <stdbool.h>
@@ -308,6 +356,9 @@ typedef int esp_err_t;
 #define ESP_ERR_NOT_FINISHED 1
 #define TINYUSB_PORT_HIGH_SPEED_0 1
 #define CONFIG_TINYUSB_CDC_RX_BUFSIZE 1024
+#define TUSB_SPEED_HIGH 2
+unsigned tud_speed_get(void);
+uint32_t tud_vendor_write(const void *, uint32_t);
 enum { TINYUSB_EVENT_ATTACHED, TINYUSB_EVENT_DETACHED };
 typedef struct { int id; } tinyusb_event_t;
 typedef struct { int port; void (*event_cb)(tinyusb_event_t *, void *); } tinyusb_config_t;
@@ -332,10 +383,11 @@ int tinyusb_cdcacm_read(int, uint8_t *, size_t, size_t *);
         }
         scenarios = [
             "first-wait", "offline", "poll", "last-poll", "deadline", "ready-at-deadline", "poll-ready-at-deadline",
+            "stale-reply", "reply-before-deadline", "reply-at-deadline",
             "queue-deadline", "queue-budget", "queue-budget-wrap",
             "first-queue-allocation-failure", "queue-allocation-failure",
             "transfer-failure", "connection-during-wait",
-            "partial-output", "blocked-output", "reconnect", "full-queue", "response-as-request",
+            "partial-output", "blocked-output", "reconnect", "full-queue", "response-as-request", "native",
         ]
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -346,14 +398,17 @@ int tinyusb_cdcacm_read(int, uint8_t *, size_t, size_t *);
             source = root / "main_test.c"
             binary = root / "main_test.exe"
             source.write_text(harness, encoding="ascii")
-            subprocess.run([
+            compile_args = [
                 "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(root),
-                "-I", str(ROOT / "main"), "-I", str(CONTRACT_INCLUDE),
+                "-I", str(ROOT / "main"), "-I", str(ROOT / "tests"), "-I", str(CONTRACT_INCLUDE),
                 str(ROOT / "main" / "bridge_frame.c"), str(source), "-o", str(binary),
-            ], check=True)
-            for scenario in scenarios:
-                with self.subTest(scenario=scenario):
-                    subprocess.run([str(binary), scenario], check=True)
+            ]
+            for native in (False, True):
+                extra = ["-DCONFIG_TINYUSB_VENDOR_COUNT=1", str(ROOT / "main" / "native_rpc.c")] if native else []
+                subprocess.run(compile_args + extra, check=True)
+                for scenario in scenarios:
+                    with self.subTest(scenario=scenario, native=native):
+                        subprocess.run([str(binary), scenario], check=True)
 
 
 if __name__ == "__main__":

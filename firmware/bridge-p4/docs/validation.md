@@ -330,15 +330,14 @@ readback after the write identified ESP32-P4 v3.2 with MAC
 the same SHA-256, `F0720F75A3657AA08737BE7E574A271953D51C788330AE0EDCA40AF410B73699`.
 The readback used a temporary ignored build artifact, which was deleted after
 hash comparison. The bootloader, partition table, and both C5 devices were not
-written. Because the
-full source rebuild did not complete, this flash is evidence of the cached
-image write only, not of a current-source rebuild.
+written. This entry documents the cached image at that point on December 22.
+The December 23 readback below identifies the later application image.
 
-The three enumerated COM ports are the three connected boards: COM7 is the AP
-C5, COM8 is the STA C5, and COM9 is the P4 USB Serial/JTAG interface. The P4
+On December 22, COM7 was the AP C5, COM8 was the STA C5, and COM9 was the
+P4 USB Serial/JTAG interface. The P4
 application CDC endpoint `303A:4001` is an additional logical interface of
-that same P4 board when it enumerates; it is not a fourth board. Current
-pyserial enumeration still showed COM7 `1A86:55D3`, COM8 and COM9
+that same P4 board when it enumerates. The pyserial inventory at the time
+showed COM7 `1A86:55D3`, COM8 and COM9
 `303A:1001`, without that P4 application CDC endpoint. The local P4
 Python suite passed **13/13** and Gateway HIL chain software tests passed
 **79/79**; these do not replace live P4/C5 preflight. The post-flash enumeration
@@ -351,3 +350,129 @@ and read **0 B** over five seconds.
 本轮三条 COM 就是三块已接入的板：COM7/AP C5、COM8/STA C5、COM9/P4 USB Serial/JTAG。`303A:4001` 是同一块 P4 可能额外枚举的应用 CDC 逻辑接口，历史上曾分配为 COM10，不代表第四块板。刷写前 pyserial 枚举到 COM7 `1A86:55D3`、COM8 `303A:1001`、COM9 `303A:1001`，但未枚举该 P4 应用 CDC 接口。COM9 USB 序列号与历史 P4 Serial/JTAG 记录相符，因此没有把 COM9 当作应用 CDC 端口使用。刷写前 COM7/8/9 各被动读取 5 秒均为 0 B，DTR/RTS 保持低；COM7/AP 与 COM8/STA 的 60 秒同步采集也均为 0 B，关联验证因缺少 AP 802.11ax/20 MHz join 记录而停止。刷写后仍未枚举 `303A:4001`；随后 COM9 被动打开 5 秒，DTR/RTS 保持低、未发送数据，读取仍为 0 B。再后一次只读诊断打开 COM9 返回 `PermissionError(13)`；进程/端口信息查询受限，未查明占用者，无法区分隐藏占用与系统/驱动权限限制。该诊断没有发送数据、结束进程或修改驱动。
 
 本轮没有打开 P4 应用 CDC 数据链路、发送 TBLK PING、启动 Gateway/C5 RPC 或获取任何设备租约。前述刷写仅写入 COM9 的 P4 应用区；没有写入 bootloader、分区表或 C5。OTA 上传（会写入 C5 非活动槽）、`--reboot-sta`、目标 GPIO 和目标 SWD 均未执行。该结果只表明当前没有可用的 P4 应用 CDC 入口，不能推断 P4 芯片离线或 C5 无线链路失败。
+
+## 2026-12-22 后续全量源码构建与 HIL 入口复核
+
+此前隔离全量构建在 IDF 激活阶段遇到 WinError 623；之后以同一 IDF `v6.1.1` 和当前工作区源码完成新的隔离全量构建，Ninja 到达 **817/817**。应用镜像为 **274,112 B**，最小应用分区剩余 **83%**；独立 SHA-256 为 `9CC2F6BD0A6FCCB9F34811F2078A5D9A9CF7AD818795444AAAAF63B3952E4980`。离线 `esptool image-info` 退出 0，报告固件版本 `0.0.1-alpha`、构建时间 `2026-12-22 21:19:50` 和芯片修订支持范围 `3.1–3.99`。这证明全量构建完成；早先 Windows DLL relocation/WinError 623 的根因仍未确定，也不把该次错误记成已修复。
+
+当日记录先后提及缓存镜像和重建镜像，缺少后一次刷写的原始日志。次日独立读回确认了应用区内容，见下节。
+
+当时 pyserial 仅枚举到 COM7/AP C5、COM8/STA C5 和 COM9/P4 Serial/JTAG，WLAN 子网的 C5 UDP discovery 也无响应。双 C5 被动采集首次打开 COM7 时遇到 `PermissionError(13)`。随后成功打开 COM7/8 复采 10 秒，`two-c5-20261222T155631.464181Z-ap.log` 和 `two-c5-20261222T155631.464181Z-sta.log` 均为 **0 B**，验证器报告 `missing AP 802.11ax/20 MHz station association`。该次无线链路状态未判定。
+
+## 2026-12-23 P4 源码构建、应用区读回与 HUSB 枚举
+
+**板上应用区已核实，与 12 月 22 日的全量构建产物逐字节一致。** 本次在 COM9 核对 ESP32-P4 v3.2 和 MAC `80:f1:b2:d7:2b:b4`，用 esptool v5.6.0 执行 `read-flash 0x10000 0x42ec0`，读回 **274,112 B** 后通过 RTS 正常硬复位。读回镜像的 SHA-256 为 `9CC2F6BD0A6FCCB9F34811F2078A5D9A9CF7AD818795444AAAAF63B3952E4980`，`image-info` 校验有效。本次未刷写。
+
+同机沙箱内再次出现 WinError 623。沙箱外使用 ESP-IDF v6.1.1 和 `idf.py --no-ccache` 在隔离目录完成 P4 HS 全量构建 **817/817**。新镜像 **274,112 B**，最小应用分区余 **83%**，SHA-256 为 `5BED640E3BCB4568EAD870C5B9F308AB080FA21673E9E0835DC33EBF2340314E`。新镜像与读回镜像相差 **69 字节**，差异位于构建日期、时间、ELF SHA 和校验字段。两份镜像在文件偏移 `0xb258` 处的 USB 设备描述符均声明 `303A:4001`。
+
+**P4 应用 CDC 仍未枚举。** Windows 中历史 `303A:4001`（COM10）记录为 `Present=false`，上次移除时间为 `2026-12-06 20:41:09 +08:00`。其历史路径 `USB(2)#USB(4)` 现接 COM7，COM9 位于 `USB(2)#USB(2)`。[app_main()](../main/main.c) 先启动 HS CDC，再初始化 SPI。现场需核实 P4 完整板型丝印、HUSB 接口与数据线，待应用端口枚举后运行 [Gateway 只读预检](../README.md)。
+
+AP C5 单次复位后，[双 C5 配对采集](../../probe-c5/docs/validation.md)通过 HE20 验证。P4 Python 主机测试 **16/16**，Node 的 `test/hil-chain*.test.ts` 和 `test/p4-*.test.ts` 共 **95/95**。因缺少 P4 应用端口，实机 TBLK PING、经 P4 的 C5 RPC 和 Gateway HIL 仍待执行。
+
+本机原始证据保存在仓库根目录下的 `build/idf-hil-20261223/`，包括 `p4-build.log`、`p4/tetherbench_bridge_p4.bin`、`p4-readback.log`、`p4-app-readback.bin` 和 `usb-ports.json`。
+
+## 2026-12-24 至 25 日　原生 USB DAP 构建与主机验证
+
+12 月 24 日，ESP-IDF v6.1.1 分别构建 CDC 镜像 **274,032 B** 和复合镜像 **286,384 B**。离线检查在复合镜像中读到 `303A:4021`、3 个接口及 HS Bulk 端点 `0x03/0x83`，最大包长 512 B。
+
+pyOCD 0.46.1 通过模拟的 USB 和 SPI 链路访问 P4 工作任务与 C5 DAP 主机模型。7 次 Info 和 18 次命令测试共发出 25 个请求，覆盖 16 种命令，最终收到 CLOSE 确认。主机侧报告协议 2.1.2、能力位 `0x31`、包数量 1、包长 512 B。本机记录见 `build/idf-hil-20261223/native-images.json` 和 `native-full-interop.json`。
+
+12 月 25 日，`python -m unittest discover -s firmware/bridge-p4/tests -v` 通过 **37/37** 项，覆盖 F405 模式的 STA 租约、引脚读回、命令验证、断连和结果未知时停止转发。实体目标仍须单独按[原生 USB 验收步骤](../README.md#native-usb-dap)验证。
+
+## 2026-12-25 P4 与双 C5 实机验收
+
+**Windows 主机经 P4 HUSB 和 SPI 访问 AP C5，再经无线链路访问 STA C5。** 两块 C5 均报告 ESP-IDF v6.1.1，STA 在信道 6 以 HE20 取得 `192.168.4.2`。COM9 为 P4 USB Serial/JTAG。原 Flash 应用的 CDC 为 COM10（`303A:4001`）。用 ESP-IDF v6.1.1 分别构建 CDC 和原生 USB 复合镜像，通过 `esptool --no-stub load-ram` 临时运行。Windows 上游 Hub 确认原应用和复合设备均以 High-Speed 480 Mbit/s 连接。该速率仅指 USB 线路速率。
+
+- **Gateway** 在原应用、复合 RAM 版、CDC RAM 版和恢复后的原应用上各运行 1,000 轮，另运行 20 轮并重启 STA 一次。共通过 4,020 次 PING 和 91 次单独计时的无线 DAP_Info。双路身份校验、租约互斥与续期、保留引脚拒绝、串口重连、TCP 顺序与流水线响应比对均通过。两路 INFO 缓存分段读回和末尾空片校验也通过。STA 重启后用 15.052 秒完成身份复核、新会话、DAP_Info、释放及空闲确认，预算 90 秒。
+- **原生 USB** 仅在复合 RAM 版（`303A:4021`，CDC 为 COM4）验证。接口 2 绑定 WinUSB。pyOCD 0.46.1 经 Bulk OUT `0x03` 和 IN `0x83` 读到 CMSIS-DAP 2.1.2、包数 1、包长 512 B。首次长测达到脚本 210 秒总时限，未完成，原因未确定。等待租约到期并复核空闲后，第二轮用 130.668 秒通过 **6,000/6,000** 次 INFO，短包与补齐至 512 B 各半，成功续租 8 次。绑定期间 CDC TBLK 返回 BUSY，CLOSE 后恢复。
+
+测试结束后已恢复原 Flash 应用，仅提供 CDC。测试前后 `verify-flash` 均确认 `0x10000` 起 274,112 B 与 12 月 23 日读回内容一致。两块 C5 均无活动租约、待启动镜像、切频或 OTA 任务，四组目标引脚均未配置。本轮未写 Flash，未验收复合固件冷启动、实体 F405 调试、外部总线或 USB/IP。保留本机记录时，可从仓库根目录运行 `python build/p4-deep-20261225/evidence.py` 离线复核，详见同目录 `report.md`。
+
+随后两次原生 USB 长测共通过 **12,000 次** INFO。两轮分别用时 121.407 秒、140.918 秒，续租 8 次和 9 次。两轮之间在绑定后 46.001 秒发送 KEEP，收到状态 6。关闭 CDC 并等待 61.015 秒后确认空闲，重新绑定 pyOCD 和关闭会话均通过。首轮历史 210 秒超时原因仍未定位。当时 P4 主机回归通过 38 项。
+
+## 2026-12-25 经 P4 的无线 DAP 延迟与命令覆盖
+
+**优化版在两轮对照中均降低了无线 DAP_Info 的中位延迟。** 仅 P4 的 TBLK 帧改用 `esp_rom_crc32_le`。保留 C5 的原实现和相同的帧格式。用 ESP-IDF v6.1.1 构建复合 RAM 镜像 276,800 B 和 CDC RAM 镜像 264,592 B。复合镜像与原版 276,912 B 的 `sdkconfig` 一致，排除构建路径和 CRC 开关后，732 条编译命令一致。
+
+复合 RAM 版按原版、优化版、优化版、原版依次测试。每轮经 Gateway 测 1,000 次 PING 和 1,000 次 `p4-peer` DAP_Info，原生 USB 另测 2,000 次。后两轮先测原生 USB。下表两列中的数值各按该版本两次运行的顺序排列。
+
+| 指标 | 原版 | 优化版 |
+|---|---:|---:|
+| P4 至 AP 的 PING 中位数，ms | 4.539 / 4.480 | 3.921 / 3.961 |
+| Gateway 无线 INFO 中位数，ms | 22.267 / 22.054 | 20.526 / 20.515 |
+| 原生 USB 无线 INFO 中位数，ms | 19.278 / 18.566 | 17.782 / 17.797 |
+| Gateway 合并吞吐，次/秒 | 42.31 | 46.26 |
+| 原生 USB 合并吞吐，次/秒 | 47.54 | 52.29 |
+| 原生 USB 合并 P50 / P95 / P99，ms | 18.888 / 31.420 / 49.444 | 17.793 / 25.009 / 31.767 |
+
+吞吐按总请求数除以两轮稳态总耗时计算。早期工具的顶层 `elapsedMs` 漏计前段 DAP，表中只使用独立的 `steadyDap.elapsedMs` 和 Bulk 实测耗时。Gateway 旧记录只保留各轮分位数。原生 USB 每版有 4,000 条逐次记录，半数请求补齐至 512 B，P4 会去掉填充。该结果只代表 INFO，不能推算大包有效带宽或 SWD 时钟精度。原版首轮有集中延迟尖峰，优化版第二轮 Gateway 仍出现 65.484 ms 的单次延迟。
+
+### 逐段复核
+
+新工具从连接 CDC 开始计总时长。每 100 次无线 INFO 后经 P4 依次检查 PING 和 STA 状态。三组各 1,000 次，另各运行 1,000 次 PING。共 30 个采样点，信道均为 6，STA 均通过 HE20 检查。单次延迟排除续租和巡检，综合吞吐包含两者，与上表无分段巡检的结果分开比较。
+
+| 镜像 | P50 / P95 / P99，ms | 次/秒 | AP 报告的最弱 RSSI，dBm | STA RSSI，dBm |
+|---|---:|---:|---:|---:|
+| 优化版 CDC RAM | 20.407 / 28.923 / 40.537 | 44.37 | −38 | −40 至 −37 |
+| 恢复后的原 Flash | 21.682 / 30.558 / 37.524 | 41.86 | −38 | −38 至 −36 |
+| 原 Flash，保留逐次记录 | 21.565 / 29.374 / 38.625 | 42.52 | −37 | −38 至 −35 |
+
+CDC RAM 版的 P99 高于上述两次 Flash 测量。两者驻留方式不同，尾延迟变化不能单独归因于 CRC。最后一组用 `steadyDap.samplesMs` 完整复算了每段和全组的分位数。结束后复查两块 C5 均空闲，目标引脚全部未配置。P4 仍运行原 Flash 应用，两次 `verify-flash` 均通过。
+
+### DAP 覆盖范围
+
+- **实机**经 Gateway 核对 31 个请求。`00`、`01`、`03` 成功执行，另 13 种命令因未配置 SWD 返回 `409 probe_8`，4 个非法输入返回 `422 probe_1`。原生 Bulk 收到拒绝时只返回 `ff`，无法单凭该字节确定原因。TCP 顺序和流水线各核对 8 条 INFO，pyOCD 0.46.1 核对身份、协议 2.1.2、能力 `0x31` 及包长。TCP 为 1,024 B，原生 USB 为 512 B。
+- **主机模型**中，25 次请求覆盖 16 种命令及 512 B 输入输出边界。另用真实 pyOCD、P4 工作任务、Arm DAP 核心与模拟的 USB、SPI、租约和 SWD 引脚，按 F405 工具实际顺序通过 42 次请求。首次 DP 读取前用一条 136 周期 SWJ 序列完成切换，比原先少三次往返。模型验证了身份、向量、Disconnect 和 CLOSE。控制器会从记录的逐条响应重建并核对成功报告。实体 F405 的 SWD 波形、读写速度与复位行为仍待验证。
+- **回归**中，P4 主机测试 43 项、`npm run check` 676 项、单独启用的本地集成 5 项通过。重启确认和恢复 DAP 的错误回包已通过模拟测试验证停发。本次未再次重启 STA。运行 `python -B build/p4-wireless-20261225/evidence.py` 可在保留本机证据时离线复核。原始数据和 gstack 收据只保存在本地构建目录。
+
+### 无线信道与恢复策略
+
+**当前保持信道 6。** 这是本次实测条件，工具以首次 PING 的实际信道为准。每段只在请求完成后采样。遇到信道漂移、STA 失去 HE20 或 IPv4、租约和引脚状态异常时，本轮停止采样。原生 USB 绑定期间 CDC TBLK 互斥，只能在绑定前和关闭后比对。窗口之间的短时干扰无法由这些快照排除。
+
+比较同一固件、相同请求和巡检周期的连续窗口。若 PING 和无线 INFO 的尾延迟同时上升，优先复核主机负载、CDC 和 SPI。若 PING 稳定而 INFO 持续变慢，再核对 STA 信号和关联状态。AP 报告所有已关联 STA 中的最弱信号。单个峰值或单侧 RSSI 不足以决定切频。
+
+**AP/STA 自动协商仍待实现和实测。** 当前 Gateway 自动协商只支持双 STA，SoftAP 无法扫描候选信道。待两端能提供真实测量后，按[现有协议](../../probe-c5/docs/protocol.md#wi-fi-和协商切频)在调试、引脚与 OTA 均空闲时评估。每端至少 5 个样本，样本年龄最多 30 秒，最差端评分至少提高 10 分，成功后驻留至少 30 秒。双方使用同一事务，5 秒内提交，延迟 500–3,000 ms 切换。15 秒内未确认则由设备启动回退。恢复要复核 PING、两端实际信道、STA HE20 和 IPv4、`bandStage=0`、CONFIG 和 OTA。结果未知时停止 RPC，等待租约到期再只读预检，禁止重放。
+
+## 2026-12-25 P4 分段计时与最终恢复
+
+**5 批实机长测共完成 25,000 次无线 DAP INFO。** 电脑经 P4 HUSB、SPI、AP C5、Wi-Fi 访问 STA C5。三批 Gateway 另各测 1,000 次 PING，保存的是汇总值。每批另计的 22 次无线 INFO 和长测窗口结束时的巡检 PING 均独立统计。两块 C5 运行原有固件，均在信道 6，STA 为 HE20。下表的百分位数从逐次往返时延复算，速率使用整段采样时间，含期间的巡检或续租。各批次依次执行，负载和巡检方式有差异。
+
+| P4 镜像及入口 | INFO 次数 | P50 / P95 / P99（ms） | 整段耗时（s） | 次/秒 |
+| --- | ---: | ---: | ---: | ---: |
+| 原 Flash，Gateway | 6,000 | 21.673 / 28.462 / 37.174 | 141.775 | 42.32 |
+| 复合 RAM，Gateway | 6,000 | 20.695 / 28.377 / 36.269 | 135.943 | 44.14 |
+| 复合 RAM，原生 USB，带计时 | 6,000 | 17.956 / 25.119 / 32.265 | 115.471 | 51.96 |
+| 复合 RAM，原生 USB | 6,000 | 18.116 / 27.057 / 33.024 | 117.589 | 51.03 |
+| 纯 CDC RAM，Gateway | 1,000 | 21.201 / 30.260 / 39.534 | 23.215 | 43.08 |
+
+**在带计时的原生 USB 轮次中，等待 AP 准备响应的时间波动最大。** 临时计时镜像每 100 条汇总一次。P4 在 PEER_WRITE、READ、CANCEL 三阶段平均分别用时 12.967、3.069、2.847 ms。PEER_WRITE 已包含等待 AP READY 的 10.780 ms。扣除这部分后，三阶段合计的窗口均值为 8.090–8.118 ms。主机与 P4 的 60 个窗口内，最慢请求序号全部一致。主机窗口均值与 READY 等待均值的相关系数为 0.99986。该轮第 5,570 条最慢，耗时 57.805 ms，其中 49.387 ms 用于等待 READY。该等待包含 AP 处理、无线往返、STA 处理和调度，无法单独判断空口干扰。主机 readMs 同样包含等待回复的时间。
+
+五轮长测的最高时延出现在 Gateway 使用复合 RAM 镜像时，第 920 条耗时 70.841 ms。该轮没有 P4 分段记录，无法确定这次峰值发生在哪一段。
+
+- Gateway 的 130 个检查窗口均为信道 6。AP 报告 −38 至 −37 dBm，STA 报告 −39 至 −34 dBm。原生 USB 绑定期间 CDC TBLK 返回 BUSY，信道只在绑定前和关闭后核对。两批各续租 7 次，均低于历史 210 秒预算。历史失败日志仅能确认累计耗时触及断言，当时缺少逐次记录，原因仍未确定。
+- 三批 Gateway 均核对了 DAP 命令、TCP 顺序与流水线回包、pyOCD 0.46.1、租约和串口重连。原生 Bulk 另核对 49 次请求，执行 3 种命令。未映射引脚的 13 种命令和 5 个非法输入均返回单字节 `ff`，这 18 次拒绝后紧接的 INFO 均正常。完整 16 种命令仅在 25 次边界模型和 42 次顺序模型上核对。ResetTarget 报告未执行。实体 F405、SWD 波形和速度仍未验证。
+- P4 从请求入队起计算 6,000 ms 预算。SPI 发送新请求时丢弃同一拍读到的旧响应，仅接受随后轮询读到的匹配响应。主机模型验证了旧序号复用、计时回绕、5,999 ms 成功、6,000 ms 超时及迟到响应停发。P4 主机测试 46 项通过。
+
+ESP-IDF v6.1.1 编译并临时加载了复合、计时和纯 CDC 三个 P4 RAM 镜像。测试前后均校验 0x10000 起的 274,112 字节，摘要与原应用一致。硬复位后 P4 恢复 COM10，复合接口消失。经 P4 复查两端均无租约、待切频或 OTA 操作，四组目标引脚均未配置。本机保留证据时，从仓库根目录运行 `python -B build/p4-timing-20261225/evidence.py` 可离线复核。C5 编译和主机测试范围见 [C5 验收记录](../../probe-c5/docs/validation.md)。
+
+## 2026-12-25 原 Flash 应用复测与新版构建
+
+电脑通过 COM10（HUSB CDC `303A:4001`）、P4 SPI 和 AP C5 访问无线 STA。只读预检通过后运行 `hil-chain.ts`，使用 `--cycles 100 --dap-samples 1000` 并指定 pyOCD 解释器。两次独立会话各完成 100 次 PING 和 1,000 次无线 DAP_Info。每轮 10 个窗口的进度与最终报告一致，信道均为 6，STA 保持 HE20。下表仅统计稳态 INFO，整段耗时包含窗口巡检。
+
+| 轮次 | P50 / P95 / P99（ms） | 最大值（ms） | 整段耗时（s） | 次/秒 |
+|---|---:|---:|---:|---:|
+| 第一轮 | 22.543 / 31.637 / 40.609 | 60.248 | 24.602 | 40.647 |
+| 第二轮 | 24.805 / 37.327 / 50.049 | 89.234 | 27.603 | 36.228 |
+
+两轮之间另一次运行在 700 次进度后中断，缺少最终报告，未计入通过数。等待租约到期并重新只读预检后才启动第二轮。每轮均核对了 3 种无需引脚的命令、13 种需要引脚的命令被拒绝、4 个非法请求被拒绝，TCP 顺序和流水线各 8 次逐字节匹配。pyOCD 报告协议 2.1.2、包长 1,024 B。重连后两端无租约、待切频或 OTA，目标引脚配置为空。两轮的尾延迟有波动，不能用这组数据推断新版提速。
+
+P4 在 CDC 断开或 6,000 ms 预算到期时可能已预留 READY，但尚未发起 SPI 传输。此时 C5 保持 IRQ 高电平，重连后不会再出现上升沿。主机模型复现了等待超时。修复后，仅当预留仍有效且 IRQ 保持高电平时归还信号。已经传输或 IRQ 已拉低时不得重复消费。
+
+ESP-IDF v6.1.1 增量编译及链接通过。以下两个应用均未烧录，实机仍运行 274,112 B 的原应用。
+
+| 应用 | 字节 | SHA-256 |
+|---|---:|---|
+| HS CDC | 273,872 | `81a452cec6914194c57dbec9bab4d16199ea9ec0958e168aa3e0ab8d91b068db` |
+| HS CDC 与原生 DAP | 286,256 | `05996d1155ab2b23ff77639ce98ca6a529705486d7adb98b677b3a222e3f3f69` |
+
+12 月 26 日，主机模型复现了最后一次 DP 电源轮询收到迟到 ACK 后误报次数耗尽的问题。修复后，第 20 次轮询在 15 秒内收到 ACK 才允许继续。到期时记录 `powerTimeoutMs`，离线复核同时检查传输耗时和实际等待时间。已确认失败且 Disconnect 成功时可释放租约，报告与记录矛盾时停止发送。P4 隔离主机回归 **48/48** 通过，其中原生 DAP **30/30**。证据保存在 `build/p4-timing-20261225/functional-qa/`。未在实体目标上验证这项时序或新版 READY 恢复。

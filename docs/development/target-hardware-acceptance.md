@@ -1,6 +1,6 @@
 # 目标板人工接入与验收
 
-更新：2026-12-22。状态：**现有 F405 接线已通过真实 SWD/DAP、23760 B Flash 比对、CPU 停机/单步、硬件断点、DWT 观察点、可恢复 SRAM 写读及 1000 次实际目标内存读取；其他板卡仍需单独确认。2026-12-22 的三 ESP 被动复核未取得无线关联日志，且没有 P4 应用 CDC 端口，因此没有新的应用链路 HIL 结果**。实测范围及原始证据见 [C5 验收记录](../../firmware/probe-c5/docs/validation.md#2026-12-13-f405-swd-dap-补充实测与恢复核验)。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)，不能把 INFO 或主机模型当作目标调试通过。
+更新于 2026-12-25。**经 P4 的双 C5 通信已通过，本轮未调试实体目标。** 此前的 F405 接线曾通过真实 SWD/DAP、23,760 B Flash 比对、CPU 停机与单步、硬件断点、DWT 观察点、可恢复 SRAM 写读及 1,000 次实际目标内存读取。其他板卡需单独确认。实测范围见 [C5 验收记录](../../firmware/probe-c5/docs/validation.md#2026-12-13-f405-swd-dap-补充实测与恢复核验)。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)。
 
 ## 先确认人工条件
 
@@ -24,9 +24,25 @@ node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <
 
 如果预检失败，先检查本次错误记录。仅在请求已完整结束且结果明确时，再核实拥有者/更新状态；超时、网络失败、无法解析响应或报告结果未知时，不继续发 RPC，按下述停止要求处理。不为了让预检通过而清除配置、终止别人的租约或 ABORT 未知更新。TARGET OTA 的持久锁不由此入口完整核实；后续 PINS 仍由固件作最终资源校验，拒绝时停止并按对应更新记录恢复。
 
-2026-12-22 三 ESP 被动复核枚举到 COM7/AP C5、COM8/STA C5 和 COM9/P4 USB Serial/JTAG；这三条 COM 就是三块已接入的板。`303A:4001` 是同一块 P4 可能额外枚举的应用 CDC 逻辑接口，历史上曾分配为 COM10，不代表第四块板；本轮未枚举该接口。刷写前三个串口各被动读取 5 秒均为 0 B；COM7/AP 与 COM8/STA 同步采集 60 秒也各为 0 B，日志保存在 C5 忽略目录。随后仅写入 P4 应用区并完成校验/正常硬复位，C5 未写入（[刷写记录](../../firmware/bridge-p4/docs/validation.md)）；刷后仍没有 `303A:4001`，COM9 被动读取 5 秒仍为 0 B（DTR/RTS 低、未发送数据）。验证器因缺少 AP 的 802.11ax/20 MHz 关联记录而停止。该采集**未证明无线链路通过或失败**；由于 P4 应用端口未枚举，本轮没有运行 P4 PING、C5 TLS RPC、Gateway 路由、DAP 或目标操作。
+12 月 23 日复位 AP 后，双端日志确认 HE20 重连与 DHCP。12 月 25 日，Windows 枚举到 COM7/AP、COM8/STA、COM9/P4 Serial/JTAG 和同一块 P4 的 HUSB 应用 CDC（COM10）。复验前运行 `python -m serial.tools.list_ports -v`，按[实机记录](../../firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)核对端口和角色。原 Flash 应用使用 `303A:4001`。`303A:4021` 仅在临时复合 RAM 固件运行时出现。
 
-预检通过后，可另行运行原有 HIL（去掉 `--preflight-only`），验收租约、DAP INFO、同步/异步 INFO 字节比对、保留引脚拒绝和断开重连；这是主动测试，仍不证明目标 SWD。原有 HIL 不用于已经配置目标引脚或有其他拥有者的设备。
+双路预检通过后，去掉 `--preflight-only` 运行主动 HIL，核验租约、DAP INFO、同步与异步 INFO 字节比对、保留引脚拒绝和断开重连。重连后复核身份、租约、OTA、切频和 CONFIG。设备已有其他拥有者或目标引脚已配置时停止。
+
+单板在已核实的 TLS 路径上使用 `python firmware/probe-c5/tools/hil.py --host <设备地址> --credentials <凭据文件> --preflight-only`，只读取 INFO、CONFIG 和 OTA_STATUS。去掉 `--preflight-only` 会额外申请、续期并释放 30 秒设备租约，检查 DAP INFO、无效 DAP、保留引脚和拒绝重启。RPC 结果未知时只关闭本地连接，等待租约到期后核查设备状态。
+
+## P4/C5 应用链路 HIL 验收门
+
+应用区读回确认了板上镜像内容。按下表逐阶段核对实机行为。缺少前置条件时记录阻塞点和已完成的检查。
+
+| 阶段 | 通过条件 | 当前证据与状态 |
+|---|---|---|
+| 板卡与端口身份 | 核对 AP C5、STA C5、P4 Serial/JTAG 与 P4 应用 CDC 的 VID/PID、序列号和角色。 | 已核实 COM7/AP C5、COM8/STA C5、COM9/P4 Serial/JTAG 与 COM10/P4 应用 CDC `303A:4001`。P4 完整板型丝印仍需现场核实。 |
+| C5 AP/STA 无线链路 | 同时取得 AP 与 STA 原始串口日志，核对 STA MAC、DHCP 地址、HE20/20 MHz 和就绪后的连接记录。 | **2026-12-23 通过**。AP 8,989 B，STA 5,357 B，信道 6、20 MHz、HE20、STA `192.168.4.2`，就绪后至采集结束未记录断连。 |
+| P4 到 AP C5 | 通过 P4 应用 CDC 发送 TBLK PING，确认 SPI link ready，并读取 AP INFO。 | **通过**。经 HUSB 和 SPI 收到 PING 响应并读回 AP INFO。 |
+| Gateway 只读预检 | 核验两块 C5 的身份、角色、STA HE20、无租约/待启动 OTA/切频，并确认四条目标引脚配置为空。 | **通过**。`hil-chain.ts --preflight-only` 在实机上核对两路快照，恢复原应用后再次确认空闲。 |
+| 租约与 DAP INFO | 完成租约获取、续期和释放，比对同步与分片 INFO 字节，验证保留引脚拒绝且 CONFIG 保持为空。 | **通过**。已验证租约互斥、续期和释放，保留引脚请求被拒绝。两路 INFO 缓存分段读回通过，TCP 顺序与流水线响应逐字节一致。 |
+| 稳定性与重连 | 有界周期内重复 PING/DAP INFO；断连重连后重新核验身份、租约、OTA 与空 CONFIG。 | **通过有界测试**。恢复原 Flash 应用后，两轮各 1,000 次无线 DAP_Info、100 次 PING 和串口重连通过。另一次 STA 重启恢复用时 15.052 秒，预算 90 秒。 |
+| 目标 SWD | 另行确认目标型号、接线、电压及允许的停机条件，再核对 DP/目标身份；RAM 或 Flash 写入另设备份和恢复方案。 | 不属于本轮 P4/C5 应用链路证据。F405 有既往分项实测记录；其他目标必须单独验收，**不得从 DAP INFO 推断通过**。 |
 
 ## Wi-Fi 直连短测
 
@@ -74,7 +90,7 @@ node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <
 
 调试期间保持控制台的会话续约有效并确认续约成功；不用控制台时，由当前拥有者每二十秒显式调用 `POST /api/v1/c5/{id}/session/{sessionId}/renew`，携带 `X-TetherBench-Transport: p4-peer`，无请求体。本地会话为六十秒，后台设备维护或持续 DAP 命令不会延长它；不要关闭页面后假定拥有权仍在。续约失败时停止后续目标操作，按下述断链流程确认状态和释放结果。
 
-首次仅配置 SWD 两线、1 MHz，不带 NRST。API 为 `PUT /api/v1/c5/{id}/pins`，JSON 为 `{ "sessionId": "<当前会话>", "transport": "p4-peer", "protocol": 1, "pins": [8, 9], "hz": 1000000 }`。成功后重新 GET 设备状态，确认 CONFIG 与请求一致、其他协议仍空；如超时或断连，先读回状态，不重发原配置。路径和会话不要照抄历史记录。
+首次仅配置 SWD 两线、1 MHz，不带 NRST。API 为 `PUT /api/v1/c5/{id}/pins`，JSON 为 `{ "sessionId": "<当前会话>", "transport": "p4-peer", "protocol": 1, "pins": [9, 8], "hz": 1000000 }`，顺序是 `[SWCLK, SWDIO]`。成功且响应完整时再 GET 设备状态，确认 CONFIG 与请求一致、其他协议仍空；若超时、断连或响应无法解析，结果未知时立即停止所有设备 RPC，只关闭本地资源，等租约到期后人工检查，不查询、不重发原配置。路径和会话不要照抄历史记录。
 
 | 阶段 | 执行内容 | 可接受的证据与停止条件 |
 |---|---|---|

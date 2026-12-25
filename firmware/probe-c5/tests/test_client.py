@@ -66,6 +66,42 @@ def target_manifest():
     return bytes(manifest)
 
 class ClientTests(unittest.TestCase):
+    def test_release_does_not_reconnect_after_unknown_rpc(self):
+        client = Client.__new__(Client)
+        client.lease = 123
+        client.connection = None
+        client.rpc = Mock()
+
+        client.release()
+        client.connection = Mock(sock=None)
+        with self.assertRaises(ConnectionError):
+            client.release()
+
+        client.rpc.assert_not_called()
+        self.assertEqual(client.lease, 123)
+
+    def test_lease_state_requires_a_complete_matching_reply(self):
+        client = Client.__new__(Client)
+        client.connection = Mock()
+        client.lease = 0
+        for reply in (b"", struct.pack("<QI", 0, 30000), struct.pack("<QI", 123, 5000)):
+            client.rpc = Mock(return_value=reply)
+            with self.subTest(reply=reply), self.assertRaises(ValueError):
+                client.acquire()
+            self.assertEqual(client.lease, 0)
+        client.lease = 123
+        for operation in (client.renew, client.release):
+            client.connection = Mock()
+            client.rpc = Mock(return_value=b"unexpected")
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                operation()
+            self.assertEqual(client.lease, 123)
+            self.assertIsNone(client.connection)
+            client.release()
+            with self.assertRaises(ConnectionError):
+                client.renew()
+            client.rpc.assert_called_once()
+
     def read_info(self, info):
         client = Client.__new__(Client)
         client.rpc = Mock(return_value=json.dumps(info).encode())
@@ -189,6 +225,7 @@ class ClientTests(unittest.TestCase):
         after.update(version="2.0.0", idf="v7.2-custom", pendingBoot=False)
         client = Client.__new__(Client)
         client.lease = 0
+        client.connection = Mock()
         client.rpc = Mock(side_effect=[json.dumps(before).encode(), struct.pack("<QI", 7, 30000),
                                       b"", b"", json.dumps(after).encode()])
         client.close = Mock()
@@ -220,6 +257,8 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(RpcError) as result:
             decode_response(bad, INFO, 42, 0)
         self.assertEqual(result.exception.status, 4)
+        with self.assertRaises(ValueError):
+            decode_response(HEADER.pack(b"TBC5", 1, INFO, 0x80ff, 42, 0, 0), INFO, 42, 0)
 
     def test_authentication_precedes_credentials(self):
         with tempfile.TemporaryDirectory() as folder:

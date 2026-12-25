@@ -12,28 +12,27 @@
 
 ## 前后端续检与修复验收
 
-本节记录当前工作区的续检结果；软件与文档检查于 2026-12-22 复验。硬件记录保留各自的实际检查日期与范围。
+2026-12-26 复验了三种 Gateway、CLI 和隔离检出的固件主机测试。12 月 25 日的实机结果来自当时板上的固件。最新构建尚未部署。
 
 | 检查 | 结果 | 范围与限制 |
 |---|---|---|
-| Node 全套 | 2026-12-22 在当前工作区以 Node **24.24.0**、npm **12.2.3** 运行 `npm run check`：**658/658**；设置 `TETHERBENCH_INTEGRATION=1` 后运行 `npm run test:integration`：**5/5** | `npm run check` 包含类型检查、Web 构建、单元、契约、差分和稳定性测试；端到端集成单独启用；未重跑 Node 26 |
+| Node 全套 | 2026-12-26 使用 Node **24.24.0**、npm **12.2.3** 运行 `npm run check`，**679/679** 通过，无跳过。另启用端到端集成，**5/5** 通过 | 类型检查、Web 构建、单元、契约、差分和稳定性测试通过。日志见 `build/p4-timing-20261225/functional-qa/` |
 | 控制台刷新竞态 | 当前新增回归 **7/7**，已纳入 Node 全套 | Gateway 切换后，延迟的模拟器健康、P4 状态和端口请求不得覆盖新 Gateway；此前会话和探针刷新回归仍保留 |
-| CLI 与模拟器 | CLI **42/42**、模拟器 **9/9**；CLI selftest 对 Node、Go、Rust 均 **31/31**（2026-12-22） | CLI 使用 UUID 隔离本次设备；仅在成功取得匹配会话后注销，删除后用只读设备列表检查，避免误删已有设备或竞争客户端会话 |
-| Go Gateway | 2026-12-22，Go **1.27.5** / Windows amd64：单测、race、vet、gofmt、构建通过；conformance **50/50**、differential **21/21** | 新构建二进制的本机黑盒结果；远端 Linux CI 未运行 |
-| Rust Gateway | 2026-12-22，Rust **1.100.1** / Windows amd64：离线单测 **20/20**、fmt、clippy（`-D warnings`）、release build 通过；conformance **50/50**、differential **21/21** | 新构建二进制的本机黑盒结果；契约裁决见 ADR 0010；远端 CI 未运行 |
+| CLI 与模拟器 | 2026-12-26，CLI **43/43**，CLI selftest 对 Node、Go、Rust 均 **31/31**。模拟器 12 月 22 日通过 **9/9** | 首次申请会话失败后不再申请第二次。无法确认所有权时保留设备注册，避免删除他人会话。三次正常自检结束后，设备数和会话数都为 0 |
+| Go Gateway | 2026-12-22，Go **1.27.5** / Windows amd64：单测、race、vet、gofmt、构建通过。12 月 26 日复用该构建复验 conformance **50/50**、differential **21/21** | 远端 Linux CI 待验证 |
+| Rust Gateway | 2026-12-22，Rust **1.100.1** / Windows amd64：离线单测 **20/20**、fmt、clippy（`-D warnings`）、release build 通过。12 月 26 日复用该构建复验 conformance **50/50**、differential **21/21** | 契约裁决见 ADR 0010。远端 CI 待验证 |
 | Gateway 响应安全头 | 2026-12-21，Node、Go、Rust 的一致性测试检查 API 成功、404 和静态响应的五项安全头；差分检查比较 `no-store` 与 CORP；Rust 套接字测试还检查普通、静态及 421 响应各只有一份头 | 仅对进入应用处理器的响应要求这五项头；解析器分派前生成的帧错误由帧规则约束，不继承应用层头要求 |
-| 集成闭环 | Node **2026-12-22** **5/5**；Go **2026-12-21** **5/5**；Rust 最近于 **2026-12-17** 实测 **5/5** | 本轮 Node 集成端口已释放；Go/Rust 集成结果是各自历史实测 |
+| 集成闭环 | Node **2026-12-26** **5/5**，Go **2026-12-21** **5/5**，Rust **2026-12-17** **5/5** | Node 使用本机端口 `18693`。Go/Rust 为此前实测 |
 | 浏览器 | 2026-12-16 Codex 内置浏览器复验：**1280×900** 桌面代表页面、**390×844** 移动五个主导航、模拟器注册/获取会话/中文回显/释放、跳过导航的可见键盘焦点均通过；测量页面无横向溢出 | 空 C5 配置、本机回环服务；P4 仅验证未连接、链路未验证及连接按钮禁用。未连接实体 P4/C5，未验收真实文件上传；临时视口已恢复 |
-| C5 双机硬件复核 | 2026-12-22，COM7/AP 与 COM8/STA 被动同步采集 60 秒；AP 与 STA 日志各 **0 B**，缺少 AP 802.11ax/20 MHz 关联行，结果未判定 | 该次结果不证明无线链路失败或通过。2026-12-17 的历史配对采集曾通过 HE20、信道 6/20 MHz、STA `192.168.4.2`，仅证明当时 AP/STA Wi-Fi 链路；TLS INFO/RPC、Gateway 会话和 DAP/目标操作仍未验收 |
-| Gateway/C5 应用链路续验 | 2026-12-22 阻塞在 P4 CDC 前置：三条已枚举 COM 就是三块板（COM7/AP C5、COM8/STA C5、COM9/P4 Serial/JTAG）；刷写后仍没有同一 P4 可能额外枚举的 `303A:4001` 应用端点；刷前后三端口的被动串口采集均为 **0 B** | `303A:4001` 不代表第四块板，只是 P4 业务 CDC 逻辑接口。之后只读打开 COM9 返回 `PermissionError(13)`，占用者未查明；未发送数据或改驱动。未发送 P4 PING、C5 TLS RPC 或 Gateway 路由请求；未变更 Wi-Fi、租约或 GPIO。更早 P4/C5 结果仅作历史证据 |
-| ESP-IDF 6.1.1 本机复验 | 2026-12-22：IDF `v6.1.1`、Python **3.14.11**；P4 正式 `tools/build.ps1` 退出 **0**（Ninja 增量检查，应用为 **274,112 B**）；C5 构建到达默认 profile 门禁；随后隔离目录 P4 全量构建尝试在 IDF 激活阶段以 WinError 623 退出 | P4 全量构建未进入 CMake，未重编源码；C5 在 `board_profile.h:42` 按设计拒绝不完整静态 profile，退出 **1**，未生成本轮 C5 镜像。GCC 文件存在但 Windows 无法启动；没有定位 DLL 根因，未改工具链 |
-| P4 应用区重刷与读回 | 2026-12-22：COM9 确认为 ESP32-P4 v3.2；仅写入应用区 `0x10000` 的缓存镜像 **274,112 B**；写入校验和之后独立完整读回均与 SHA-256 `F0720F75A3657AA08737BE7E574A271953D51C788330AE0EDCA40AF410B73699` 匹配，读回后正常硬复位 | 未写 bootloader、分区表或 C5；缓存镜像不证明当前源码全量重建；读回复位后连续枚举仍无 `303A:4001`，COM9 被动日志 0 B，P4/C5 实机 HIL 仍未验收 |
-| P4 无 HIL 验证 | 2026-12-22 当前 P4 IDF 增量构建通过；应用镜像 **274,112 B**、分区剩余 **83%**。随后只写 COM9 P4 应用区并通过哈希校验；本轮未重新编译源文件 | P4 应用 CDC 当日仍未枚举，实机 USB、SPI 与 P4/C5 链路仍未验收，详见 [P4 validation](../firmware/bridge-p4/docs/validation.md) |
-| P4/C5 HIL 主机回归 | 2026-12-22：Gateway HIL 链路测试 **79/79**；C5 `test_core.py` 退出 0（含 **52** 项 Python 回归）；P4 Python 单测 **13/13** | 使用 mock、内存串流或主机替身；不替代当前三设备链路验收。C5 ESP-IDF 当前源构建到 profile 编译门禁后按设计拒绝 |
+| C5 双机硬件复核 | 2026-12-23 先用 COM8 监听 STA 65 秒，再经 COM7 复位 AP 一次并采集 60 秒。AP **8,989 B**、STA **5,357 B**，关联和 DHCP 通过，信道 6、HE20、20 MHz、STA `192.168.4.2` | 就绪后至采集结束未记录断连。此前两端各 **0 B** 的纯被动采集记为 `inconclusive`。详见 [C5 验收记录](../firmware/probe-c5/docs/validation.md) |
+| Gateway/C5 应用链路 | 2026-12-25，P4 的 HUSB 应用 CDC 已枚举。SPI PING、双路预检、租约、无线 DAP_Info 和 STA 重启恢复均通过 | [P4 实机记录](../firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)区分原 Flash 应用和临时 RAM 镜像。WinUSB 及原生 DAP_Info 仅在复合 RAM 版验证，本轮未操作目标引脚 |
+| ESP-IDF 6.1.1 本机复验 | 2026-12-25，P4 默认 CDC 和原生 DAP 两种应用均完成增量构建，分别为 **273,872 B** 和 **286,256 B**。C5 的 AP 和 STA 配置各通过四个组件的编译 | C5 的完整构建仍因 `board_profile.h:42` 缺少静态引脚配置而停止。板上 P4 应用仍为下行所列的读回版本 |
+| P4 应用区读回 | COM9 识别 ESP32-P4 v3.2。从 `0x10000` 读回 **274,112 B**，SHA-256 `9CC2F6BD0A6FCCB9F34811F2078A5D9A9CF7AD818795444AAAAF63B3952E4980`，与 12 月 22 日全量构建逐字节一致 | 正常 RTS 复位。本次未刷写。12 月 23 日新构建仅在元数据与校验区域有 69 字节差异。详见 [P4 验收记录](../firmware/bridge-p4/docs/validation.md) |
+| P4/C5 HIL 主机回归 | 2026-12-26，隔离导出的提交内容通过 C5 C 自检、Python **90/90**、P4 **48/48** 和安装版 pyOCD **7/7** | 覆盖 READY 取消后重连、超时停发、DP 最后一次轮询、扫描及 DHCP 期限。12 月 25 日工作区的 C5 **99/99** 含另外 9 项直连模型 |
 | 最低 Node 版本 | `engines.node >=24.24.0`，README、环境说明和 CI 主 Node 作业已同步 | 旧 24.15.0 拒绝合法 Content-Length 外层 HTAB；[实测记录](upstream/2026-12-14-node-http-ows.md) 保留版本对照，不修改全局运行时 |
-| 文档与仓库检查 | 2026-12-22 `docs-check.mjs` 通过：**75** 个 Markdown 文件、**269** 个相对链接；当前工作区 `git diff --check` 通过 | `VERSION` 仍为唯一版本来源；本轮未重跑安全扫描脚本 |
+| 文档与仓库检查 | 2026-12-26，`docs-check.mjs` 核对 **76** 个 Markdown 文件和 **285** 个相对链接。工作区、暂存区空白检查与仓库安全扫描通过 | 版本仍由 `VERSION` 定义。远端 CI 另行核验 |
 
-Gateway 的契约、共享向量、一致性和差分用例已同步，裁决见 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。Gateway 与前后端软件续检只使用本地回环服务；2026-12-22 P4 IDF 增量构建完成，随后仅刷写 P4 应用区，C5 当前源码按不完整静态板级 profile 门禁拒绝且未烧录。稍后的 P4 全量构建尝试再次遇到 WinError 623，停在 IDF 激活，根因未确定；C5 无线被动日志未判定，P4 应用 CDC 未枚举。模拟器与主机替身不证明真实探针链路可用，详见上表和两份固件验收记录。Node、Go 和 Rust 的临时 Gateway 与相关测试进程均已结束，已检查端口无监听。远端 CI 配置已更新，尚未在 GitHub Actions 执行。
+Gateway 的契约、共享向量、一致性和差分用例已同步，裁决见 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。12 月 23 日的本机原始证据保存在 `build/idf-hil-20261223/`。`wireless-result.json` 记录双 C5 配对结果，`p4-readback.log` 与 `p4-app-readback.bin` 记录 P4 应用区读回，`usb-ports.json` 记录 USB 接口状态。远端 CI 仍待 GitHub Actions 验证。
 
 2026-12-15 续检补充：Node 24/26 全套检查各 **631/631**；Go/Rust 专项、契约和差分检查已按表中日期重新运行。Gateway 集成与浏览器结果沿用表内较早验收记录；本次未重跑集成场景或浏览器验收。文档链接检查与工作区空白检查已在本次执行。CL+TE 及其与未知 `Expect`、不支持 `Content-Encoding` 的校验优先级已补充到契约、向量、原始套接字回归和 [ADR 0010](adr/0010-conformance-and-differential-testing.md)。控制台无线扫描解码拒绝非字符串、非法十六进制和奇数长度输入，生成 JavaScript 为 **98,295 B**，预算为 **98,304 B**；CLI 对非法 UTF-8 响应和轮询中的畸形超限响应保留数据错误退出码。
 
@@ -218,7 +217,7 @@ node apps/cli/tetherbench.ts selftest --url ... # 任意实现的 31 步冒烟
 ## 2026-12-02 至 2026-12-03 阻塞记录
 
 以下保留当时的工具链和数据面结论。后续实现见当前 `contracts/` 与固件项目文档。
-2026-12-14 初始盘点只检查 PATH，因而漏掉了已存在于 `build/toolchains/go` 的 Go 1.27.5；此项已完成本机验证，详见上方复核表。PATH 未提供 `idf.py` 也不代表 SDK 未安装：2026-12-17 本机 ESP-IDF 6.1.1 的 P4 历史构建已通过；2026-12-22 P4 增量构建通过，C5 当前源码按完整静态板级 profile 门禁停止；稍后的 P4 全量构建因 WinError 623 未进入 CMake。该历史阻塞记录形成时未烧录；本次后续仅刷写 P4 应用区，C5 仍未烧录。真实硬件状态见上方复核表和带日期的验收记录。
+2026-12-14 初始盘点只检查 PATH，因而漏掉了已存在于 `build/toolchains/go` 的 Go 1.27.5；此项已完成本机验证，详见上方复核表。PATH 未提供 `idf.py` 也不代表 SDK 未安装：2026-12-17 本机 ESP-IDF 6.1.1 的 P4 历史构建已通过；2026-12-22 P4 增量构建通过，C5 当前源码按完整静态板级 profile 门禁停止；随后一次 P4 全量构建曾因 WinError 623 未进入 CMake，再之后的独立隔离全量构建已完成 817/817（详见上方当前状态）。先前仅刷入 P4 应用区旧缓存镜像，C5 仍未烧录。真实硬件状态见上方复核表和带日期的验收记录。
 
 - 无 ESP-IDF：Probe C5 固件仅能宿主语法检查，`idf.py build` 未验证。
 - 无 OpenOCD/pyOCD/probe-rs 及 STM32/C5 硬件：ADR 0001 调试后端**生态集成成本的桌面研究已于 2026-12-03 完成**（结论：probe-rs 给 Rust 一条 Go 无等价物的原生路径，强化而非推翻 Rust 倾向；关键事实经 `gh api` 复核，见 [`upstream/research.md`](upstream/research.md)）。**但硬件互操作验证仍阻塞**——probe-rs "支持 ESP32-C5" 目前仅是上游 target 文件在树，未经任何硬件验证，故语言最终选型据此保留。中间步骤：CMSIS-DAP TCP 帧协议层可先以软件对软件方式验证（无需硬件），数据面本身待 ADR 0002。

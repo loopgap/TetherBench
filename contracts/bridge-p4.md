@@ -4,8 +4,10 @@ Status: version 1 frame format implemented in `firmware/bridge-p4`; the recorded
 COM10 PING/error smoke test passes on the identified ESP32-P4 setup. The bridge
 firmware is HS-only: P4 High-Speed USB carries DAP RPC and protocol data. P4
 full-speed USB is reserved for flashing and board-level debugging and is not a
-business transport. Native CMSIS-DAP v2 USB bulk interoperability remains
-unverified. On 2026-11-29 Windows Hub IOCTL
+business transport. On 2026-12-25 the composite RAM image served native
+CMSIS-DAP v2 DAP_Info over WinUSB and pyOCD 0.46.1. The resident Flash
+image is CDC-only. Native USB debugging of a physical SWD target is still
+open. On 2026-11-29 Windows Hub IOCTL
 confirmed COM10 negotiated High-Speed (480 Mbit/s); the real Gateway/P4/AP/STA
 chain passed identity, session, DAP INFO, TCP adapter, pyOCD INFO and serial
 reconnect checks. Negotiated speed is not a payload-throughput measurement.
@@ -42,20 +44,75 @@ Status values are `OK=0`, `BAD_VERSION=1`, `BAD_LENGTH=2`, `QUEUE_FULL=3`, and
 with `BAD_LENGTH`; hosts must not retry a non-idempotent request after a lost
 response without first reconciling the target state.
 
+## Optional native USB DAP session
+
+The opt-in HS composite build exposes CDC interfaces 0/1 and a CMSIS-DAP v2
+vendor interface 2 (Bulk OUT 0x03, IN 0x83). Its ESP-IDF development VID/PID
+is `303A:4021`. The CDC-only build uses `303A:4001`. Select an enumerated port
+explicitly. A matching USB ID alone gives no authority over a C5.
+
+One local controller holds the CDC handle for the session. It checks the AP
+and STA hardware IDs against distinct provisioned IDs, their roles, assigned
+IPv4 addresses, the channel reported by P4 PING, idle leases, STA HE20,
+CONFIG, OTA and band state, then acquires a 60 s lease on
+the verified STA via PEER_WRITE. No AP-local or direct Wi-Fi fallback exists.
+Only the composite build accepts these 32-byte CDC control frames. Each uses
+a nonzero sequence, an eight-byte little-endian nonzero STA lease, and zero
+padding. Success echoes the opcode and sequence with a single zero status
+byte. ERROR echoes the sequence and carries one status byte. The additional
+statuses are BUSY (5) for an ownership conflict and UNKNOWN (6) for a lost
+or unverified result. A failed session requires fresh preflight.
+
+| Opcode | Action | C5 operation |
+|---|---|---|
+| 4 OPEN | Bind one STA lease after acknowledgment | RENEW for 60 s |
+| 5 KEEP | Same owner, every 15 s in interactive mode | RENEW for 60 s |
+| 6 CLOSE | Stop forwarding and release the matching lease | RELEASE |
+
+By default the controller leaves all target pins unconfigured. The STA then
+allows only top-level DAP_Info, DAP_HostStatus and DAP_Disconnect. In F405
+mode the controller rechecks the leased STA, sets SWCLK/SWDIO to GPIO9/8 at
+1 MHz with no reset line, and verifies all four CONFIG entries before OPEN.
+The STA enforces the configured clock ceiling and owns all target I/O.
+
+While bound, CDC TBLK requests receive BUSY. Only one native packet may be
+outstanding, including its IN transfer. One HS OUT transfer carries a single
+[C5 DAP command](../firmware/probe-c5/docs/protocol.md) or an ExecuteCommands
+batch of 1–16 non-nested commands. The bridge parses command lengths before
+discarding optional zero padding. Request and response must each fit 512 B
+and satisfy the C5's 1024 B budget. A standalone TransferBlock can read up to
+127 words or write up to 126. The bridge verifies the peer response and
+reports packet count 1 and size 512 for Info selectors 0xfe and 0xff, even
+inside a batch. ResetTarget reports no action. Unsupported requests and C5
+pin or clock refusals return a single 0xff byte.
+
+Each control or DAP RPC has one 6 s budget starting at enqueue, shared by
+PEER_WRITE, READ and same-sequence CANCEL of the completed result. A late,
+malformed or missing response stops forwarding and all further RPCs on this
+connection. An in-flight RPC cannot be cancelled or replayed. CDC connection
+changes or USB detach invalidate the binding and discard queued requests.
+The bridge requires a complete Bulk IN acknowledgment within 1 s. A short
+or missing transfer locks the endpoint until HUSB re-enumeration, so a new
+owner cannot inherit the previous reply. After 45 s without a successful
+renewal the bridge stops accepting commands. The automated pyOCD check has a
+30 s deadline and sends no KEEP. On a known target mismatch it can still
+CLOSE after an acknowledged Disconnect. On an interrupted session the
+controller closes the port. Wait for lease expiry before repeating preflight.
+Normal CLOSE requires a subsequent idle check.
+The C5 remains the sole authority for lease expiry and pin ownership.
+
 ## Hardware boundary
 
-COM9 and COM10 are host-visible port names for the currently connected setup,
-not a portable mapping of USB speed or board role. In this setup, COM9 is used
-for P4 full-speed flashing/board debugging and COM10 is the intended HS bridge
-data interface; identify them by USB descriptors and the running firmware, not
-by ordinal alone. The current bridge source initializes the provisional
+Identify each port by USB descriptors and the running firmware. In the
+recorded setup, COM9 served P4 full-speed flashing and board debugging, and
+COM10 carried HS bridge data. The current bridge source initializes the provisional
 `wt-tiny-p4-c5-spi-v1` GPIO profile at startup; confirm the exact P4 and C5 board
 revision and wiring against that profile before connecting hardware. The profile
 does not enable or reset the C5 target MCU, and an offline link must remain
 reported as offline.
 
 COM9 identifies the P4 programming interface (`303A:1001`, MAC
-`80:f1:b2:d7:2b:b4`, revision 3.2). COM10 (`303A:4001`) runs the TetherBench
+`80:f1:b2:d7:2b:b4`, revision 3.2). COM10 (`303A:4001`) ran the TetherBench
 HS bridge image, built and flashed with ESP-IDF 6.1.1. Earlier factory-test
 observations are historical only. Current and historical evidence is kept in
 [`firmware/bridge-p4/docs/validation.md`](../firmware/bridge-p4/docs/validation.md).
@@ -67,8 +124,8 @@ transport. The two ports are separate physical roles, not two firmware-selected
 business profiles.
 
 The P4 route still needs independent evidence for High-Speed payload
-throughput, native CMSIS-DAP v2 USB interoperability, SWD transactions,
-target-MCU OTA, interruption recovery, and power-loss recovery.
+throughput, cold boot of the composite image, native USB SWD transactions
+with a physical target, target-MCU OTA and power-loss recovery.
 
 The provisional Wireless-Tag Tiny wiring profile is recorded in
 [`contracts/wt-tiny-pin-profile.md`](wt-tiny-pin-profile.md). Pin reservations

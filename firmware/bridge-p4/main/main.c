@@ -12,12 +12,20 @@
 #include <stdatomic.h>
 #include <string.h>
 
+#if CONFIG_TINYUSB_VENDOR_COUNT
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "native_rpc.h"
+#include "native_usb.h"
+#include "tb_dap_packet.h"
+#endif
+
 static const char *TAG = "tb-p4";
 #define REQUEST_QUEUE_DEPTH 4u
 #define LINK_TIMEOUT_MS TB_LINK_BRIDGE_TIMEOUT_MS
-#define CDC_TX_TIMEOUT_MS 1000u
+#define USB_TX_TIMEOUT_MS 1000u
 
-enum queued_kind { QUEUED_LEGACY, QUEUED_LINK };
+enum queued_kind { QUEUED_LEGACY, QUEUED_LINK, QUEUED_NATIVE };
 struct queued_request {
     enum queued_kind kind;
     unsigned epoch;
@@ -25,6 +33,12 @@ struct queued_request {
     union {
         struct tb_bridge_frame legacy;
         struct tb_link_frame link;
+#if CONFIG_TINYUSB_VENDOR_COUNT
+        struct {
+            uint8_t bytes[TB_NATIVE_PACKET];
+            uint16_t length;
+        } dap;
+#endif
     } frame;
 };
 
@@ -45,6 +59,21 @@ static unsigned active_epoch;
 static struct queued_request active_request;
 static struct tb_link_frame link_received;
 static uint8_t link_tx[TB_LINK_FRAME_BYTES], link_rx[TB_LINK_FRAME_BYTES];
+#if CONFIG_TINYUSB_VENDOR_COUNT
+#define NATIVE_LEASE_MS 60000u
+#define NATIVE_WINDOW_US (45LL * 1000000)
+/* Values 1..512 are the number of bytes still owned by the IN endpoint. */
+enum { BULK_IDLE = 0, BULK_QUEUED = TB_NATIVE_PACKET + 1, BULK_FAULT };
+static atomic_uint bulk_state;
+static atomic_uint bulk_started;
+/* Only the SPI worker owns the lease. USB callbacks invalidate it via connection_epoch. */
+static struct {
+    unsigned epoch;
+    uint64_t lease;
+    int64_t valid_until;
+    bool fault;
+} native;
+#endif
 
 static bool create_queues(void)
 {
@@ -78,7 +107,7 @@ static void send_bytes(const uint8_t *wire, size_t length)
         }
         if (error != ESP_OK && error != ESP_ERR_NOT_FINISHED) break;
         if (sent == length) return;
-        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(CDC_TX_TIMEOUT_MS)) break;
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(USB_TX_TIMEOUT_MS)) break;
         vTaskDelay(1);
     }
     if (connection_current()) {
@@ -103,8 +132,12 @@ static void queue_error(enum queued_kind kind, uint8_t op, uint32_t sequence, ui
 {
     struct queued_error error = {.kind = kind, .epoch = atomic_load(&connection_epoch),
                                  .op = op, .sequence = sequence, .status = status};
-    if (xQueueSend(error_queue, &error, 0) != pdTRUE)
-        ESP_LOGW(TAG, "CDC error queue full; discarded response");
+    if (xQueueSend(error_queue, &error, 0) != pdTRUE) {
+#if CONFIG_TINYUSB_VENDOR_COUNT
+        if (kind == QUEUED_NATIVE) atomic_store(&bulk_state, BULK_FAULT);
+#endif
+        ESP_LOGW(TAG, "USB error queue full; discarded response");
+    }
 }
 
 static void send_legacy_error(uint16_t sequence, uint8_t status)
@@ -125,7 +158,8 @@ static void send_link_error(const struct tb_link_frame *request, enum tb_link_st
 static bool enqueue_legacy(const uint8_t wire[TB_BRIDGE_FRAME_BYTES], void *context)
 {
     (void)context;
-    struct queued_request request = {.kind = QUEUED_LEGACY, .epoch = atomic_load(&connection_epoch)};
+    struct queued_request request = {.kind = QUEUED_LEGACY, .epoch = atomic_load(&connection_epoch),
+                                     .queued_at = xTaskGetTickCount()};
     if (!tb_bridge_decode(wire, &request.frame.legacy)) {
         queue_error(QUEUED_LEGACY, 0, 0, TB_BRIDGE_BAD_LENGTH);
         return true;
@@ -169,6 +203,11 @@ static void reset_cdc_connection(void)
     memset(&parser, 0, sizeof parser);
     (void)xQueueReset(request_queue);
     (void)xQueueReset(error_queue);
+#if CONFIG_TINYUSB_VENDOR_COUNT
+    /* A line-state notification does not cancel an IN transfer owned by USB. */
+    unsigned queued = BULK_QUEUED;
+    atomic_compare_exchange_strong(&bulk_state, &queued, BULK_IDLE);
+#endif
     if (tinyusb_cdcacm_initialized(TINYUSB_CDC_ACM_0)) {
         tud_cdc_n_read_flush(TINYUSB_CDC_ACM_0);
         (void)tud_cdc_n_write_clear(TINYUSB_CDC_ACM_0);
@@ -185,8 +224,12 @@ static void cdc_line_state(int itf, cdcacm_event_t *event)
 static void usb_event(tinyusb_event_t *event, void *context)
 {
     (void)context;
-    if (event->id == TINYUSB_EVENT_ATTACHED || event->id == TINYUSB_EVENT_DETACHED)
+    if (event->id == TINYUSB_EVENT_ATTACHED || event->id == TINYUSB_EVENT_DETACHED) {
         reset_cdc_connection();
+#if CONFIG_TINYUSB_VENDOR_COUNT
+        atomic_store(&bulk_state, BULK_IDLE);
+#endif
+    }
 }
 
 static void cdc_rx(int itf, cdcacm_event_t *event)
@@ -199,81 +242,229 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
     parser_feed(cdc_input, received);
 }
 
-static void process_legacy(const struct tb_bridge_frame *request)
-{
-    struct tb_bridge_frame response = {.sequence = request->sequence, .length = 1};
-    if (request->opcode == TB_BRIDGE_PING) {
-        response.opcode = TB_BRIDGE_PING;
-        response.payload[0] = TB_BRIDGE_OK;
-    } else if (request->opcode == TB_BRIDGE_DAP_REQUEST) {
-        response.opcode = TB_BRIDGE_ERROR;
-        response.payload[0] = TB_BRIDGE_LINK_OFFLINE;
-    } else {
-        response.opcode = TB_BRIDGE_ERROR;
-        response.payload[0] = TB_BRIDGE_BAD_VERSION;
-    }
-    send_legacy(&response);
-}
-
 static bool link_round_trip(const struct tb_link_frame *outbound, struct tb_link_frame *received,
-                            bool *transmitted, bool *timed_out, uint32_t timeout_ms)
+                            bool *transmitted, bool *timed_out, TickType_t queued_at)
 {
-    const TickType_t start = xTaskGetTickCount();
-    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
+    const TickType_t budget = pdMS_TO_TICKS(LINK_TIMEOUT_MS);
     *timed_out = false;
     if (outbound) {
         if (!tb_link_encode(outbound, link_tx)) return false;
     } else {
         memset(link_tx, 0, sizeof link_tx);
     }
-    TickType_t elapsed = xTaskGetTickCount() - start;
+    TickType_t elapsed = xTaskGetTickCount() - queued_at;
     if (elapsed >= budget) { *timed_out = true; return false; }
     uint32_t remaining_ms = pdTICKS_TO_MS(budget - elapsed);
     if (!remaining_ms) { *timed_out = true; return false; }
     bool ready = tb_bridge_link_wait_ready(remaining_ms);
-    /* Every abandoned path must drop the reservation wait_ready may have armed, or the
-       next request would reuse a stale IRQ edge instead of waiting for a fresh one. */
+    /* Return unclocked readiness so a new request can reserve it after reconnect. */
     if (!connection_current()) { tb_bridge_link_release_ready(); return false; }
-    if (xTaskGetTickCount() - start >= budget) { tb_bridge_link_release_ready(); *timed_out = true; return false; }
+    if (xTaskGetTickCount() - queued_at >= budget) { tb_bridge_link_release_ready(); *timed_out = true; return false; }
     if (!ready) { tb_bridge_link_release_ready(); return false; }
     *transmitted = true;
     if (!tb_bridge_link_transfer(link_tx, link_rx)) return false;
-    if (!tb_link_decode(link_rx, received)) memset(received, 0, sizeof(*received));
+    /* The slave prepared the simultaneous RX frame before seeing this request. */
+    if (outbound || !tb_link_decode(link_rx, received)) memset(received, 0, sizeof(*received));
     return true;
 }
 
-static void process_link(const struct tb_link_frame *request, TickType_t queued_at)
+static enum tb_link_status exchange_link(const struct tb_link_frame *request, TickType_t queued_at,
+                                         struct tb_link_frame *received)
 {
-    if (xTaskGetTickCount() - queued_at >= pdMS_TO_TICKS(LINK_TIMEOUT_MS)) {
-        send_link_error(request, TB_LINK_TIMEOUT);
-        return;
-    }
-    if (!tb_bridge_link_is_online() && !tb_bridge_link_init()) {
-        send_link_error(request, TB_LINK_OFFLINE);
-        return;
-    }
+    if (xTaskGetTickCount() - queued_at >= pdMS_TO_TICKS(LINK_TIMEOUT_MS)) return TB_LINK_TIMEOUT;
+    if (!tb_bridge_link_is_online() && !tb_bridge_link_init()) return TB_LINK_OFFLINE;
 
     bool request_transmitted = false;
     for (unsigned transaction = 0; transaction < 3; ++transaction) {
-        TickType_t elapsed = xTaskGetTickCount() - queued_at;
-        if (elapsed >= pdMS_TO_TICKS(LINK_TIMEOUT_MS)) break;
-        uint32_t remaining_ms = pdTICKS_TO_MS(pdMS_TO_TICKS(LINK_TIMEOUT_MS) - elapsed);
         bool transmitted = false, timed_out = false;
-        if (!link_round_trip(transaction ? NULL : request, &link_received, &transmitted, &timed_out,
-                             remaining_ms ? remaining_ms : 1)) {
-            send_link_error(request, transmitted ? TB_LINK_IO
-                                                  : timed_out || request_transmitted ? TB_LINK_TIMEOUT : TB_LINK_OFFLINE);
-            return;
+        if (!link_round_trip(transaction ? NULL : request, received, &transmitted, &timed_out, queued_at)) {
+            if (transmitted) return TB_LINK_IO;
+            return timed_out || request_transmitted ? TB_LINK_TIMEOUT : TB_LINK_OFFLINE;
         }
+        if (xTaskGetTickCount() - queued_at >= pdMS_TO_TICKS(LINK_TIMEOUT_MS)) return TB_LINK_TIMEOUT;
         request_transmitted = true;
-        if (link_received.sequence == request->sequence && link_received.op == request->op &&
-            (link_received.flags & TB_LINK_RESPONSE_FLAG)) {
-            send_link(&link_received);
-            return;
-        }
+        if (received->sequence == request->sequence && received->op == request->op &&
+            (received->flags & TB_LINK_RESPONSE_FLAG)) return TB_LINK_OK;
+    }
+    return TB_LINK_TIMEOUT;
+}
+
+#if CONFIG_TINYUSB_VENDOR_COUNT
+static unsigned bulk_status(void)
+{
+    unsigned state = atomic_load(&bulk_state);
+    if (state > 0 && state <= TB_NATIVE_PACKET &&
+        xTaskGetTickCount() - atomic_load(&bulk_started) >= pdMS_TO_TICKS(USB_TX_TIMEOUT_MS)) {
+        if (atomic_compare_exchange_strong(&bulk_state, &state, BULK_FAULT)) return BULK_FAULT;
+    }
+    return state;
+}
+
+static bool native_exchange(const struct tb_link_frame *request, struct tb_link_frame *response)
+{
+    TickType_t start = active_request.queued_at;
+    return connection_current() && bulk_status() != BULK_FAULT && exchange_link(request, start, response) == TB_LINK_OK &&
+           connection_current() && xTaskGetTickCount() - start < pdMS_TO_TICKS(LINK_TIMEOUT_MS);
+}
+
+static enum tb_native_result peer_command(uint64_t lease, uint8_t op, const uint8_t *input,
+                                          size_t size, uint8_t *output, size_t *length)
+{
+    static uint32_t sequence;
+    if (!sequence) sequence = esp_random();
+    if (++sequence == 0) sequence = 1;
+    enum tb_native_result result = tb_native_rpc(native_exchange, sequence, lease, op, input, size,
+                                                 output, length);
+    if (result == TB_NATIVE_UNKNOWN || (op == C5_DAP && result == TB_NATIVE_REJECTED)) native.fault = true;
+    return result;
+}
+
+static uint8_t control_native(const struct tb_bridge_frame *request)
+{
+    if (!request->sequence || request->length != 8) return TB_BRIDGE_BAD_LENGTH;
+    for (size_t i = 8; i < sizeof request->payload; ++i)
+        if (request->payload[i]) return TB_BRIDGE_BAD_LENGTH;
+    uint64_t lease = tb_link_get32(request->payload) | ((uint64_t)tb_link_get32(request->payload + 4) << 32);
+    if (!lease) return TB_BRIDGE_BAD_LENGTH;
+    if (native.fault || bulk_status() == BULK_FAULT) return TB_BRIDGE_UNKNOWN;
+    if (tud_speed_get() != TUSB_SPEED_HIGH) return TB_BRIDGE_LINK_OFFLINE;
+    if (request->opcode == TB_BRIDGE_NATIVE_OPEN) {
+        if (native.lease || atomic_load(&bulk_state) != BULK_IDLE) return TB_BRIDGE_BUSY;
+    } else if (lease != native.lease) {
+        return TB_BRIDGE_BUSY;
     }
 
-    send_link_error(request, TB_LINK_TIMEOUT);
+    const bool close = request->opcode == TB_BRIDGE_NATIVE_CLOSE;
+    uint8_t ttl[4];
+    tb_link_put32(ttl, NATIVE_LEASE_MS);
+    int64_t start = esp_timer_get_time();
+    enum tb_native_result result = peer_command(lease, close ? C5_RELEASE : C5_RENEW, ttl,
+                                                close ? 0 : sizeof ttl, NULL, NULL);
+    if (result != TB_NATIVE_OK) {
+        native.lease = 0;
+        return native.fault ? TB_BRIDGE_UNKNOWN : TB_BRIDGE_LINK_OFFLINE;
+    }
+    native.lease = close ? 0 : lease;
+    native.valid_until = start + NATIVE_WINDOW_US;
+    return TB_BRIDGE_OK;
+}
+
+static size_t dap_command_size(const uint8_t *data, size_t length)
+{
+    size_t size = tb_dap_request_size(data, length, 4000000, TB_NATIVE_PACKET);
+    if (!size) return 0;
+    for (size_t i = size; i < length; ++i)
+        if (data[i]) return 0;
+    return size;
+}
+
+void tud_vendor_tx_cb(uint8_t itf, uint32_t sent_bytes)
+{
+    if (itf) return;
+    unsigned expected = bulk_status();
+    if (expected && expected <= TB_NATIVE_PACKET)
+        atomic_compare_exchange_strong(&bulk_state, &expected, sent_bytes == expected ? BULK_IDLE : BULK_FAULT);
+}
+
+static void send_bulk(const uint8_t *reply, unsigned length, unsigned epoch)
+{
+    unsigned queued = BULK_QUEUED;
+    atomic_store(&bulk_started, xTaskGetTickCount());
+    if (!atomic_compare_exchange_strong(&bulk_state, &queued, length)) return;
+    if (epoch != atomic_load(&connection_epoch) || tud_vendor_write(reply, length) != length)
+        atomic_compare_exchange_strong(&bulk_state, &length, BULK_FAULT);
+}
+
+void tud_vendor_rx_cb(uint8_t itf, const uint8_t *data, uint16_t length)
+{
+    if (itf || !length || tud_speed_get() != TUSB_SPEED_HIGH) return;
+    unsigned idle = BULK_IDLE;
+    if (!atomic_compare_exchange_strong(&bulk_state, &idle, BULK_QUEUED)) return;
+    struct queued_request request = {.kind = QUEUED_NATIVE, .epoch = atomic_load(&connection_epoch),
+                                     .queued_at = xTaskGetTickCount()};
+    if (length <= sizeof request.frame.dap.bytes) {
+        request.frame.dap.length = length;
+        memcpy(request.frame.dap.bytes, data, length);
+    }
+    if (xQueueSend(request_queue, &request, 0) != pdTRUE) {
+        queue_error(QUEUED_NATIVE, 0, 0, TB_BRIDGE_QUEUE_FULL);
+    }
+}
+
+static void process_native(void)
+{
+    static uint8_t reply[TB_NATIVE_PACKET];
+    const uint8_t *data = active_request.frame.dap.bytes;
+    size_t size = dap_command_size(data, active_request.frame.dap.length), length = 0;
+    if (!size || !native.lease || native.fault ||
+        peer_command(native.lease, C5_DAP, data, size, reply, &length) != TB_NATIVE_OK) {
+        reply[0] = 0xff;
+        length = 1;
+    }
+    if (connection_current()) send_bulk(reply, length, active_epoch);
+}
+#endif
+
+static void process_link(const struct tb_link_frame *request, TickType_t queued_at)
+{
+#if CONFIG_TINYUSB_VENDOR_COUNT
+    if (native.lease || native.fault) {
+        send_link_error(request, TB_LINK_BUSY);
+        return;
+    }
+#endif
+    enum tb_link_status status = exchange_link(request, queued_at, &link_received);
+    if (status == TB_LINK_OK) send_link(&link_received);
+    else send_link_error(request, status);
+}
+
+static void process_legacy(const struct tb_bridge_frame *request)
+{
+    struct tb_bridge_frame response = {.opcode = request->opcode, .sequence = request->sequence, .length = 1};
+    switch (request->opcode) {
+    case TB_BRIDGE_PING:
+        break;
+#if CONFIG_TINYUSB_VENDOR_COUNT
+    case TB_BRIDGE_NATIVE_OPEN:
+    case TB_BRIDGE_NATIVE_KEEP:
+    case TB_BRIDGE_NATIVE_CLOSE:
+        response.payload[0] = control_native(request);
+        break;
+#endif
+    case TB_BRIDGE_DAP_REQUEST:
+        response.payload[0] = TB_BRIDGE_LINK_OFFLINE;
+        break;
+    default:
+        response.payload[0] = TB_BRIDGE_BAD_VERSION;
+    }
+    if (response.payload[0]) response.opcode = TB_BRIDGE_ERROR;
+    send_legacy(&response);
+}
+
+static void process_request(void)
+{
+    active_epoch = active_request.epoch;
+    if (!connection_current()) return;
+#if CONFIG_TINYUSB_VENDOR_COUNT
+    if (native.epoch != active_epoch) {
+        memset(&native, 0, sizeof native);
+        native.epoch = active_epoch;
+    }
+    /* Finish the previous IN transfer before allowing renewal or release. */
+    unsigned state = bulk_status();
+    while (state > 0 && state <= TB_NATIVE_PACKET && connection_current()) {
+        vTaskDelay(1);
+        state = bulk_status();
+    }
+    if (!connection_current()) return;
+    if (native.lease && (state == BULK_FAULT || esp_timer_get_time() >= native.valid_until)) native.fault = true;
+    if (active_request.kind == QUEUED_NATIVE) {
+        process_native();
+        return;
+    }
+#endif
+    if (active_request.kind == QUEUED_LEGACY) process_legacy(&active_request.frame.legacy);
+    else process_link(&active_request.frame.link, active_request.queued_at);
 }
 
 void app_main(void)
@@ -286,6 +477,9 @@ void app_main(void)
     tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
     tusb_cfg.port = TINYUSB_PORT_HIGH_SPEED_0;
     tusb_cfg.event_cb = usb_event;
+#if CONFIG_TINYUSB_VENDOR_COUNT
+    tb_native_usb_configure(&tusb_cfg);
+#endif
     ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
     ESP_ERROR_CHECK(tinyusb_cdcacm_init(&(tinyusb_config_cdcacm_t){
         .cdc_port = TINYUSB_CDC_ACM_0, .callback_rx = cdc_rx,
@@ -298,6 +492,13 @@ void app_main(void)
         while (xQueueReceive(error_queue, &error, 0) == pdTRUE) {
             active_epoch = error.epoch;
             if (!connection_current()) continue;
+#if CONFIG_TINYUSB_VENDOR_COUNT
+            if (error.kind == QUEUED_NATIVE) {
+                const uint8_t invalid = 0xff;
+                send_bulk(&invalid, 1, active_epoch);
+                continue;
+            }
+#endif
             if (error.kind == QUEUED_LEGACY) send_legacy_error((uint16_t)error.sequence, error.status);
             else {
                 struct tb_link_frame request = {.op = error.op, .sequence = error.sequence};
@@ -305,9 +506,6 @@ void app_main(void)
             }
         }
         if (xQueueReceive(request_queue, &active_request, pdMS_TO_TICKS(50)) != pdTRUE) continue;
-        active_epoch = active_request.epoch;
-        if (!connection_current()) continue;
-        if (active_request.kind == QUEUED_LEGACY) process_legacy(&active_request.frame.legacy);
-        else process_link(&active_request.frame.link, active_request.queued_at);
+        process_request();
     }
 }

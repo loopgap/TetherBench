@@ -65,6 +65,24 @@ class ServicePolicyTests(unittest.TestCase):
         self.assertRegex(task, r"if \(status == TB_LINK_TIMEOUT\)\s*continue;")
         self.assertRegex(task, r"if \(status == TB_LINK_IO \|\| status == TB_LINK_OFFLINE\) \{[^}]*vTaskDelay\([^;]+;\s*continue;")
 
+    def test_link_task_reads_wifi_only_for_valid_ping(self):
+        compiler = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+        self.assertIsNotNone(compiler, "A host C compiler is required for SPI task checks.")
+        source = SERVICE.read_text(encoding="utf-8")
+        task = source[source.index("static void link_service_task("):source.index("static void control(")]
+        with tempfile.TemporaryDirectory(prefix="tetherbench-link-task-") as folder:
+            directory = pathlib.Path(folder)
+            (directory / "link_task_under_test.inc").write_text(task, encoding="utf-8")
+            executable = directory / ("link_task.exe" if os.name == "nt" else "link_task")
+            subprocess.run([
+                compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                "-I", str(directory), "-I", str(SERVICE.parent / "include"),
+                "-I", str(ROOT.parents[1] / "contracts/include"),
+                str(SERVICE.parent / "probe_link_service.c"), str(ROOT / "tests/link_task_test.c"),
+                "-o", str(executable),
+            ], check=True)
+            subprocess.run([str(executable)], check=True, timeout=5)
+
     def test_start_failure_releases_partial_service_state(self):
         source = SERVICE.read_text(encoding="utf-8")
         self.assertIn("static void cleanup_start_failure(httpd_handle_t server)", source)
@@ -99,17 +117,17 @@ class ServicePolicyTests(unittest.TestCase):
         compiler = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
         self.assertIsNotNone(compiler, "A host C compiler is required for target OTA recovery checks.")
         source = SERVICE.read_text(encoding="utf-8")
-        helpers = source[source.index("static bool link_pin_conflict("):
+        helpers = source[source.index("static enum tb_status io_busy_except("):
                          source.index("static enum tb_status dispatch(")]
         control = source[source.index("    if (f->op == TB_ACQUIRE) {"):
                          source.index("    case TB_DAP:")]
-        cancel = source[source.index("    case TB_BAND_CANCEL:"):source.index("    case TB_BAND_FINALIZE:")]
+        band = source[source.index("    case TB_BAND_PREPARE:"):source.index("    case TB_BAND_FINALIZE:")]
         with tempfile.TemporaryDirectory(prefix="tetherbench-target-") as folder:
             directory = pathlib.Path(folder)
             (directory / "probe_control_under_test.inc").write_text(
                 helpers + "\nstatic enum tb_status test_service_control(const struct tb_frame *f, uint64_t now)\n"
                 "{\n    const uint8_t *p = f->data;\n    uint8_t out[12];\n    size_t reply_size, *size = &reply_size;\n"
-                + control + cancel +
+                + control + band +
                 "    default: return TB_UNSUPPORTED;\n    }\n}\n", encoding="utf-8")
             executable = directory / ("target_test.exe" if os.name == "nt" else "target_test")
             subprocess.run([

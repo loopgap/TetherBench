@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { C5Session } from '../../../apps/gateway/c5.ts';
+import type { P4LinkDiagnostics } from '../../../apps/gateway/p4-bridge.ts';
+import { dapInfoReply } from './hil-dap.ts';
 import { validateChainPreflight } from './hil-preflight.ts';
 import type { ChainDetail } from './hil-preflight.ts';
 
@@ -37,6 +39,7 @@ export class HilHttpClient {
   private readonly timeoutSignal: (ms: number) => AbortSignal;
   private pending = false;
   private stopped: Error | null = null;
+  private channel?: number;
 
   constructor(base: string, options: {
     fetch?: HilFetch;
@@ -50,6 +53,21 @@ export class HilHttpClient {
   }
 
   get canContinue(): boolean { return !this.pending && !this.stopped; }
+
+  async ping(deadline?: number): Promise<P4LinkDiagnostics> {
+    const ping = await this.request<P4LinkDiagnostics>('p4/ping', 'POST', undefined, undefined, 200, { deadline });
+    assert(ping.role === 'AP C5' && ping.linkProfile === 1 && ping.wifiReady === true,
+      'P4 PING must report a ready AP C5');
+    assert(Number.isInteger(ping.channel) && ping.channel > 0 && ping.channel <= 255, 'Invalid P4 PING channel');
+    this.channel ??= ping.channel;
+    assert.equal(ping.channel, this.channel, 'P4 PING channel changed during HIL');
+    return ping;
+  }
+
+  stopUnknown(operation: string, cause: unknown): Error {
+    this.stopped ??= new HilRequestUnknownError(operation + ': request completion is unknown; no further RPCs will be sent', { cause });
+    return this.stopped;
+  }
 
   remaining(deadline: number): number {
     if (this.stopped) throw this.stopped;
@@ -66,7 +84,8 @@ export class HilHttpClient {
     if (this.stopped) throw this.stopped;
     if (this.pending) throw new Error('A HIL HTTP request is still in progress');
     const deadline = options.deadline ?? Infinity;
-    const timeout = Math.min(options.timeoutMs ?? 32000, this.remaining(deadline));
+    const started = this.now(), limit = options.timeoutMs ?? 32000;
+    const timeout = Math.min(limit, this.remaining(deadline));
     const signal = this.timeoutSignal(Math.max(0, Math.floor(timeout)));
     this.pending = true;
     try {
@@ -78,26 +97,26 @@ export class HilHttpClient {
       });
       const data = await response.json();
       // An HTTP Abort does not establish that the Gateway stopped its queued RPCs.
-      if (signal.aborted) throw signal.reason;
       this.remaining(deadline);
-      if (response.status !== expected) {
-        const error = new HilHttpError(method, path, response.status, data);
-        if (error.code === 'p4_outcome_unknown') throw new HilRequestUnknownError(error.message, { cause: error });
-        throw error;
-      }
+      if (signal.aborted) throw signal.reason;
+      // JSON parsing can finish after the timeout but before the abort callback runs.
+      if (this.now() - started >= limit) throw new DOMException('HIL HTTP request timed out', 'TimeoutError');
+      if (response.status !== expected) throw new HilHttpError(method, path, response.status, data);
       return data as T;
     } catch (error) {
-      if (error instanceof HilHttpError || error instanceof HilDeadlineError) throw error;
-      this.stopped = error instanceof HilRequestUnknownError ? error
-        : new HilRequestUnknownError(`${method} ${path}: request completion is unknown; no further RPCs will be sent`, { cause: error });
-      throw this.stopped;
+      if (error instanceof HilDeadlineError) throw error;
+      if (error instanceof HilHttpError) {
+        if (retryable(error) || (error.status < 500 && error.code !== 'probe_10' && error.code !== 'p4_outcome_unknown')) throw error;
+        throw this.stopUnknown(error.message, error);
+      }
+      throw this.stopUnknown(method + ' ' + path, error);
     } finally { this.pending = false; }
   }
 }
 
-function retryable(error: unknown): error is HilHttpError {
-  return error instanceof HilHttpError && ([502, 503, 504].includes(error.status)
-    || (error.status === 409 && ['p4_link_busy', 'p4_queue_full', 'p4_queue_timeout'].includes(error.code ?? '')));
+function retryable(error: unknown): boolean {
+  return error instanceof HilHttpError && [409, 502, 503].includes(error.status)
+    && ['p4_link_offline', 'p4_link_not_ready', 'p4_link_busy', 'p4_queue_full', 'p4_queue_timeout'].includes(error.code ?? '');
 }
 
 export async function detailWhenReady(client: HilHttpClient, id: string, route: HilRoute, {
@@ -111,7 +130,7 @@ export async function detailWhenReady(client: HilHttpClient, id: string, route: 
     try {
       // A completed OFFLINE response marks the shared P4 link offline. PING can
       // recheck it without closing/reopening the serial port or replaying writes.
-      if (attempt) await client.request('p4/ping', 'POST', undefined, undefined, 200, { deadline });
+      if (attempt) await client.ping(deadline);
       return await client.request<ChainDetail>('c5/' + id + '/refresh', 'POST', route, undefined, 200, { deadline });
     } catch (error) {
       if (!retry || route !== 'p4-peer' || !retryable(error) || attempt + 1 === maxAttempts) throw error;
@@ -137,34 +156,38 @@ export async function rebootStaAndRecover(client: HilHttpClient, {
       sessions.delete(id);
     }
   }
+  const { channel } = await client.ping();
   for (const { id, identity, route } of [{ ...ap, route: 'p4-local' as const }, { ...sta, route: 'p4-peer' as const }]) {
     const detail = await client.request<ChainDetail>('c5/' + id + '/refresh', 'POST', route);
-    validateChainPreflight(detail, identity, route === 'p4-local');
+    validateChainPreflight(detail, identity, route === 'p4-local', 'idle', channel);
   }
   const session = await client.request<C5Session>('c5/' + sta.id + '/session', 'POST', 'p4-peer', undefined, 201);
   sessions.set(sta.id, session);
   const started = client.now(), deadline = started + 90000;
   // Exactly one REBOOT. A lost acknowledgement ends this run without cleanup RPCs.
-  await client.request('c5/' + sta.id + '/reboot', 'POST', undefined,
+  const reboot = await client.request<{ data: string; byteLength: number }>('c5/' + sta.id + '/reboot', 'POST', undefined,
     { sessionId: session.id, transport: 'p4-peer' }, 200, { deadline });
+  if (reboot?.data !== '' || reboot.byteLength !== 0) throw client.stopUnknown('Invalid STA REBOOT acknowledgement', reboot);
   sessions.delete(sta.id);
   await sleep(Math.min(2000, client.remaining(deadline)));
   client.remaining(deadline);
+  await client.ping(deadline);
   const after: ChainDetail[] = [];
   for (const { id, identity, route } of [{ ...ap, route: 'p4-local' as const }, { ...sta, route: 'p4-peer' as const }]) {
     const detail = await detailWhenReady(client, id, route, { deadline, sleep });
-    validateChainPreflight(detail, identity, route === 'p4-local');
+    validateChainPreflight(detail, identity, route === 'p4-local', 'idle', channel);
     after.push(detail);
   }
   const recoveredSession = await client.request<C5Session>('c5/' + sta.id + '/session', 'POST', 'p4-peer', undefined, 201, { deadline });
   sessions.set(sta.id, recoveredSession);
-  const dap = await client.request<{ data: string }>('c5/' + sta.id + '/dap', 'POST', undefined,
+  const dap = await client.request<{ data: string; byteLength: number }>('c5/' + sta.id + '/dap', 'POST', undefined,
     { sessionId: recoveredSession.id, transport: 'p4-peer', data: '00ff' }, 200, { deadline });
-  assert.equal(dap.data, '00020004', 'Recovered STA DAP must report a 1024-byte packet');
+  if (dap?.data !== dapInfoReply(0xff) || dap.byteLength !== 4)
+    throw client.stopUnknown('Invalid recovered STA DAP_Info packet size', dap);
   await client.request('c5/' + sta.id + '/session/' + recoveredSession.id, 'DELETE', 'p4-peer', undefined, 200, { deadline });
   sessions.delete(sta.id);
   const finalSta = await client.request<ChainDetail>('c5/' + sta.id + '/refresh', 'POST', 'p4-peer', undefined, 200, { deadline });
-  validateChainPreflight(finalSta, sta.identity, false);
+  validateChainPreflight(finalSta, sta.identity, false, 'idle', channel);
   client.remaining(deadline);
   return { acknowledgedReboots: 1, budgetMs: 90000, elapsedMs: client.now() - started,
     afterHardware: [after[0].info, finalSta.info], dapInfo: dap.data, targetIo: false };

@@ -29,7 +29,8 @@ static bool link_active;
 static struct tb_lease lease;
 static struct tb_band band;
 static bool band_restore_requested, wifi_ready;
-static uint8_t wifi_channel, wifi_requested_channel;
+static uint8_t wifi_channel, wifi_requested_channel, radio_channel;
+static bool wifi_he20;
 static unsigned wifi_switch_calls;
 static enum tb_status wifi_switch_status;
 static size_t previous_size;
@@ -62,6 +63,18 @@ static bool tb_wifi_ready(void)
 static bool tb_wifi_ready_on_channel(uint8_t channel)
 {
     return wifi_ready && wifi_channel == channel;
+}
+static uint8_t tb_wifi_channel(void)
+{
+    return radio_channel;
+}
+static int tb_wifi_rssi(void)
+{
+    return -60;
+}
+static bool tb_wifi_he20(void)
+{
+    return wifi_he20;
 }
 static void tb_dap_reset(void) {}
 static void tb_dap_configure(uint32_t hz)
@@ -695,6 +708,48 @@ static void exercise_target_update(void)
     assert(!persisted && !tb_target_ota_busy());
 }
 
+static void test_band_requires_matching_association(void)
+{
+    reset_mock();
+    tb_io_release();
+    lease = (struct tb_lease){.id = 9, .deadline = 5000};
+    uint8_t data[60] = {0};
+    tb_put64(data, 7);
+    data[8] = 40;
+    data[9] = 6;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint8_t *item = data + 12 + 12 * i;
+        tb_put16(item, (uint16_t)(i < 2 ? -80 : -60));
+        tb_put16(item + 6, 5);
+    }
+    struct tb_frame frame = {.op = TB_BAND_PREPARE, .lease = 9, .data = data, .size = sizeof data};
+    wifi_ready = wifi_he20 = true;
+    radio_channel = 11;
+    wifi_channel = 6;
+    assert(test_service_control(&frame, 98) == TB_INVALID);
+    radio_channel = 6;
+    wifi_ready = false;
+    assert(test_service_control(&frame, 99) == TB_STATE);
+    wifi_ready = true;
+    wifi_channel = 11;
+    assert(test_service_control(&frame, 100) == TB_STATE && band.stage == TB_BAND_IDLE);
+    wifi_channel = 6;
+    assert(test_service_control(&frame, 101) == TB_OK);
+    assert(tb_band_commit(&band, 102, 7, 500) == TB_OK && tb_band_tick(&band, 602));
+    frame.op = TB_BAND_CONFIRM;
+    frame.size = 8;
+    radio_channel = 40;
+    assert(test_service_control(&frame, 603) == TB_STATE && band.stage == TB_BAND_SWITCHED);
+    wifi_channel = 40;
+    radio_channel = 6;
+    assert(test_service_control(&frame, 604) == TB_STATE);
+    radio_channel = 40;
+    wifi_he20 = false;
+    assert(test_service_control(&frame, 605) == TB_STATE);
+    wifi_he20 = true;
+    assert(test_service_control(&frame, 606) == TB_OK && band.stage == TB_BAND_CONFIRMED);
+}
+
 static void test_band_rollback_continues_after_lease_release(void)
 {
     band = (struct tb_band){.stage = TB_BAND_SWITCHED, .id = 7, .deadline = 15000, .channel = 40, .previous = 6};
@@ -763,6 +818,7 @@ int main(void)
 {
     test_band_rollback_continues_after_lease_release();
     test_band_rollback_releases_pins_on_lease_expiry();
+    test_band_requires_matching_association();
     uint8_t out[TB_TARGET_HELLO_SIZE];
     size_t size = 0;
     struct tb_target_hello decoded;

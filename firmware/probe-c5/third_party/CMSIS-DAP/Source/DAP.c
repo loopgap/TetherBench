@@ -353,27 +353,27 @@ static uint32_t DAP_SWJ_Pins(const uint8_t *request, uint8_t *response) {
     timestamp = TIMESTAMP_GET();
     do {
       if ((select & (1U << DAP_SWJ_SWCLK_TCK)) != 0U) {
-        if ((value >> DAP_SWJ_SWCLK_TCK) ^ PIN_SWCLK_TCK_IN()) {
+        if (((value >> DAP_SWJ_SWCLK_TCK) & 1U) != PIN_SWCLK_TCK_IN()) {
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_SWDIO_TMS)) != 0U) {
-        if ((value >> DAP_SWJ_SWDIO_TMS) ^ PIN_SWDIO_TMS_IN()) {
+        if (((value >> DAP_SWJ_SWDIO_TMS) & 1U) != PIN_SWDIO_TMS_IN()) {
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_TDI)) != 0U) {
-        if ((value >> DAP_SWJ_TDI) ^ PIN_TDI_IN()) {
+        if (((value >> DAP_SWJ_TDI) & 1U) != PIN_TDI_IN()) {
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_nTRST)) != 0U) {
-        if ((value >> DAP_SWJ_nTRST) ^ PIN_nTRST_IN()) {
+        if (((value >> DAP_SWJ_nTRST) & 1U) != PIN_nTRST_IN()) {
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_nRESET)) != 0U) {
-        if ((value >> DAP_SWJ_nRESET) ^ PIN_nRESET_IN()) {
+        if (((value >> DAP_SWJ_nRESET) & 1U) != PIN_nRESET_IN()) {
           continue;
         }
       }
@@ -510,6 +510,7 @@ static uint32_t DAP_SWD_Sequence(const uint8_t *request, uint8_t *response) {
       PIN_SWDIO_OUT_ENABLE();
     }
     SWD_Sequence(sequence_info, request, response);
+    if (tb_dap_expired()) return 0U;
     if (sequence_count == 0U) {
       PIN_SWDIO_OUT_ENABLE();
     }
@@ -732,6 +733,10 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
           post_read = 0U;
         }
         if (response_value != DAP_TRANSFER_OK) {
+          // Keep the next batch command aligned when RDBUFF fails before a match read.
+          if ((request_value & DAP_TRANSFER_MATCH_VALUE) != 0U) {
+            request += 4;
+          }
           break;
         }
         // Store previous AP data
@@ -780,7 +785,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
             break;
           }
         } while (((data & DAP_Data.transfer.match_mask) != match_value) && match_retry-- && !DAP_TransferAbort);
-        if ((data & DAP_Data.transfer.match_mask) != match_value) {
+        if ((response_value == DAP_TRANSFER_OK) && ((data & DAP_Data.transfer.match_mask) != match_value)) {
           response_value |= DAP_TRANSFER_MISMATCH;
         }
         if (response_value != DAP_TRANSFER_OK) {
@@ -846,6 +851,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
           response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
         } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
         if (response_value != DAP_TRANSFER_OK) {
+          request += 4;  // Skip the unexecuted write in this batch.
           break;
         }
         // Store previous data
@@ -1779,6 +1785,7 @@ uint32_t DAP_ExecuteCommand(const uint8_t *request, uint8_t *response) {
     *response++ = (uint8_t)cnt;
     num = (2U << 16) | 2U;
     while (cnt--) {
+      if (tb_dap_expired()) return 0U;
       n = DAP_ProcessCommand(request, response);
       num += n;
       request  += (uint16_t)(n >> 16);

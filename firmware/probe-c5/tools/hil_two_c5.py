@@ -7,7 +7,7 @@ import json
 import pathlib
 import time
 
-from verify_two_c5_link import verify_link
+from verify_two_c5_link import report_failure, verify_logs
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / ".local"
@@ -71,18 +71,7 @@ def capture_and_verify(
         for port in reversed(ports):
             port.close()
 
-    result = verify_link(
-        ap_log.read_text(encoding="utf-8", errors="replace"),
-        sta_log.read_text(encoding="utf-8", errors="replace"),
-    )
-    return {
-        "result": "passed",
-        "apPort": ap_port,
-        "staPort": sta_port,
-        "durationSeconds": seconds,
-        "logs": {"ap": str(ap_log), "sta": str(sta_log)},
-        **result,
-    }
+    return verify_logs(ap_log, sta_log, apPort=ap_port, staPort=sta_port, durationSeconds=seconds)
 
 
 def main():
@@ -98,8 +87,7 @@ def main():
     try:
         result = capture_and_verify(args.ap_port, args.sta_port, args.seconds, args.output_dir)
     except Exception as error:
-        print(json.dumps({"result": "failed", "error": str(error)}, indent=2))
-        return 1
+        return report_failure(error)
     print(json.dumps(result, indent=2))
     return 0
 

@@ -1,4 +1,5 @@
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -34,6 +35,8 @@ int main(void) {{
     if (!tb_link_decode(expected, &decoded) || decoded.op != frame.op || decoded.flags != frame.flags ||
         decoded.sequence != frame.sequence || decoded.total != frame.total || decoded.offset != frame.offset ||
         decoded.length != frame.length || memcmp(decoded.data, frame.data, frame.length)) return 3;
+    wire[20] ^= 1;
+    if (tb_link_decode(wire, &decoded)) return 4;
     return 0;
 }}
 '''
@@ -41,11 +44,19 @@ int main(void) {{
             source_path = pathlib.Path(directory) / "golden_test.c"
             binary_path = pathlib.Path(directory) / "golden_test.exe"
             source_path.write_text(source, encoding="ascii")
-            subprocess.run([
-                "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CONTRACT_INCLUDE),
-                str(source_path), "-o", str(binary_path),
-            ], check=True)
-            subprocess.run([str(binary_path)], check=True)
+            variants = {"portable": []}
+            if idf := os.environ.get("IDF_PATH"):
+                # IDF supplies a host implementation of the P4 ROM API.
+                rom = pathlib.Path(idf) / "components/esp_rom"
+                variants["esp_rom"] = ["-DTB_LINK_USE_ESP_ROM_CRC32", "-I", str(rom / "include"),
+                                       str(rom / "linux/esp_rom_crc.c")]
+            for name, flags in variants.items():
+                with self.subTest(crc=name):
+                    subprocess.run([
+                        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CONTRACT_INCLUDE),
+                        *flags, str(source_path), "-o", str(binary_path),
+                    ], check=True)
+                    subprocess.run([str(binary_path)], check=True)
 
     def test_frame_codec_and_crc32_vectors(self):
         source = r'''

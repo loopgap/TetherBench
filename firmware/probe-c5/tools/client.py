@@ -46,6 +46,8 @@ def decode_response(data, op, request_id, lease):
             or size > MAX_PAYLOAD or len(data) != HEADER.size + size):
         raise ValueError("Invalid C5 response")
     status, payload = flags & 255, data[HEADER.size:]
+    if status >= len(STATUS):
+        raise ValueError("Unknown C5 response status")
     if status:
         raise RpcError(status, payload)
     return payload
@@ -151,18 +153,27 @@ class Client:
     def acquire(self, ttl=30000):
         data = self.rpc(ACQUIRE, struct.pack("<I", ttl), lease=0)
         if len(data) != 12:
-            raise ValueError("Invalid lease response")
-        self.lease, actual = struct.unpack("<QI", data)
-        if not self.lease or actual != ttl:
-            raise ValueError("Invalid lease grant")
+            raise ValueError("Invalid lease response. Wait for lease expiry before retrying.")
+        lease, actual = struct.unpack("<QI", data)
+        if not lease or actual != ttl:
+            raise ValueError("Invalid lease grant. Wait for lease expiry before retrying.")
+        self.lease = lease
         return self.lease
 
     def renew(self, ttl=30000):
-        self.rpc(RENEW, struct.pack("<I", ttl))
+        if self.connection is None or self.connection.sock is None:
+            raise ConnectionError("C5 connection closed before renewal. Wait for lease expiry before retrying.")
+        if self.rpc(RENEW, struct.pack("<I", ttl)):
+            self.close()
+            raise ValueError("Invalid lease renewal response")
 
     def release(self):
-        if self.lease:
-            self.rpc(RELEASE)
+        if self.lease and self.connection is not None:
+            if self.connection.sock is None:
+                raise ConnectionError("C5 connection closed before release. Wait for lease expiry before retrying.")
+            if self.rpc(RELEASE):
+                self.close()
+                raise ValueError("Invalid lease release response")
             self.lease = 0
 
     @staticmethod

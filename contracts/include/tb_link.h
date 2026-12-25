@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef TB_LINK_USE_ESP_ROM_CRC32
+#include "esp_rom_crc.h"
+#endif
 
 #define TB_LINK_FRAME_BYTES 1024u
 #define TB_LINK_DATA_MAX 1000u
@@ -67,6 +70,9 @@ static inline void tb_link_put32(uint8_t *p, uint32_t value)
 
 static inline uint32_t tb_link_crc32(const uint8_t *data, size_t size)
 {
+#ifdef TB_LINK_USE_ESP_ROM_CRC32
+    return esp_rom_crc32_le(0, data, size);
+#else
     uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < size; ++i) {
         crc ^= data[i];
@@ -74,6 +80,7 @@ static inline uint32_t tb_link_crc32(const uint8_t *data, size_t size)
             crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)-(int32_t)(crc & 1u));
     }
     return crc ^ 0xffffffffu;
+#endif
 }
 
 static inline bool tb_link_frame_valid(const struct tb_link_frame *frame)

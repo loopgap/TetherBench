@@ -183,6 +183,8 @@ bool tb_bridge_link_wait_ready(uint32_t timeout_ms)
 
 void tb_bridge_link_release_ready(void)
 {
+    /* Without SPI clocks the C5 keeps this transaction queued and IRQ high. */
+    if (ready_reserved && gpio_get_level(GPIO_NUM_20) == 1) (void)xSemaphoreGive(ready_signal);
     ready_reserved = false;
 }
 

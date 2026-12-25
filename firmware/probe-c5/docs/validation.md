@@ -487,3 +487,37 @@ C5 目标编译通过或当前三设备 HIL 通过。
 专项 **1/1** 通过：默认 profile 被拒绝，主机开发模式可通过，定义
 `ESP_PLATFORM=1` 后不能用 `PROBE_BOARD_PROFILE_REQUIRED=0` 绕过。正式 ESP-IDF
 目标编译也到达同一安全门禁；该 profile 尚未补齐，不能生成可运行 C5 固件。
+
+同日后续 P4 隔离全量源码构建已完成 **817/817**，与本节较早记录的 WinError 623 失败是两次独立尝试；Windows DLL relocation 根因仍未确定。当前工作站只读 C5 UDP discovery 返回空列表，P4 应用 CDC `303A:4001` 仍未枚举，因此本轮没有运行单板 C5 TLS HIL 或 P4/C5 Gateway HIL。COM7/8 10 秒被动复采成功打开两个端口，但 `two-c5-20261222T155631.464181Z-ap.log` 与 `two-c5-20261222T155631.464181Z-sta.log` 均为 **0 B**，验证器因缺少 AP 802.11ax/20 MHz 关联记录退出 1；这仍不能判定无线链路通过或失败。当前主机回归 `python firmware/probe-c5/tools/test_core.py` 为 **55/55**；该结果验证未知 RPC 后不重放清理请求等软件行为，不替代实体设备 HIL。
+
+## 2026-12-23 双 C5 无线重连通过，当前源码构建受板级配置限制
+
+本机证据位于 `build/idf-hil-20261223/`。COM7/AP 与 COM8/STA 首次同步被动采集 60 秒，两端各 **0 B**，`paired-capture-host.json` 记录 `inconclusive`。随后先打开 COM8 被动监听 65 秒，再用 `serial_log.py --port COM7 --reset --seconds 60` 经 RTS 复位 AP 一次。重叠采集得到 `ap-start.log` **8,989 B** 和 `sta-listen.log` **5,357 B**。
+
+AP 启动日志显示 `tetherbench_probe_c5`、`0.0.1-alpha`、ESP-IDF `v6.1.1`，ELF SHA-256 前缀 `afd24d15a` 与 12 月 12 日归档的 AP 正式 v6 镜像一致。AP 记录了 STA 首次加入后离开（原因 49）。STA 第二次以 802.11ax、20 MHz 加入后，AP 通过 DHCP 分配地址 `192.168.4.2`。STA 端在就绪前记录一次断连（原因 209），重连后报告信道 6、BW20、`PHY=HE20` 和同一 IPv4 地址。STA 记录的 BSSID 与 AP 的 SoftAP MAC 均为 `d0:cf:13:e7:8a:99`。就绪后至采集结束，两端均无再次断连记录。
+
+`verify_two_c5_link.py` 在 12 月 17 日和 23 日的配对日志上均通过，双方都记录接入点地址时会核对 BSSID。本次结果见 `wireless-result.json`。用 `loadC5Profiles` 核对了 `gateway-chain.json` 中的身份，`c5-ap` 对应 `c5-d0cf13e78a98`，`c5-sta` 对应 `c5-cc68c72daab4`。P4 应用 CDC `303A:4001` 仍未枚举，实机应用 RPC、租约和目标操作仍待验收。
+
+ESP-IDF `v6.1.1` 使用 `idf.py --no-ccache` 隔离构建 C5，因静态 SWD 引脚及目标 UART 的 TX、RX 和控制器号仍未填写，`main/board_profile.h:42` 触发编译保护，`idf.py` 退出 **2**（`c5-build.log`）。本轮未烧录 C5。主机 `test_core.py` 的 C 自检和 **83/83** 项 Python 回归通过，含主套件 67 项（其中双 C5 13 项）、pyOCD 传输 7 项和 SWD 工具 9 项，详见 `c5-host.log`。
+
+## 2026-12-25 C5 信道回退与 P4 SPI 诊断
+
+**主机回归与 AP、STA 两种配置的组件编译通过。AP 完整构建仍受板级引脚配置限制，未部署新版 C5。** 本轮经 P4 采集的实机时延来自板上原有 C5 固件，无法据此量化下列改动的收益。
+
+- `BAND_PREPARE` 对原信道和候选信道使用同一许可列表。驱动读取信道失败时返回 0，避免把无效值当成可回退的信道。STA 回退时重新核对有效 IPv4、HE20 和所关联 AP 的信道。SoftAP 检查自身就绪状态和实际信道，不要求已有客户端重新关联。
+- 设备处理 `BAND_PREPARE` 和 `BAND_CONFIRM` 时会核对实际关联。模型复现了射频在信道 6、STA 仍关联信道 11 的错误准备。修复后，未就绪或所关联 AP 的信道不符时返回 `TB_STATE`，保留原阶段。切换后还要同时核对射频信道、关联信道与候选信道。SoftAP 获取站点列表失败、列表为空、存在不支持 11ax 的站点或最弱信号为 −81 dBm 时均拒绝确认。全部支持 11ax 且最弱信号达到 −80 dBm 时允许确认。
+- `link_service_task` 只为有效的 PING 请求采集诊断。主机测试依次送入分片写请求、空轮询、读请求、非空 PING 和带响应标志的 PING，均未触发诊断读取。随后一次合法 PING 读取五项数据，返回的 8 字节逐字节匹配。空轮询仍清理到期分片与序号，每轮仍检查对端连接是否过期。
+
+从仓库根目录执行 `python -B firmware/probe-c5/tools/test_core.py`，C 自检和 **99/99** 项 Python 测试通过。主机模型还验证了两端较差评分改善 9 分时拒绝、改善 10 分时接受，PREPARE 满 5 秒后拒绝提交，驻留满 30 秒且样本年龄恰为 30 秒时允许再次准备。回退测试覆盖 HE20 丢失、驱动查询失败、租约释放和到期。
+
+本机证据位于 `build/p4-timing-20261225/`。主机最终回归见 `qa/.qa-evidence/007/`。AP、STA 的 `project_description.json` 均记录 ESP-IDF `v6.1.1` 和目标 `esp32c5`。`probe_core`、`probe_wifi`、`probe_service`、`probe_dap` 四个组件在两种配置下均生成静态库。AP 全量构建在 `main/board_profile.h:42` 因静态引脚未填全而失败，STA 仅构建组件。修正关联信道校验后，两种角色都重新编译并链接了服务组件。分别见 `ap-build.log`、`ap-final.log` 和 `sta-final.log`。未绕过编译保护，未执行实机切频或回退。
+
+## 2026-12-25 Wi-Fi 事件期限与 DAP 批命令
+
+主机模型使完成事件先于定时检查到达。单轮扫描在 5,000 ms 完成时接受，5,001 ms 时丢弃。停止扫描失败后，迟到的成功回调也无法恢复已过期的结果。STA 关联后 9,999 ms 收到地址时就绪，10,000 ms 和 10,001 ms 时拒绝迟到地址并安排重连。已就绪的 STA 可以正常续租。
+
+修复前，SWD 子段用完 250 ms 后仍可能切换 SWDIO 方向，ExecuteCommands 也可能继续执行 Connect。修复后，模型在 249,999 µs 时正常执行，在 250,000 µs 时停止后续操作并释放 SWD。另用一次 RDBUFF FAULT 检查未到期时仍能正确定位后续 INFO。Arm 解析器通过 2,066 个已接受输入的响应边界检查。
+
+ESP-IDF v6.1.1 在 AP 和 STA 配置下复核了 `probe_core`、`probe_wifi`、`probe_service` 和 `probe_dap`，最后重新编译两端的 `DAP.c` 并链接静态库。构建日志位于 `build/p4-timing-20261225/functional-qa/`。完整应用仍缺少已确认的静态板级配置。未烧录、切频或操作实体目标。
+
+12 月 26 日独立导出提交范围后，C 自检、Python **90/90** 和安装版 pyOCD 0.46.1 **7/7** 通过。上节工作区 **99/99** 中另外 9 项依赖本地直连模型，不计入经 P4 的验收。实机运行的是已验证的 AP 和 STA v6 应用。最后保留的两份 4 MiB 整片读回来自 v5，单独恢复整片会回到旧版。

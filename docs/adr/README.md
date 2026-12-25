@@ -14,6 +14,7 @@
 - [0012：Gateway 跨实现资源上限](0012-gateway-resource-limits.md)：统一活动连接、并发请求及绝对接收期限，避免移植实现资源边界漂移。
 - [0013：Node 静态资源内存缓存](0013-node-static-asset-cache.md)：对六个固定控制台资源缓存 Buffer，并通过文件元数据变化刷新。
 - [0014：DAP TCP 输入缓冲](0014-dap-tcp-input-buffer.md)：使用按需分配的固定容量输入队列，减少碎片帧追加时的重复复制。
+- [0015：P4 原生 USB DAP](0015-p4-native-dap.md) 规定设备身份、独占租约与断连回收。
 
 > 编号说明：0010 与 0011 是 `feat/product-maturity` 与 `codex/integration-20261201`
 > 两个分支并行开发时编号撞车的归并结果——两侧各自新增的 0003/0004 在此重新编号，

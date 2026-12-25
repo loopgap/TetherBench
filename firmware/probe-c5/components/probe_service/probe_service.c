@@ -353,10 +353,12 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
             return TB_BUSY;
         return tb_wifi_scan(out, size, now);
     case TB_BAND_PREPARE: {
-        if (f->size != 60 || tb_u16(p + 10) || p[9] != tb_wifi_channel())
+        if (f->size != 60 || tb_u16(p + 10) || !p[9] || p[9] != tb_wifi_channel())
             return TB_INVALID;
         if (tb_ota_busy() || tb_target_ota_busy())
             return TB_BUSY;
+        if (!tb_wifi_ready_on_channel(p[9]))
+            return TB_STATE;
         bool busy;
         enum tb_status status = io_busy_except(0, &busy);
         if (status != TB_OK)
@@ -379,11 +381,13 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
     }
     case TB_BAND_COMMIT:
         return f->size == 12 ? tb_band_commit(&band, now, tb_u64(p), tb_u32(p + 8)) : TB_INVALID;
-    case TB_BAND_CONFIRM:
+    case TB_BAND_CONFIRM: {
         if (f->size != 8)
             return TB_INVALID;
-        return tb_band_confirm(&band, now, tb_u64(p), tb_wifi_ready(), tb_wifi_channel(), tb_wifi_rssi(),
+        uint8_t channel = tb_wifi_channel();
+        return tb_band_confirm(&band, now, tb_u64(p), tb_wifi_ready_on_channel(channel), channel, tb_wifi_rssi(),
                                tb_wifi_he20());
+    }
     case TB_BAND_CANCEL:
         return f->size == 8 ? tb_band_cancel(&band, now, tb_u64(p)) : TB_INVALID;
     case TB_BAND_FINALIZE:
@@ -973,14 +977,18 @@ static void link_service_task(void *arg)
             continue;
         }
         transport_failed = false;
-        memset(ping, 0, sizeof(ping));
-        ping[0] = tb_wifi_is_ap() ? 1 : 0;
-        ping[1] = (uint8_t)tb_probe_link_get_profile();
-        ping[2] = tb_wifi_ready() ? 1 : 0;
-        ping[3] = tb_wifi_channel();
-        ping[4] = (uint8_t)(int8_t)tb_wifi_rssi();
-        tb_link_service_process(&link_service, status == TB_LINK_OK ? &inbound : NULL, now_ms(), ping, link_rpc, NULL,
-                                &outbound);
+        const struct tb_link_frame *request = status == TB_LINK_OK ? &inbound : NULL;
+        // A decoded PING with zero total also has zero offset and length.
+        bool is_ping = request && request->op == TB_LINK_PING && !request->flags && !request->total;
+        if (is_ping) {
+            memset(ping, 0, sizeof(ping));
+            ping[0] = tb_wifi_is_ap() ? 1 : 0;
+            ping[1] = (uint8_t)tb_probe_link_get_profile();
+            ping[2] = tb_wifi_ready() ? 1 : 0;
+            ping[3] = tb_wifi_channel();
+            ping[4] = (uint8_t)(int8_t)tb_wifi_rssi();
+        }
+        tb_link_service_process(&link_service, request, now_ms(), is_ping ? ping : NULL, link_rpc, NULL, &outbound);
         outbound_valid = tb_link_frame_valid(&outbound);
         if (!outbound_valid)
             memset(&outbound, 0, sizeof(outbound));

@@ -1,10 +1,10 @@
 # Probe C5
 
-共享 ESP32-C5 N4 固件使用 ESP-IDF 6.1.1 组件构建，版本读取根目录 `VERSION`。已实现 TLS 二进制 RPC、UDP 发现、独占租约、可配置 SWD/UART/SPI/I2C、官方 Arm CMSIS-DAP 核心、签名双槽 OTA，以及外部 MCU 的 UART/SPI OTA 转发与恢复锁。Gateway 已实现双 STA 共同信道测量与协调；C5 AP+STA 协商、目标 MCU bootloader 闭环和真实 USB 枚举尚未完成。
+共享 ESP32-C5 N4 固件使用 ESP-IDF 6.1.1 组件构建，版本读取根目录 `VERSION`。已实现 TLS 二进制 RPC、UDP 发现、独占租约、可配置 SWD/UART/SPI/I2C、官方 Arm CMSIS-DAP 核心、签名双槽 OTA，以及外部 MCU 的 UART/SPI OTA 转发与恢复锁。两块 C5 的 AP/STA 无线关联已通过 HE20 实测。[P4 应用 CDC](../bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)已通过双路预检和无线 DAP_Info 实测。Gateway 已实现双 STA 共同信道测量与协调，AP/STA 自动切频和目标 MCU bootloader 闭环仍待验收。
 
 跨工程入口：[C5 契约](../../contracts/probe-c5.md)。详细字段和恢复行为：[协议](docs/protocol.md)。Wireless-Tag TINY 排针与 P4/SWD 接线：[板级引脚配置](../../contracts/wt-tiny-pin-profile.md)。编程及格式规范：[C5 编程规范](docs/coding-standards.md)。验证结果：[验收记录](docs/validation.md)。第三方版本及补丁：[CMSIS-DAP 来源](third_party/CMSIS-DAP/UPSTREAM.md)。
 
-`main/` 仅保留 ESP-IDF 应用入口；`components/` 按核心协议、Wi-Fi、总线、CMSIS-DAP、C5 OTA 和 RPC 装配分层，每个组件自行声明依赖；`third_party/` 保存固定上游源码；`tools/`、`tests/` 和 `docs/` 分别保存工程工具、回归和契约记录。`.local/` 的凭据、私钥、Flash 备份和本机配置，以及 `build/` 的编译输出均不提交。当前板卡为 `WT9932C5-TINY` N4。GPIO8→SWDIO、GPIO9→SWCLK 的 F405 只读 SWD/DAP 已验收；源码中的完整静态 profile 仍因 UART、NRST、JTAG 和电源控制未完成验证而保留未配置状态。P4/SWD profile 与验收边界以[板级引脚配置](../../contracts/wt-tiny-pin-profile.md)为准；P4/SPI 波形和误帧率仍待验收。
+`main/` 包含 ESP-IDF 应用入口和静态板级配置。`components/` 按核心协议、Wi-Fi、总线、CMSIS-DAP、C5 OTA 和 RPC 装配分层，每个组件自行声明依赖。`third_party/` 保存固定上游源码。`tools/`、`tests/` 和 `docs/` 分别保存工程工具、回归和契约记录。`.local/` 的凭据、私钥、Flash 备份和本机配置，以及 `build/` 的编译输出均不提交。当前板卡为 `WT9932C5-TINY` N4。F405 已实测运行时配置的 GPIO8（SWDIO）和 GPIO9（SWCLK）。静态配置中的 SWD 引脚及目标 UART 的 TX、RX 和控制器号仍未填写，当前 ESP-IDF 构建会在 `main/board_profile.h` 停止。接线以[板级引脚配置](../../contracts/wt-tiny-pin-profile.md)为准，P4/SPI 波形和误帧率仍待验收。
 
 STA 模式先读取并启动 Windows 已配置的热点，再生成本机凭据和构建。AP 模式直接运行 `provision.py --ap`，不要求热点配置。WinRT 热点脚本需要 Windows PowerShell 5。下面 `<你的 IDF Python>` 指本机 ESP-IDF 的 Python 解释器（激活 IDF 后由 `IDF_PYTHON_ENV_PATH` 决定，见 [`docs/development/environment.md`](../../docs/development/environment.md)）；仓库不记录任何机器的安装路径：
 
@@ -33,21 +33,27 @@ AP 向 STA 发起 TLS RPC 时，可在被忽略的 `.local/peer.json` 配置对�
 
 芯片身份探测不能区分两块都为 ESP32-C5 的 AP 与 STA；同时接入 AP C5 和从机 C5 时必须按板卡角色显式传入 `-Port COMx`，并先用对应角色的 `provision.py --ap` 或 STA 配置生成 `.local/device_config.h`。P4 会被 chip-id 检查拒绝，不会被 C5 刷写入口覆盖。
 
-主机回归需要 C 编译器和包含 `cryptography` 的 Python 环境；本机已有的 IDF Python 满足此条件。`test_core.py` 编译可移植 C 用例、运行 pyOCD 传输测试，并自动收集 `tests/` 的全部 Python 回归。此入口不访问真实串口或 C5，CI 也运行同一入口。
+主机回归需要 C 编译器和安装了 `cryptography` 的 Python 环境。迭代时先从仓库根目录运行受影响的测试。例如，改动 TCP 传输时运行 `python -B firmware/probe-c5/tools/test_pyocd_transport.py`，改动服务策略时运行 `python -B -m unittest discover -s firmware/probe-c5/tests -p test_service_policy.py`。
 
-本轮跨工程检查、固件构建及硬件复验的结果与边界见[分支验证记录](../../docs/development/branch-validation-2026-11-29.md)。
-
-```powershell
-$env:CC='D:/mingw64/bin/gcc.exe'
-& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/test_core.py
-npm run check
-```
-
-以下命令单独用于实际设备发现和验收：
+验收时运行一次完整的 `test_core.py`。它包含上述测试、可移植 C 自检和 `tests/` 下的全部 Python 回归，不访问真实串口。共用的核心目标文件只在本轮临时目录中复用，退出时自动清理。CI 另用 `test_pyocd_installed.py` 检查已安装的 pyOCD。涉及共享协议或 Gateway 的变更还需运行 `npm run check`。
 
 ```powershell
-& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/client.py discover
-& 'C:/Espressif/tools/python/v6.1.1/venv/Scripts/python.exe' firmware/probe-c5/tools/hil.py --host <设备地址>
+python -B firmware/probe-c5/tools/test_core.py
 ```
 
-真机检查工具不分配目标脚。SWD 实际波形、总线电气质量、OTA 掉电和双 C5 切频仍需对应实验。其他芯片的 QEMU 结果不能证明 C5 硬件行为。当前没有启用不可逆 eFuse 配置；应用层签名更新不替代量产安全启动、防物理读出和防降级。
+双 C5 无线验收时先按角色核对当前串口，使用 `hil_two_c5.py` 被动采集。它和离线验证器 `verify_two_c5_link.py` 均输出两份日志的路径和字节数。通过时返回 `passed` 并退出 0。缺少关联或就绪证据（包括空日志）返回 `inconclusive`，身份冲突或就绪后断连返回 `failed`，两者均退出 1。
+
+```powershell
+& '<你的 IDF Python>/Scripts/python.exe' firmware/probe-c5/tools/hil_two_c5.py --ap-port <AP端口> --sta-port <STA端口> --seconds 60
+```
+
+单板直连验收需要电脑能访问设备，并备好该设备的 `device.json` 和同目录的 `server.crt`。先运行只读预检，依次验证 INFO、CONFIG 和 OTA_STATUS。
+
+```powershell
+& '<你的 IDF Python>/Scripts/python.exe' firmware/probe-c5/tools/client.py discover --broadcast <当前子网广播地址>
+& '<你的 IDF Python>/Scripts/python.exe' firmware/probe-c5/tools/hil.py --host <设备地址> --credentials <设备配置目录>/device.json --preflight-only
+```
+
+预检通过并确认设备可独占后，去掉 `--preflight-only` 运行主动检查。工具会申请、续期和释放租约，验证 DAP INFO、保留引脚拒绝及空引脚配置。若 RPC 结果未知，停止请求并等租约到期后再核对设备状态。
+
+SWD 实际波形、总线电气质量、OTA 掉电和双 C5 切频仍需对应实验。其他芯片的 QEMU 结果不能证明 C5 硬件行为。当前没有启用不可逆 eFuse 配置；应用层签名更新不替代量产安全启动、防物理读出和防降级。

@@ -1,10 +1,15 @@
+import contextlib
+import io
+import json
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
-from hil_two_c5 import capture_and_verify
+from hil_two_c5 import capture_and_verify, main
+from verify_two_c5_link import LinkVerificationError
 
 
 AP = (
@@ -76,6 +81,7 @@ class TwoC5HILTests(unittest.TestCase):
                 timestamp="test",
             )
             self.assertEqual(result["result"], "passed")
+            self.assertEqual(result["logBytes"], {"ap": len(AP), "sta": len(STA)})
             self.assertEqual(serial.opened, ["COM7", "COM8"])
             self.assertTrue(all(port.closed for port in serial.ports))
             self.assertEqual(pathlib.Path(result["logs"]["ap"]).read_bytes(), AP)
@@ -134,7 +140,7 @@ class TwoC5HILTests(unittest.TestCase):
         self.assertEqual(serial.opened, ["COM7"])
         self.assertTrue(all(port.closed for port in serial.ports))
 
-    def test_empty_capture_fails_and_keeps_both_logs(self):
+    def test_empty_capture_is_inconclusive_and_keeps_both_logs(self):
         serial = FakeSerialModule()
         serial_factory = serial.Serial
 
@@ -152,7 +158,7 @@ class TwoC5HILTests(unittest.TestCase):
         serial.Serial = empty_serial
         clock = FakeClock()
         with tempfile.TemporaryDirectory() as output:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(LinkVerificationError) as caught:
                 capture_and_verify(
                     "COM7", "COM8", seconds=1, output_dir=output,
                     serial_module=serial, monotonic=clock.monotonic, sleep=clock.sleep,
@@ -160,6 +166,15 @@ class TwoC5HILTests(unittest.TestCase):
                 )
             self.assertEqual((pathlib.Path(output) / "two-c5-empty-ap.log").read_bytes(), b"")
             self.assertEqual((pathlib.Path(output) / "two-c5-empty-sta.log").read_bytes(), b"")
+            stdout = io.StringIO()
+            with patch.object(sys, "argv", ["hil_two_c5.py", "--ap-port", "COM7", "--sta-port", "COM8"]), \
+                    patch("hil_two_c5.capture_and_verify", side_effect=caught.exception), contextlib.redirect_stdout(stdout):
+                self.assertEqual(main(), 1)
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["result"], "inconclusive")
+            self.assertEqual(report["logBytes"], {"ap": 0, "sta": 0})
+            for role in ("ap", "sta"):
+                self.assertEqual(report["logs"][role], str(pathlib.Path(output) / f"two-c5-empty-{role}.log"))
         self.assertTrue(all(port.closed for port in serial.ports))
 
     def test_failed_link_keeps_logs_without_a_pass_result(self):
@@ -181,7 +196,7 @@ class TwoC5HILTests(unittest.TestCase):
         serial.Serial = mismatched_serial
         clock = FakeClock()
         with tempfile.TemporaryDirectory() as output:
-            with self.assertRaisesRegex(RuntimeError, "AP saw"):
+            with self.assertRaisesRegex(LinkVerificationError, "AP saw") as caught:
                 capture_and_verify(
                     "COM7",
                     "COM8",
@@ -193,6 +208,8 @@ class TwoC5HILTests(unittest.TestCase):
                     timestamp="failure",
                 )
             self.assertTrue((pathlib.Path(output) / "two-c5-failure-ap.log").exists())
+            self.assertEqual(caught.exception.report["result"], "failed")
+            self.assertEqual(caught.exception.report["logBytes"], {"ap": len(AP), "sta": len(STA)})
             self.assertFalse(list(pathlib.Path(output).glob("*.json")))
         self.assertTrue(all(port.closed for port in serial.ports))
 

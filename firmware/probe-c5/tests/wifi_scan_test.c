@@ -17,7 +17,8 @@ struct esp_netif
 static struct esp_netif test_netif;
 static unsigned disconnect_calls, connect_calls, sta_ap_info_calls, sta_config_calls;
 static bool saw_lost_ip_registration;
-static esp_err_t connect_result, config_result;
+static esp_err_t connect_result, config_result, channel_result, station_list_result;
+static wifi_sta_list_t ap_stations;
 static wifi_config_t sta_config;
 static uint8_t radio_channel, sta_ap_channel;
 
@@ -122,7 +123,7 @@ esp_err_t esp_wifi_get_channel(uint8_t *primary, wifi_second_chan_t *secondary)
 {
     *primary = radio_channel;
     *secondary = WIFI_SECOND_CHAN_NONE;
-    return ESP_OK;
+    return channel_result;
 }
 esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *record)
 {
@@ -172,6 +173,9 @@ static void reset_test_state(void)
     disconnect_calls = connect_calls = sta_ap_info_calls = sta_config_calls = 0;
     connect_result = ESP_OK;
     config_result = ESP_OK;
+    channel_result = ESP_OK;
+    station_list_result = ESP_FAIL;
+    ap_stations = (wifi_sta_list_t){0};
     start_result = stop_result = records_result = clear_result = ESP_OK;
     phymode_result = ESP_FAIL;
     phymode_value = WIFI_PHY_MODE_HT20;
@@ -181,6 +185,7 @@ static void reset_test_state(void)
 
 static void finish_scan(uint32_t status, uint64_t now)
 {
+    timer_us = now * 1000;
     event_status = status;
     wifi_event_sta_scan_done_t event_data = {.status = status};
     event(NULL, WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &event_data);
@@ -248,8 +253,9 @@ esp_err_t esp_wifi_disconnect(void)
 
 esp_err_t esp_wifi_ap_get_sta_list(wifi_sta_list_t *stations)
 {
-    (void)stations;
-    return ESP_FAIL;
+    if (station_list_result == ESP_OK)
+        *stations = ap_stations;
+    return station_list_result;
 }
 
 esp_err_t esp_wifi_ap_get_sta_aid(const uint8_t mac[6], uint16_t *aid)
@@ -303,7 +309,25 @@ static void test_timeout_stop_clears_list(void)
     assert(!ap_list_allocated);
 }
 
-static void test_timeout_stop_failure_preserves_scan(void)
+static void test_scan_deadline_uses_event_time_before_tick(void)
+{
+    reset_test_state();
+    uint8_t output[512];
+    size_t size = 0;
+    assert(tb_wifi_scan(output, &size, 100) == TB_BUSY);
+    timer_us = 5100000;
+    wifi_event_sta_scan_done_t done = {.status = 0};
+    event(NULL, WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &done);
+    tb_wifi_tick(5101);
+    assert(record_reads == 1 && scan_starts == 2);
+    finish_scan(0, 10102);
+    assert(record_reads == 1 && scan_starts == 2 && scan_stops == 0);
+    assert(list_clears == 1 && !ap_list_allocated && !scanned);
+    assert(tb_wifi_scan(output, &size, 10103) == TB_BUSY);
+    assert(scan_starts == 3 && scan_count == 0 && scan_round == 0);
+}
+
+static void test_timeout_stop_failure_waits_to_clear_list(void)
 {
     reset_test_state();
     uint8_t output[512];
@@ -315,8 +339,8 @@ static void test_timeout_stop_failure_preserves_scan(void)
     assert(list_clears == 0);
     assert(ap_list_allocated);
     finish_scan(0, 5102);
-    assert(record_reads == 1);
-    assert(scan_starts == 2 && ap_list_allocated);
+    assert(record_reads == 0 && scan_starts == 1);
+    assert(list_clears == 1 && !ap_list_allocated && !scanning && !scanned);
 }
 
 static void test_start_failure_does_not_clear_unallocated_list(void)
@@ -491,6 +515,33 @@ static void test_he20_ip_cancels_association_timeout(void)
     assert(disconnect_calls == 0);
 }
 
+static void test_dhcp_deadline_before_tick_and_ready_renewal(void)
+{
+    ip_event_got_ip_t got = {.esp_netif = &test_netif, .ip_info = {.ip = {.addr = 0x0100007f}}};
+    for (uint64_t now = 10999; now <= 11001; now++) {
+        reset_test_state();
+        timer_us = 1000000;
+        phymode_result = ESP_OK;
+        phymode_value = WIFI_PHY_MODE_HE20;
+        event(NULL, WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, NULL);
+        timer_us = now * 1000;
+        event(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &got);
+        if (now < 11000) {
+            assert(tb_wifi_ready());
+            timer_us = 30000000;
+            ip_event_got_ip_t renewed = {.esp_netif = &test_netif, .ip_info = {.ip = {.addr = 0x0200007f}}};
+            event(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &renewed);
+            tb_wifi_tick(30000);
+            assert(tb_wifi_ready() && strcmp(ip, "127.0.0.2") == 0 && disconnect_calls == 0);
+        } else {
+            assert(!tb_wifi_ready() && !ip[0]);
+            tb_wifi_tick(now);
+            tb_wifi_tick(now + 1);
+            assert(!associated && disconnect_calls == 1 && retry_at == now + 1000);
+        }
+    }
+}
+
 static void test_lost_ip_waits_for_dhcp_then_reconnects(void)
 {
     test_he20_ip_cancels_association_timeout();
@@ -536,6 +587,35 @@ static void test_ap_scan_is_unsupported(void)
     assert(!scanning);
     assert(scan_starts == 0);
     assert(size == 0);
+    tb_test_wifi_ap = 0;
+}
+
+static enum tb_status confirm_ap(struct tb_band *band)
+{
+    uint8_t channel = tb_wifi_channel();
+    return tb_band_confirm(band, 100, 7, tb_wifi_ready_on_channel(channel), channel, tb_wifi_rssi(), tb_wifi_he20());
+}
+
+static void test_ap_confirm_requires_all_clients_ax_and_adequate_rssi(void)
+{
+    reset_test_state();
+    tb_test_wifi_ap = 1;
+    ready = true;
+    radio_channel = 40;
+    struct tb_band band = {.stage = TB_BAND_SWITCHED, .id = 7, .deadline = 15000, .channel = 40};
+    assert(!tb_wifi_he20() && tb_wifi_rssi() == -127 && confirm_ap(&band) == TB_STATE);
+    station_list_result = ESP_OK;
+    assert(!tb_wifi_he20() && tb_wifi_rssi() == -127 && confirm_ap(&band) == TB_STATE);
+    ap_stations.num = 2;
+    ap_stations.sta[0] = (wifi_sta_info_t){.phy_11ax = true, .rssi = -40};
+    ap_stations.sta[1] = (wifi_sta_info_t){.phy_11ax = false, .rssi = -60};
+    assert(!tb_wifi_he20() && confirm_ap(&band) == TB_STATE);
+    ap_stations.sta[1].phy_11ax = true;
+    ap_stations.sta[1].rssi = -81;
+    assert(tb_wifi_he20() && tb_wifi_rssi() == -81 && confirm_ap(&band) == TB_STATE);
+    assert(band.stage == TB_BAND_SWITCHED && band.deadline == 15000);
+    ap_stations.sta[1].rssi = -80;
+    assert(tb_wifi_rssi() == -80 && confirm_ap(&band) == TB_OK && band.stage == TB_BAND_CONFIRMED);
     tb_test_wifi_ap = 0;
 }
 
@@ -662,6 +742,7 @@ static void test_sta_switch_reconnects_without_he20_on_same_channel(void)
         radio_channel = sta_ap_channel = 6;
         phymode_value = WIFI_PHY_MODE_HT20;
         phymode_result = results[i];
+        assert(!tb_wifi_ready_on_channel(6));
         assert(tb_wifi_switch(6) == TB_OK);
         assert(!tb_wifi_ready() && !associated && !ip[0]);
         assert(disconnect_calls == 1 && connect_calls == 1 && sta_config_calls == 1);
@@ -698,7 +779,10 @@ static void test_sta_switch_requires_fresh_ip_on_requested_channel(void)
     assert(sta_ap_info_calls == 5);
 
     tb_test_wifi_ap = 1;
+    phymode_result = ESP_FAIL;
     assert(tb_wifi_switch(6) == TB_OK && tb_wifi_ready_on_channel(6));
+    channel_result = ESP_FAIL;
+    assert(!tb_wifi_ready_on_channel(6) && !tb_wifi_channel());
     tb_test_wifi_ap = 0;
 }
 
@@ -749,10 +833,12 @@ static void test_sta_inflight_switch_does_not_increase_retry_backoff(void)
 int main(void)
 {
     test_ap_scan_is_unsupported();
+    test_ap_confirm_requires_all_clients_ax_and_adequate_rssi();
     test_get_records_failure_clears_list();
     test_failed_event_clears_without_reading_records();
     test_timeout_stop_clears_list();
-    test_timeout_stop_failure_preserves_scan();
+    test_scan_deadline_uses_event_time_before_tick();
+    test_timeout_stop_failure_waits_to_clear_list();
     test_start_failure_does_not_clear_unallocated_list();
     test_five_successful_rounds_do_not_clear_twice();
     test_non_he20_link_is_rejected_before_dhcp();
@@ -760,6 +846,7 @@ int main(void)
     test_immediate_connect_error_uses_backoff();
     test_connect_in_progress_does_not_repeat_request();
     test_initial_connect_error_uses_backoff();
+    test_dhcp_deadline_before_tick_and_ready_renewal();
     test_lost_ip_waits_for_dhcp_then_reconnects();
     test_sta_switch_preserves_ready_he20_after_csa();
     test_sta_switch_waits_for_csa();

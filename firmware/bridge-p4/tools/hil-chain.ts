@@ -13,6 +13,7 @@ import { P4Bridge } from '../../../apps/gateway/p4-bridge.ts';
 import type { C5DeviceInfo } from '../../../apps/gateway/c5-client.ts';
 import { createC5OtaManifest } from '../../../apps/gateway/c5-ota-manifest.ts';
 import { validateChainPreflight } from './hil-preflight.ts';
+import { checkUnmappedDap, dapInfoReply } from './hil-dap.ts';
 import type { ChainDetail } from './hil-preflight.ts';
 import { HilHttpClient, HilHttpError, detailWhenReady, rebootStaAndRecover } from './hil-recovery.ts';
 import type { HilRequestOptions } from './hil-recovery.ts';
@@ -44,25 +45,156 @@ export async function checkReservedPins(api: HilApi, snapshots: readonly Snapsho
     await renew();
     const after = await api<ChainDetail>('c5/' + profile, 'GET', route);
     assert.deepEqual(after.pins, detail.pins, 'Target CONFIG must remain unchanged for ' + profile);
+    validateChainPreflight(after, detail.info.id, route === 'p4-local', 'active', detail.info.wifi.channel);
   }
+}
+
+export async function tcpDap(port: number, http: HilHttpClient, renewSessions: (force?: boolean) => Promise<void>) {
+  const socket = connect({ host: '127.0.0.1', port });
+  socket.on('error', () => {});
+  socket.setNoDelay(true);
+  try {
+    await once(socket, 'connect');
+    // INFO only: compare the same ordered requests without driving target pins.
+    const requests = [0xf0, 0xfe, 0xff, 1, 2, 4, 0xf1, 3].map((selector) =>
+      Buffer.from([0x44, 0x41, 0x50, 0, 2, 0, 1, 0, 0, selector]));
+    function exchange(batch: Buffer[], split: boolean): Promise<Buffer[]> {
+      return new Promise((resolve, reject) => {
+        let data: Buffer = Buffer.alloc(0);
+        const replies: Buffer[] = [];
+        const cleanup = () => {
+          clearTimeout(timer); socket.off('data', read); socket.off('error', fail); socket.off('close', closed);
+        };
+        const fail = (error: Error) => { cleanup(); socket.destroy(); reject(http.stopUnknown('DAP TCP ' + error.message, error)); };
+        const closed = () => fail(new Error('DAP TCP closed before all responses; no requests were replayed'));
+        const timer = setTimeout(() => fail(new Error('DAP TCP timed out; no requests were replayed')), 30000);
+        const read = (chunk: Buffer) => {
+          try {
+            data = Buffer.concat([data, chunk]);
+            assert(data.length <= batch.length * 1032, 'Oversized DAP TCP response batch');
+            while (data.length >= 8) {
+              const count = data.readUInt16LE(4);
+              assert.equal(data.readUInt32LE(), 0x00504144);
+              assert.equal(data[6], 2); assert.equal(data[7], 0);
+              assert(count >= 2 && count <= 1024, 'Invalid DAP TCP response length');
+              if (data.length < 8 + count) break;
+              assert(replies.length < batch.length, 'Duplicate DAP TCP response');
+              assert.equal(data.toString('hex', 8, 8 + count), dapInfoReply(batch[replies.length][9]),
+                'Unexpected DAP INFO response or order');
+              replies.push(Buffer.from(data.subarray(8, 8 + count))); data = data.subarray(8 + count);
+            }
+            if (replies.length === batch.length) {
+              assert.equal(data.length, 0, 'Unexpected trailing DAP TCP bytes'); cleanup(); resolve(replies);
+            }
+          } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+        };
+        socket.on('data', read); socket.once('error', fail); socket.once('close', closed);
+        const wire = Buffer.concat(batch);
+        if (split) { socket.write(wire.subarray(0, 3)); socket.write(wire.subarray(3, 11)); socket.write(wire.subarray(11)); }
+        else socket.write(wire);
+      });
+    }
+    const sequential: Buffer[] = [];
+    let sequentialMs = 0;
+    for (const request of requests) {
+      await renewSessions();
+      const sequentialStarted = performance.now();
+      sequential.push(...await exchange([request], false));
+      sequentialMs += performance.now() - sequentialStarted;
+    }
+    await renewSessions(true);
+    const pipelinedStarted = performance.now();
+    const pipelined = await exchange(requests, true);
+    const pipelinedMs = performance.now() - pipelinedStarted;
+    assert.deepEqual(pipelined, sequential, 'Sequential and pipelined DAP INFO must match byte for byte and in order');
+    return { requestsPerMode: requests.length, byteIdentical: true, sequentialMs, pipelinedMs, targetIo: false };
+  } finally { socket.destroy(); }
+}
+
+function timings(samples: number[]) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const percentile = (fraction: number) => sorted[Math.ceil(sorted.length * fraction) - 1];
+  return { count: sorted.length, min: sorted[0], median: percentile(0.5),
+    p95: percentile(0.95), p99: percentile(0.99), max: sorted.at(-1) };
+}
+
+function validateSampleCount(count: number) {
+  assert(Number.isInteger(count) && count >= 100 && count <= 6000, 'dap-samples must be 100..6000');
+}
+
+export async function measureDap(count: number, renew: () => Promise<void>, request: (index: number) => Promise<void>,
+  checkLink: (through: number, latencyMs: ReturnType<typeof timings>) =>
+    Promise<{ channel: number; apRssiDbm: number; staRssiDbm: number; pingMs: number }>,
+  now = () => performance.now()) {
+  validateSampleCount(count);
+  const windows = [];
+  const samples: number[] = [], start = now();
+  let offset = 0;
+  while (samples.length < count) {
+    await renew();
+    const before = now();
+    await request(samples.length + 1);
+    samples.push(now() - before);
+    // Keep a short remainder with the preceding window so every P99 has at least 100 samples.
+    const left = count - samples.length;
+    if (!left || (samples.length - offset === 100 && left >= 100)) {
+      const latencyMs = timings(samples.slice(offset));
+      windows.push({ through: samples.length, latencyMs, ...await checkLink(samples.length, latencyMs) });
+      offset = samples.length;
+    }
+  }
+  const elapsedMs = now() - start;
+  return { latencyMs: timings(samples), elapsedMs, requestsPerSecond: count * 1000 / elapsedMs, windows, samplesMs: samples };
+}
+
+const pyocdVersion = '0.46.1';
+const pyocdScript = new URL('../../probe-c5/tools/hil_pyocd.py', import.meta.url);
+
+export function checkPyocdReport(stdout: string, identity: string) {
+  const report = JSON.parse(stdout);
+  assert.deepEqual(report, { pyocd: pyocdVersion, identity, protocolVersion: [2, 1, 2],
+    packetSize: 1024, capabilities: 0x31, targetIo: false }, 'Unexpected pyOCD TCP identity or DAP capabilities');
+  return report;
 }
 
 async function main() {
 const { values } = parseArgs({ options: {
   port: { type: 'string' }, config: { type: 'string' }, ap: { type: 'string' }, sta: { type: 'string' },
   cycles: { type: 'string', default: '20' },
+  'dap-samples': { type: 'string' },
   'preflight-only': { type: 'boolean', default: false },
   'reboot-sta': { type: 'boolean', default: false },
   'pyocd-python': { type: 'string' },
   'ota-image': { type: 'string' }, 'ota-key': { type: 'string' },
 } });
 const cycles = Number(values.cycles);
+const dapSamples = values['dap-samples'] === undefined ? 0 : Number(values['dap-samples']);
+if (values['dap-samples'] !== undefined) {
+  assert(!values['preflight-only'], '--dap-samples requires active HIL');
+  validateSampleCount(dapSamples);
+}
 assert(values.port && values.config && values.ap && values.sta && values.ap !== values.sta,
   'Use --port COMx --config local-gateway.json --ap profile-id --sta profile-id [--preflight-only | --cycles 20 [--reboot-sta]]');
 assert(Number.isInteger(cycles) && cycles >= 1 && cycles <= 1000, 'cycles must be 1..1000');
 assert(Boolean(values['ota-image']) === Boolean(values['ota-key']), 'OTA HIL requires both --ota-image and --ota-key');
-assert(!values['preflight-only'] || !(values['ota-image'] || values['pyocd-python'] || values['reboot-sta']),
+const pyocdPython = values['pyocd-python'];
+assert(!values['preflight-only'] || !(values['ota-image'] || pyocdPython !== undefined || values['reboot-sta']),
   '--preflight-only cannot be combined with OTA or debugger checks or --reboot-sta');
+if (pyocdPython !== undefined) {
+  try {
+    assert(pyocdPython.trim());
+    // Registering an empty TCP endpoint list loads the adapter without opening a connection.
+    const { stdout } = await promisify(execFile)(pyocdPython, ['-B', '-c',
+      'import sys; sys.path.insert(0, sys.argv[1]); from hil_pyocd import register; register({}); import pyocd; print(pyocd.__version__)',
+      fileURLToPath(new URL('.', pyocdScript)),
+    ], { windowsHide: true, timeout: 10000, maxBuffer: 65536 });
+    assert.equal(stdout.trim(), pyocdVersion);
+  } catch {
+    console.error('--pyocd-python requires a working Python interpreter with pyOCD ' + pyocdVersion + ' and the TCP adapter modules');
+    process.exitCode = 1;
+    return;
+  }
+}
 const profiles = await loadC5Profiles(values.config);
 for (const id of [values.ap, values.sta]) assert(profiles.find((profile) => profile.id === id)?.identity, 'A provisioned hardware identity is required for ' + id);
 const registry = new C5Registry(profiles, {
@@ -92,104 +224,34 @@ async function renewSessions(force = false): Promise<void> {
   await renewHilSessions(devices, sessions, (id, sessionId, route) =>
     api<C5Session>('c5/' + id + '/session/' + sessionId + '/renew', 'POST', route), force);
 }
-async function dapInfo(id: string, route: Route): Promise<void> {
+async function dapInfo(id: string, route: Route, record = true): Promise<void> {
   const started = performance.now();
-  const result = await api<{ data: string }>('c5/' + id + '/dap', 'POST', undefined,
+  const result = await api<{ data: string; byteLength: number }>('c5/' + id + '/dap', 'POST', undefined,
     { sessionId: sessions.get(id)!.id, transport: route, data: '00ff' });
-  assert.equal(result.data, '00020004', 'DAP reports a 1024-byte packet');
-  if (route === 'p4-peer') dapTimes.push(performance.now() - started);
-}
-function timings(samples: number[]) {
-  const sorted = [...samples].sort((a, b) => a - b);
-  const percentile = (fraction: number) => sorted[Math.ceil(sorted.length * fraction) - 1];
-  return { count: sorted.length, min: sorted[0], median: percentile(0.5),
-    p95: percentile(0.95), p99: percentile(0.99), max: sorted.at(-1) };
-}
-async function tcpDap(port: number) {
-  const socket = connect({ host: '127.0.0.1', port });
-  socket.on('error', () => {});
-  socket.setNoDelay(true);
-  try {
-    await once(socket, 'connect');
-    // INFO only: compare the same ordered requests without driving target pins.
-    const requests = [0xf0, 0xfe, 0xff, 1, 2, 4, 0xf0, 0xff].map((selector) =>
-      Buffer.from([0x44, 0x41, 0x50, 0, 2, 0, 1, 0, 0, selector]));
-    function exchange(batch: Buffer[], split: boolean): Promise<Buffer[]> {
-      return new Promise((resolve, reject) => {
-        let data: Buffer = Buffer.alloc(0);
-        const replies: Buffer[] = [];
-        const cleanup = () => {
-          clearTimeout(timer); socket.off('data', read); socket.off('error', fail); socket.off('close', closed);
-        };
-        const fail = (error: Error) => { cleanup(); socket.destroy(); reject(error); };
-        const closed = () => fail(new Error('DAP TCP closed before all responses; no requests were replayed'));
-        const timer = setTimeout(() => fail(new Error('DAP TCP timed out; no requests were replayed')), 30000);
-        const read = (chunk: Buffer) => {
-          try {
-            data = Buffer.concat([data, chunk]);
-            assert(data.length <= batch.length * 1032, 'Oversized DAP TCP response batch');
-            while (data.length >= 8) {
-              const count = data.readUInt16LE(4);
-              assert.equal(data.readUInt32LE(), 0x00504144);
-              assert.equal(data[6], 2); assert.equal(data[7], 0);
-              assert(count >= 1 && count <= 1024, 'Invalid DAP TCP response length');
-              if (data.length < 8 + count) break;
-              replies.push(Buffer.from(data.subarray(8, 8 + count))); data = data.subarray(8 + count);
-            }
-            assert(replies.length <= batch.length, 'Duplicate DAP TCP response');
-            if (replies.length === batch.length) {
-              assert.equal(data.length, 0, 'Unexpected trailing DAP TCP bytes'); cleanup(); resolve(replies);
-            }
-          } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
-        };
-        socket.on('data', read); socket.once('error', fail); socket.once('close', closed);
-        const wire = Buffer.concat(batch);
-        if (split) { socket.write(wire.subarray(0, 3)); socket.write(wire.subarray(3, 11)); socket.write(wire.subarray(11)); }
-        else socket.write(wire);
-      });
-    }
-    const sequential: Buffer[] = [];
-    let sequentialMs = 0;
-    for (const request of requests) {
-      await renewSessions();
-      const sequentialStarted = performance.now();
-      sequential.push(...await exchange([request], false));
-      sequentialMs += performance.now() - sequentialStarted;
-    }
-    for (const reply of sequential) {
-      assert.equal(reply[0], 0, 'DAP INFO response command');
-      assert.equal(reply[1], reply.length - 2, 'DAP INFO response length');
-    }
-    assert.equal(sequential[0][2] & 1, 1, 'DAP must advertise SWD');
-    assert.equal(sequential[0][2] & 2, 0, 'JTAG is not implemented');
-    assert.deepEqual(sequential.slice(1, 3).map((reply) => reply.toString('hex')), ['000101', '00020004']);
-    await renewSessions(true);
-    const pipelinedStarted = performance.now();
-    const pipelined = await exchange(requests, true);
-    const pipelinedMs = performance.now() - pipelinedStarted;
-    assert.deepEqual(pipelined, sequential, 'Sequential and pipelined DAP INFO must match byte for byte and in order');
-    return { requestsPerMode: requests.length, byteIdentical: true, sequentialMs, pipelinedMs, targetIo: false };
-  } finally { socket.destroy(); }
+  if (result?.data !== dapInfoReply(0xff) || result.byteLength !== 4)
+    throw http.stopUnknown('Expected a 1024-byte DAP packet', result);
+  if (record && route === 'p4-peer') dapTimes.push(performance.now() - started);
 }
 
+const started = performance.now();
 try {
   await api('p4/connect', 'POST', undefined, { path: values.port });
   stage = 'P4 to AP PING';
-  await api('p4/ping', 'POST');
+  const initialPing = await http.ping();
   const hardware: C5DeviceInfo[] = [];
   const snapshots: Snapshot[] = [];
   for (const { id, route } of devices) {
     stage = 'identity/session/' + id;
     console.error(stage);
     const detail = await detailWhenReady(http, id, route, { retry: !values['preflight-only'] });
-    validateChainPreflight(detail, profiles.find((profile) => profile.id === id)!.identity!, route === 'p4-local');
+    validateChainPreflight(detail, profiles.find((profile) => profile.id === id)!.identity!, route === 'p4-local', 'idle', initialPing.channel);
     hardware.push(detail.info);
     snapshots.push({ profile: id, route, detail });
     console.error(JSON.stringify({ stage: 'identity', profile: id, route, info: detail.info }));
   }
   if (values['preflight-only']) {
-    console.log(JSON.stringify({ result: 'passed', mode: 'preflight-only', snapshots, targetIo: false,
-      checks: ['identity/role', 'STA HE20', 'idle lease/band/OTA', 'four unconfigured target pin maps'],
+    console.log(JSON.stringify({ result: 'passed', mode: 'preflight-only', initialPing, snapshots, targetIo: false,
+      checks: ['identity/role', 'PING/AP/STA channel and IPv4', 'STA HE20', 'idle lease/band/OTA', 'four unconfigured target pin maps'],
       notTested: ['target wiring/voltage', 'target SWD/UART/SPI', 'DAP adapter', 'USB negotiated speed'],
     }, null, 2));
   } else {
@@ -197,27 +259,50 @@ try {
       await renewSessions();
       stage = 'session/DAP/' + id;
       sessions.set(id, await api<C5Session>('c5/' + id + '/session', 'POST', route, undefined, 201));
-      await api('c5/' + id + '/session', 'POST', route, undefined, 409);
+      const duplicate = await api<{ error?: { code?: string } }>('c5/' + id + '/session', 'POST', route, undefined, 409);
+      assert.equal(duplicate.error?.code, 'session_busy', 'Only a competing session proves lease exclusivity');
       await renewSessions();
       await dapInfo(id, route);
       await renewSessions(true);
     }
+    const sta = devices[1];
+    stage = 'DAP commands with unmapped target pins';
+    const dapCoverage = await checkUnmappedDap(http, sta.id, hardware[1].id, sessions.get(sta.id)!.id,
+      renewSessions, initialPing.channel);
+    stage = 'steady wireless DAP_Info';
+    const steadyDap = dapSamples ? await measureDap(dapSamples, renewSessions,
+      (index) => {
+        stage = 'wireless DAP_Info ' + index + '/' + dapSamples;
+        return dapInfo(sta.id, sta.route, false);
+      }, async (through, latencyMs) => {
+        stage = 'link check after DAP_Info ' + through + '/' + dapSamples;
+        await renewSessions();
+        const start = performance.now();
+        const ping = await http.ping();
+        const pingMs = performance.now() - start;
+        const detail = await api<Detail>('c5/' + sta.id, 'GET', sta.route);
+        validateChainPreflight(detail, hardware[1].id, false, 'active', ping.channel);
+        const link = { channel: ping.channel, apRssiDbm: ping.rssiDbm, staRssiDbm: detail.info.wifi.rssi, pingMs };
+        console.error(JSON.stringify({ stage: 'DAP_Info', through, total: dapSamples, latencyMs, ...link }));
+        return link;
+      }) : null;
     stage = 'DAP TCP adapter';
     await renewSessions(true);
-    const sta = devices[1];
     const adapter = await api<{ port: number }>('c5/' + sta.id + '/adapters', 'POST', undefined,
       { sessionId: sessions.get(sta.id)!.id, transport: sta.route, type: 'openocd' }, 201);
     await renewSessions(true);
-    const tcpCrossCheck = await tcpDap(adapter.port);
+    const tcpCrossCheck = await tcpDap(adapter.port, http, renewSessions);
     await renewSessions(true);
     let pyocd: unknown = null;
-    if (values['pyocd-python']) {
+    if (pyocdPython !== undefined) {
       stage = 'pyOCD INFO via P4/wireless';
-      const { stdout } = await promisify(execFile)(values['pyocd-python'], [
-        fileURLToPath(new URL('../../probe-c5/tools/hil_pyocd.py', import.meta.url)),
-        '--identity', sta.id, '--port', String(adapter.port),
-      ], { windowsHide: true, timeout: 30000, maxBuffer: 65536 });
-      pyocd = JSON.parse(stdout);
+      try {
+        const { stdout } = await promisify(execFile)(pyocdPython, [
+          '-B', fileURLToPath(pyocdScript),
+          '--identity', sta.id, '--port', String(adapter.port),
+        ], { windowsHide: true, timeout: 30000, maxBuffer: 65536 });
+        pyocd = checkPyocdReport(stdout, sta.id);
+      } catch (error) { throw http.stopUnknown('pyOCD INFO', error); }
       await renewSessions(true);
     }
     await api('c5/' + sta.id + '/adapters/stop', 'POST', undefined, { sessionId: sessions.get(sta.id)!.id });
@@ -266,11 +351,11 @@ try {
     await renewSessions(true);
     await checkReservedPins(api, snapshots, sessions.get(values.ap)!.id, renewSessions);
     stage = 'sustained PING and wireless DAP';
-    const times: number[] = [], started = performance.now();
+    const times: number[] = [];
     for (let i = 0; i < cycles; i++) {
       await renewSessions();
       const before = performance.now();
-      await api('p4/ping', 'POST');
+      await http.ping();
       times.push(performance.now() - before);
       if (i % 50 === 0) { await renewSessions(); await dapInfo(sta.id, sta.route); }
     }
@@ -278,18 +363,17 @@ try {
     await renewSessions(true);
     await api('p4/disconnect', 'POST');
     await api('p4/connect', 'POST', undefined, { path: values.port });
-    await api('p4/ping', 'POST');
+    const reconnectPing = await http.ping();
     const afterHardware: C5DeviceInfo[] = [];
-    for (const { id, route } of devices) {
+    for (const { profile: id, route, detail: before } of snapshots) {
       const rebound = await api<Detail>('c5/' + id + '/refresh', 'POST', route);
-      assert.equal(rebound.info.id, snapshots.find((snapshot) => snapshot.profile === id)!.detail.info.id);
+      validateChainPreflight(rebound, before.info.id, route === 'p4-local', 'active', reconnectPing.channel);
       sessions.set(id, await api<C5Session>('c5/' + id + '/session/' + sessions.get(id)!.id + '/renew', 'POST', route));
       await dapInfo(id, route);
       await api('c5/' + id + '/session/' + sessions.get(id)!.id, 'DELETE', route);
       sessions.delete(id);
       const detail = await api<Detail>('c5/' + id, 'GET', route);
-      assert.equal(detail.info.leaseActive, false);
-      assert.deepEqual(detail.pins, snapshots.find((snapshot) => snapshot.profile === id)!.detail.pins);
+      validateChainPreflight(detail, before.info.id, route === 'p4-local', 'idle', reconnectPing.channel);
       afterHardware.push(detail.info);
     }
     let staRebootRecovery: unknown = null;
@@ -301,9 +385,10 @@ try {
       });
     }
     console.log(JSON.stringify({ result: 'passed', cycles, elapsedMs: Math.round(performance.now() - started),
-      pingMs: timings(times), wirelessDapInfoMs: timings(dapTimes),
-      hardware, afterHardware, tcpCrossCheck, pyocd, ota, staRebootRecovery, checks: ['identity', 'Wi-Fi HE20', 'status/OTA status/CONFIG', 'lease exclusivity/renew/release',
-        'CMSIS-DAP INFO', 'DAP TCP adapter', 'reserved pin rejection', 'serial reconnect'],
+      initialPing, reconnectPing, dapCoverage, steadyDap, pingMs: timings(times), wirelessDapInfoMs: timings(dapTimes),
+      hardware, afterHardware, tcpCrossCheck, pyocd, ota, staRebootRecovery, checks: ['identity', 'PING/AP/STA channel and IPv4', 'Wi-Fi HE20', 'status/OTA status/CONFIG', 'lease exclusivity/renew/release',
+        'CMSIS-DAP INFO', '3 DAP opcodes executed and 13 rejected with unmapped pins', 'DAP TCP adapter',
+        'reserved pin rejection', 'serial reconnect'],
       notTested: ['USB negotiated speed', 'native USB CMSIS-DAP enumeration', 'target SWD/UART/SPI transactions',
         'OTA install or power-cut recovery', 'AP/STA band switching'],
     }, null, 2));

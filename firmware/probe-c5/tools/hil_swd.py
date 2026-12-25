@@ -1,7 +1,7 @@
-"""Read STM32F405 identity and optionally compare existing Flash through Gateway DAP TCP.
+"""Read STM32F405 identity and optionally compare existing Flash over CMSIS-DAP.
 
-Configure the verified STA pins/session before running this tool. It writes only
-DP/AP access registers; it never halts, resets, or writes target RAM or Flash.
+TCP uses a preconfigured STA session.
+Target writes are limited to DP/AP access registers.
 """
 import argparse
 import hashlib
@@ -21,6 +21,8 @@ FLASH_BASE, FLASH_LIMIT = 0x08000000, 0x08100000
 DBGMCU_IDCODE, UID_BASE, FLASH_SIZE = 0xE0042000, 0x1FFF7A10, 0x1FFF7A22
 # f405_motor/Drivers/CMSIS/Include/core_cm4.h: SCB_BASE and SCB_Type.CPUID offset zero.
 CPUID = 0xE000ED00
+# The installed OpenOCD target/stm32f4x.cfg expects this SWD DP IDCODE.
+STM32F4_DP_IDCODE = 0x2BA01477
 
 
 class SwdError(RuntimeError):
@@ -80,8 +82,9 @@ def parse_ihex(text):
 
 class SwdReader:
     """Strict, single-connection CMSIS-DAP subset; failures never replay a request."""
-    def __init__(self, interface, evidence):
+    def __init__(self, interface, evidence, *, packet_size=1024):
         self.interface, self.evidence = interface, evidence
+        self.packet_size = packet_size
         self.safe, self.stopped, self.disconnect_allowed = True, False, False
         self.connected, self.selected = False, None
 
@@ -94,7 +97,7 @@ class SwdReader:
     def exchange(self, request, label):
         if self.stopped and label != "DAP disconnect":
             raise SwdError("The previous DAP result stopped this run")
-        if not self.safe and label != "DAP disconnect":
+        if not self.safe:
             raise SwdError("Unknown outcome; no further DAP commands are allowed")
         self.evidence["stage"] = label
         entry = {"operation": label, "request": bytes(request).hex()}
@@ -103,7 +106,8 @@ class SwdReader:
         try:
             self.interface.write(request)
             response = bytes(self.interface.read())
-        except OSError as error:
+        except BaseException as error:
+            # USB DeviceError and interruption can also leave a request in flight.
             self.safe = False
             self.stopped = True
             self.disconnect_allowed = False
@@ -116,14 +120,17 @@ class SwdReader:
             self.malformed("Mismatched CMSIS-DAP response for " + label)
         return response
 
-    def status(self, request, label, expected=0):
+    def status(self, request, label, expected=0, size=2):
         response = self.exchange(request, label)
-        if len(response) != 2:
+        if len(response) != size:
             self.malformed("Invalid response length for " + label)
         if response[1] != expected:
+            if response[1] != (0 if request[0] == 2 else 0xFF):
+                self.malformed("Invalid response status for " + label)
             self.stopped = True
             self.disconnect_allowed = True
             raise SwdError(label + " rejected: " + response.hex())
+        return response
 
     def info(self, selector):
         response = self.exchange(bytes((0, selector)), "DAP INFO " + hex(selector))
@@ -206,11 +213,19 @@ class SwdReader:
             result.extend(struct.pack("<" + "I" * len(words), *words))
         return bytes(result[address - start:address - start + count])
 
-    def connect(self, hz):
+    def connect(self, hz, full_dap=False, *, combine_swj=False):
+        if full_dap:
+            self.evidence["fullDap"] = {}
         capabilities, packet_count, packet_size = self.info(0xF0), self.info(0xFE), self.info(0xFF)
-        if not capabilities or not capabilities[0] & 1 or packet_count != b"\x01" or packet_size != b"\x00\x04":
+        if (not capabilities or not capabilities[0] & 1 or packet_count != b"\x01"
+                or packet_size != struct.pack("<H", self.packet_size)):
             raise SwdError("Unexpected C5 CMSIS-DAP capabilities or packet bounds")
-        self.evidence["dap"] = {"capabilities": capabilities.hex(), "packetCount": 1, "packetSize": 1024}
+        self.evidence["dap"] = {"capabilities": capabilities.hex(), "packetCount": 1, "packetSize": self.packet_size}
+        if full_dap:
+            if (capabilities != b"\x31\x00" or self.info(1) != b"TetherBench\0" or
+                    self.info(2) != b"C5 wireless CMSIS-DAP\0" or self.info(4) != b"2.1.2\0"):
+                raise SwdError("Full DAP vectors require the TetherBench C5 CMSIS-DAP 2.1.2 profile")
+            self.status(b"\x01\x00\x01", "DAP HostStatus debugger connected")
         self.status(b"\x02\x01", "SWD connect", 1)
         self.connected = True
         self.evidence["targetIo"] = True
@@ -218,34 +233,82 @@ class SwdReader:
         self.status(b"\x11" + struct.pack("<I", hz), "SWJ clock")
         self.status(b"\x04\x02\x00\x00\x00\x00", "transfer configure without retries")
         self.status(b"\x13\x00", "SWD turnaround configure")
+        if full_dap:
+            pins = self.exchange(b"\x10\x00\x00\x00\x00\x00\x00", "DAP SWJ_Pins read only")
+            if len(pins) != 2 or pins[1] & ~0x83 != 0x20:  # C5 nTRST fixed high, TDI/TDO low.
+                self.malformed("Invalid C5 SWJ_Pins response")
+            self.evidence["fullDap"]["swjPinState"] = pins[1]
+            # Sample before the normal line reset so no partial request reaches the first DP read.
+            sample = self.status(b"\x1d\x01\x88", "DAP SWD_Sequence input", size=3)
+            self.evidence["fullDap"]["swdInputSample"] = sample[2]
         # pyocd 0.46.1 probe/swj.py switch_to_swd(): line reset, 0xe79e LSB first, line reset, idle.
-        for bits, data in ((56, b"\xff" * 7), (16, b"\x9e\xe7"), (56, b"\xff" * 7), (8, b"\x00")):
+        sequence = (b"\xff" * 7, b"\x9e\xe7", b"\xff" * 7, b"\x00")
+        # Keep all 136 cycles on the STA without three wireless gaps during P4 USB setup.
+        if combine_swj:
+            sequence = (b"".join(sequence),)
+        for data in sequence:
+            bits = len(data) * 8
             self.status(bytes((0x12, bits)) + data, "SWJ sequence " + str(bits))
 
-    def identify_target(self):
+    def verify_full_dap(self):
+        self.status(b"\x09\x01\x00", "DAP Delay one microsecond")
+        # C5 DAP_config.h defines RESET_TARGET() as 0, with no physical pulse.
+        reset = self.status(b"\x0a", "DAP ResetTarget stub", size=3)
+        if reset[2] != 0:
+            self.malformed("Unexpected ResetTarget execution flag")
+        self.evidence["fullDap"]["resetTargetExecuted"] = False
+
+        # The Arm WriteABORT handler omits the SWD ACK. Check DP access immediately afterwards.
+        self.status(b"\x08\x00\x00\x00\x00\x00", "DAP WriteABORT zero")
+        response = self.exchange(b"\x06\x00\x02\x00\x02", "DAP TransferBlock DP IDCODE")
+        if len(response) < 4:
+            self.malformed("Truncated DAP TransferBlock header")
+        completed, ack = struct.unpack_from("<HB", response, 1)
+        if completed > 2 or len(response) != 4 + 4 * completed:
+            self.malformed("Invalid DAP TransferBlock count or payload length")
+        if ack in (2, 4, 8) and completed < 2:
+            self.stopped = self.disconnect_allowed = True
+            raise SwdError("DAP TransferBlock failed: ACK=" + hex(ack) + ", completed=" + str(completed))
+        if ack != 1 or completed != 2:
+            self.malformed("Invalid DAP TransferBlock completion")
+        if response[4:] != struct.pack("<II", STM32F4_DP_IDCODE, STM32F4_DP_IDCODE):
+            self.stopped = self.disconnect_allowed = True
+            raise SwdError("DAP TransferBlock DP IDCODE differs from the identified target")
+
+        batch = b"\x7f\x03\x00\xff\x01\x00\x00\x09\x01\x00"
+        expected = b"\x7f\x03\x00\x02" + struct.pack("<H", self.packet_size) + b"\x01\x00\x09\x00"
+        if self.exchange(batch, "DAP ExecuteCommands INFO/HostStatus/Delay") != expected:
+            self.malformed("Invalid DAP ExecuteCommands response")
+
+    def identify_target(self, power_clock=None):
         dp_id = self.read_dp(0)
         self.evidence["dpIdcode"] = hex(dp_id)
-        # The installed OpenOCD target/stm32f4x.cfg expects this STM32F4 SWD DP IDCODE.
-        if dp_id != 0x2BA01477:
+        if dp_id != STM32F4_DP_IDCODE:
             raise SwdError("The connected DP does not match the STM32F4 SWD target")
         self.select(0)
         # pyocd 0.46.1 coresight/dap.py: power_up_debug() and MASKLANE/TRNNORMAL.
         self.write_dp(4, 0x50000F00)
-        deadline = time.monotonic() + 15
+        now = power_clock or time.monotonic
+        started = now()
+        deadline = started + 15
         power_samples = self.evidence["powerStatus"] = []
+        acknowledged = False
         for _ in range(20):
-            if time.monotonic() >= deadline:
+            if now() >= deadline:
                 break
             status = self.read_dp(4)
             power_samples.append(hex(status))
             if status & 0xB2:
                 raise SwdError("DP reports a sticky error; no recovery or retry was sent")
-            if status & 0xA0000000 == 0xA0000000 and time.monotonic() < deadline:
+            acknowledged = status & 0xA0000000 == 0xA0000000
+            if acknowledged:
                 break
-        else:
-            raise SwdError("DP debug/system power acknowledgement was not received")
-        if not power_samples or status & 0xA0000000 != 0xA0000000 or time.monotonic() >= deadline:
+        finished = now()
+        if finished >= deadline:
+            self.evidence["powerTimeoutMs"] = round((finished - started) * 1000, 3)
             raise SwdError("DP power acknowledgement deadline expired")
+        if not acknowledged:
+            raise SwdError("DP debug/system power acknowledgement was not received")
         ap_id = self.read_ap(0xFC)
         self.evidence["ap0Idr"] = hex(ap_id)
         # pyocd 0.46.1 coresight/ap.py: Cortex-M3/M4 AHB-AP IDR, CSW fields, MSTRTYPE bit 29.
@@ -307,13 +370,15 @@ def compare_flash(reader, segments, flash_kib):
             "ranges": [{"start": hex(address), "endExclusive": hex(address + len(data))} for address, data in segments]}
 
 
-def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInterface, duration_seconds=0):
+def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInterface, duration_seconds=0,
+           full_dap=False, *, native_usb=None, power_clock=None):
+    """Own the TCP session. The caller manages an existing 512-byte native USB interface."""
     evidence = {"result": "failed", "identity": identity, "clockHzConfigured": hz, "targetIo": False,
                 "applicationWrites": False, "haltRequested": False, "resetRequested": False,
                 "stage": "input validation", "trace": [], "disconnect": "not connected"}
     reader = interface = None
     try:
-        if not 1000 <= hz <= 4000000:
+        if type(hz) is not int or not 1000 <= hz <= 4000000:
             raise ValueError("SWD clock must be 1000..4000000 Hz")
         if type(duration_seconds) is not int or not 0 <= duration_seconds <= 1800:
             raise ValueError("Duration must be 0 or an integer in 1..1800 seconds")
@@ -325,12 +390,17 @@ def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInter
             if path.stat().st_size > 5 * 1024 * 1024:
                 raise ValueError("HEX file is too large")
             segments = parse_ihex(path.read_text(encoding="ascii"))
-        interface = interface_factory(identity, port)
-        reader = SwdReader(interface, evidence)
-        evidence["stage"] = "TCP open"
-        interface.open()
-        reader.connect(hz)
-        flash_kib = reader.identify_target()
+        if type(full_dap) is not bool:
+            raise ValueError("Full DAP mode must be explicitly enabled with a boolean")
+        if native_usb is None:
+            interface = interface_factory(identity, port)
+            reader = SwdReader(interface, evidence)
+            evidence["stage"] = "TCP open"
+            interface.open()
+        else:
+            reader = SwdReader(native_usb, evidence, packet_size=512)
+        reader.connect(hz, full_dap, combine_swj=native_usb is not None)
+        flash_kib = reader.identify_target(power_clock)
         if segments is not None:
             stability = None
             if duration_seconds:
@@ -349,6 +419,8 @@ def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInter
             finally:
                 if stability is not None:
                     stability["elapsedSeconds"] = round(time.monotonic() - started, 3)
+        if full_dap:
+            reader.verify_full_dap()
         evidence["result"] = "passed"
     except (OSError, ValueError, SwdError) as error:
         evidence["error"] = str(error)
@@ -359,7 +431,7 @@ def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInter
                 try:
                     reader.status(b"\x03", "DAP disconnect")
                     evidence["disconnect"] = "acknowledged"
-                except (OSError, SwdError) as error:
+                except (OSError, ValueError, SwdError) as error:
                     evidence["result"], evidence["disconnect"] = "failed", "unconfirmed"
                     evidence["disconnectError"] = str(error)
             else:
@@ -367,6 +439,9 @@ def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInter
         if interface:
             interface.close()
         evidence["outcomeKnown"] = reader.safe if reader else True
+        if "fullDap" in evidence:
+            evidence["fullDap"]["result"] = evidence["result"]
+            evidence["fullDap"]["opcodesSent"] = sorted({entry["request"][:2] for entry in evidence["trace"]})
     return evidence
 
 
@@ -378,6 +453,8 @@ def main():
     parser.add_argument("--hex", dest="hex_path", help="Compare existing Flash; never program it")
     parser.add_argument("--duration-seconds", type=int, default=0,
                         help="Repeat complete HEX comparisons for 1..1800 seconds; 0 compares once")
+    parser.add_argument("--full-dap", action="store_true",
+                        help="Test all C5 opcodes, including the verified C5 ResetTarget stub, on a wired F405")
     args = parser.parse_args()
     result = verify(**vars(args))
     print(json.dumps(result, indent=2))

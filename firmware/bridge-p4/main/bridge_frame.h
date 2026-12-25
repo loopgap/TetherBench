@@ -14,6 +14,9 @@ enum tb_bridge_opcode {
     TB_BRIDGE_DAP_REQUEST = 1,
     TB_BRIDGE_DAP_RESPONSE = 2,
     TB_BRIDGE_PING = 3,
+    TB_BRIDGE_NATIVE_OPEN = 4,
+    TB_BRIDGE_NATIVE_KEEP = 5,
+    TB_BRIDGE_NATIVE_CLOSE = 6,
     TB_BRIDGE_ERROR = 0x7f,
 };
 
@@ -23,6 +26,8 @@ enum tb_bridge_status {
     TB_BRIDGE_BAD_LENGTH = 2,
     TB_BRIDGE_QUEUE_FULL = 3,
     TB_BRIDGE_LINK_OFFLINE = 4,
+    TB_BRIDGE_BUSY = 5,
+    TB_BRIDGE_UNKNOWN = 6,
 };
 
 struct tb_bridge_frame {

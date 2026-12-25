@@ -9,6 +9,7 @@ import type { ChainDetail } from '../firmware/bridge-p4/tools/hil-preflight.ts';
 
 const ap = { id: 'ap', identity: 'c5-001122334455' }, sta = { id: 'sta', identity: 'c5-112233445566' };
 const session = (id: string): C5Session => ({ id, deviceId: sta.id, deadline: 60000 });
+const ping = { role: 'AP C5', linkProfile: 1, wifiReady: true, channel: 36, rssiDbm: -40 };
 function detail(isAp: boolean): ChainDetail {
   return {
     info: { id: isAp ? ap.identity : sta.identity, board: 'esp32c5-n4', version: 'test', idf: '6.1.1', protocol: 1,
@@ -55,7 +56,7 @@ function fixture(steps: Step[]) {
         }
         if (step.failure === 'json') throw new SyntaxError('Incomplete JSON response');
         active--;
-        return step.data ?? {};
+        return step.data ?? (path === 'p4/ping' ? ping : {});
       } };
     },
   });
@@ -64,6 +65,15 @@ function fixture(steps: Step[]) {
 }
 
 const offline = { error: { code: 'p4_link_offline', message: 'P4/C5 link returned OFFLINE' } };
+
+test('P4 PING rejects a wrong AP, unavailable radio or channel drift during a run', async () => {
+  for (const change of [{ role: 'STA C5' }, { linkProfile: 0 }, { wifiReady: false }, { channel: 0 }, { channel: 6 }]) {
+    const f = fixture([{ path: 'p4/ping' }, { path: 'p4/ping', data: { ...ping, ...change } }]);
+    assert.deepEqual(await f.client.ping(), ping);
+    await assert.rejects(f.client.ping(), /P4 PING/);
+    assert.equal(f.calls.length, 2);
+  }
+});
 
 test('ready detail consumes refresh directly without a duplicate GET', async () => {
   const expected = detail(false), f = fixture([{ path: 'c5/sta/refresh', data: expected }]);
@@ -98,6 +108,27 @@ test('a complete body received after the deadline cannot pass or start another r
   }
 });
 
+test('each HTTP body must finish before its own timeout even if the abort timer is delayed', async () => {
+  const before = fixture([{ path: 'c5/sta/refresh', data: detail(false), headerMs: 1000, bodyMs: 30999 }]);
+  await detailWhenReady(before.client, 'sta', 'p4-peer', { deadline: 90000 });
+  assert.equal(before.client.canContinue, true);
+  const responses = [{ status: 200, data: detail(false) }, { status: 503, data: offline },
+    { status: 409, data: { error: { code: 'p4_identity_mismatch' } } }];
+  for (const response of responses) for (const bodyMs of [31000, 31001]) {
+    const f = fixture([{ path: 'c5/sta/refresh', ...response, headerMs: 1000, bodyMs }]);
+    await assert.rejects(detailWhenReady(f.client, 'sta', 'p4-peer', { deadline: 90000, sleep: f.sleep }),
+      HilRequestUnknownError);
+    assert.equal(f.client.canContinue, false);
+    await assert.rejects(f.client.request('c5/sta/session/owner', 'DELETE'), HilRequestUnknownError);
+    assert.equal(f.calls.length, 1);
+  }
+  const custom = fixture([{ path: 'c5/sta/ota', bodyMs: 189999 }, { path: 'c5/sta/ota', bodyMs: 190000 }]);
+  const request = () => custom.client.request('c5/sta/ota', 'POST', 'p4-peer', undefined, 200, { timeoutMs: 190000 });
+  await request();
+  await assert.rejects(request(), HilRequestUnknownError);
+  assert.equal(custom.client.canContinue, false);
+});
+
 test('deadline expiry during backoff stops before PING or route refresh', async () => {
   const f = fixture([{ path: 'c5/sta/refresh', status: 503, data: offline, bodyMs: 9000 }]);
   await assert.rejects(detailWhenReady(f.client, 'sta', 'p4-peer', { deadline: 10000, sleep: f.sleep }), HilDeadlineError);
@@ -124,6 +155,30 @@ test('explicit HTTP errors have a finite retry count and do not reconnect the po
     const denied = fixture([{ path: 'c5/sta/refresh', status: 409, data: { error: { code: 'p4_identity_mismatch' } } }]);
     await assert.rejects(detailWhenReady(denied.client, 'sta', 'p4-peer', { retry, sleep: denied.sleep }), HilHttpError);
     assert.equal(denied.calls.length, 1);
+  }
+});
+
+test('only explicitly transient P4 errors allow another read-only attempt', async () => {
+  for (const [status, code] of [[502, 'p4_link_offline'], [409, 'p4_queue_timeout'], [409, 'p4_link_busy']] as const) {
+    const expected = detail(false);
+    const f = fixture([
+      { path: 'c5/sta/refresh', status, data: { error: { code } } },
+      { path: 'p4/ping' }, { path: 'c5/sta/refresh', data: expected },
+    ]);
+    assert.equal(await detailWhenReady(f.client, 'sta', 'p4-peer', { sleep: f.sleep }), expected);
+    assert.equal(f.calls.length, 3);
+  }
+});
+
+test('timeouts and ambiguous transport errors stop retries and lease cleanup even after a complete HTTP body', async () => {
+  for (const [status, code] of [[504, 'p4_timeout'], [502, 'p4_link_timeout'], [422, 'probe_10'],
+    [502, 'probe_transport'], [502, 'p4_frame_invalid'], [503, 'p4_disconnected'], [504, undefined]] as const) {
+    const f = fixture([{ path: 'c5/sta/refresh', status, data: { error: { code } } }]);
+    await assert.rejects(detailWhenReady(f.client, 'sta', 'p4-peer', { sleep: f.sleep }), HilRequestUnknownError);
+    assert.equal(f.client.canContinue, false, code);
+    await assert.rejects(f.client.request('c5/sta/session/owner', 'DELETE'), HilRequestUnknownError);
+    assert.equal(f.now, 0, code);
+    assert.equal(f.calls.length, 1, code);
   }
 });
 
@@ -200,13 +255,16 @@ test('binary OTA requests share the same unknown-completion stop as JSON operati
 
 function rebootSteps(): Step[] {
   return [
+    { path: 'p4/ping' },
     { path: 'c5/ap/refresh', data: detail(true) }, { path: 'c5/sta/refresh', data: detail(false) },
-    { path: 'c5/sta/session', status: 201, data: session('reboot-owner') }, { path: 'c5/sta/reboot' },
+    { path: 'c5/sta/session', status: 201, data: session('reboot-owner') },
+    { path: 'c5/sta/reboot', data: { data: '', byteLength: 0 } },
+    { path: 'p4/ping' },
     { path: 'c5/ap/refresh', data: detail(true) },
     { path: 'c5/sta/refresh', status: 503, data: offline },
     { path: 'p4/ping' }, { path: 'c5/sta/refresh', data: detail(false) },
     { path: 'c5/sta/session', status: 201, data: session('recovered-owner') },
-    { path: 'c5/sta/dap', data: { data: '00020004' } },
+    { path: 'c5/sta/dap', data: { data: '00020004', byteLength: 4 } },
     { path: 'c5/sta/session/recovered-owner' }, { path: 'c5/sta/refresh', data: detail(false) },
   ];
 }
@@ -232,22 +290,47 @@ test('optional STA recovery releases AP first, sends one REBOOT and proves new s
   assert.equal(result.dapInfo, '00020004');
 });
 
+test('HTTP 200 with an invalid REBOOT or recovered DAP acknowledgement stops all further RPCs', async () => {
+  for (const [index, data] of [[4, {}], [4, { data: '00', byteLength: 0 }], [4, { data: '', byteLength: 1 }],
+    [11, { data: '00020004' }], [11, { data: '00020002', byteLength: 4 }]] as const) {
+    const steps = rebootSteps();
+    steps[index].data = data;
+    const f = fixture(steps);
+    await assert.rejects(rebootStaAndRecover(f.client, { ap, sta, sessions: new Map(), sleep: f.sleep }), HilRequestUnknownError);
+    assert.equal(f.client.canContinue, false);
+    await assert.rejects(f.client.request('c5/sta/session/cleanup', 'DELETE'), HilRequestUnknownError);
+    assert.equal(f.calls.length, index + 1);
+  }
+});
+
 test('STA reboot never starts if the fresh target/OTA/lease preflight is unsafe', async () => {
   const changes: Array<(value: ChainDetail) => void> = [
     (value) => { value.pins[0].pins[0] = 2; }, (value) => { value.info.leaseActive = true; },
     (value) => { value.info.pendingBoot = true; }, (value) => { value.ota.phase = 1; },
     (value) => { value.info.wifi.he20 = null; }, (value) => { value.info.id = ap.identity; },
+    (value) => { value.info.wifi.channel = 6; }, (value) => { value.info.wifi.ip = '0.0.0.0'; },
   ];
   for (const change of changes) {
     const unsafe = detail(false); change(unsafe);
-    const f = fixture([{ path: 'c5/ap/refresh', data: detail(true) }, { path: 'c5/sta/refresh', data: unsafe }]);
+    const f = fixture([{ path: 'p4/ping' }, { path: 'c5/ap/refresh', data: detail(true) }, { path: 'c5/sta/refresh', data: unsafe }]);
     await assert.rejects(rebootStaAndRecover(f.client, { ap, sta, sessions: new Map(), sleep: f.sleep }));
-    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls.length, 3);
+  }
+});
+
+test('after STA reboot a changed PING or INFO channel blocks the next session and DAP', async () => {
+  for (const index of [5, 6, 8, 9]) {
+    const steps = rebootSteps(), step = steps[index];
+    if (step.path === 'p4/ping') step.data = { ...ping, channel: 6 };
+    else (step.data as ChainDetail).info.wifi.channel = 6;
+    const f = fixture(steps);
+    await assert.rejects(rebootStaAndRecover(f.client, { ap, sta, sessions: new Map(), sleep: f.sleep }), /channel/);
+    assert.equal(f.calls.length, index + 1);
   }
 });
 
 test('a lost REBOOT acknowledgement or later response ends the round without replay or cleanup', async (t) => {
-  for (const failureIndex of [3, 4, 7, 8, 9, 10, 11]) await t.test(`response ${failureIndex}`, async () => {
+  for (const failureIndex of [4, 5, 6, 8, 9, 10, 11, 12, 13]) await t.test(`response ${failureIndex}`, async () => {
     const steps = rebootSteps().slice(0, failureIndex + 1);
     steps[failureIndex].failure = 'json';
     const f = fixture(steps), sessions = new Map<string, C5Session>();
@@ -262,8 +345,8 @@ test('a lost REBOOT acknowledgement or later response ends the round without rep
 
 test('the single 90-second budget includes REBOOT acknowledgement and final idle response body', async () => {
   const steps = rebootSteps();
-  steps[3].bodyMs = 30000;
-  steps[11].bodyMs = 56001;
+  steps[4].bodyMs = 30000;
+  steps.at(-1)!.bodyMs = 56001;
   const f = fixture(steps);
   await assert.rejects(rebootStaAndRecover(f.client, { ap, sta, sessions: new Map(), sleep: f.sleep }), HilDeadlineError);
   assert.equal(f.now, 90001);
