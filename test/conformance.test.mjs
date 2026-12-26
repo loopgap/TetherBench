@@ -1433,20 +1433,22 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
     assert.equal(firstStatus(response), 400, `conflicting Content-Length must yield 400, got ${firstStatus(response)}`);
   });
 
-  it('handles duplicate identical zero Content-Length without weakening bodyless-route priority', async () => {
-    const length = vectors.duplicateContentLength.value;
-    const response = await rawSend([
-      'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
-      rawHost(),
-      `Content-Length: ${length}`,
-      `Content-Length: ${length}`,
-      'Connection: close',
-      '',
-      '',
-    ].join('\r\n'));
-    assert.ok(response.length > 0, 'must answer, not close with zero bytes');
-    assert.ok(vectors.duplicateContentLength.sameValueStatuses.includes(firstStatus(response)),
-      `duplicate identical Content-Length must be rejected or reach the empty-body route; got ${firstStatus(response)}`);
+  it('handles duplicate identical Content-Length without weakening bodyless-route priority', async () => {
+    for (const { body, statuses } of vectors.duplicateContentLength) {
+      const length = Buffer.byteLength(body);
+      const response = await rawSend([
+        'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
+        rawHost(),
+        `Content-Length: ${length}`,
+        `Content-Length: ${length}`,
+        'Connection: close',
+        '',
+        body,
+      ].join('\r\n'));
+      assert.ok(response.length > 0, 'must answer, not close with zero bytes');
+      assert.ok(statuses.includes(firstStatus(response)),
+        `duplicate Content-Length ${length} expected [${statuses}], got ${firstStatus(response)}`);
+    }
   });
 
   it('honors Connection: close in repeated fields and comma-separated options', async () => {
@@ -1468,6 +1470,25 @@ describe(`Gateway conformance (${externalUrl ?? 'node reference'})`, () => {
       assert.match(data.split('\r\n\r\n', 1)[0], /connection:\s*close/i);
       assert.equal(closed, true, 'the connection must close after the first response');
     }
+  });
+
+  it('finishes registration on Connection: close without executing a pipelined DELETE', async () => {
+    const id = uniqueId('close');
+    const body = JSON.stringify({ ...vectors.device, id });
+    const request = [
+      'POST /api/v1/devices HTTP/1.1', rawHost(),
+      `Connection: ${vectors.connectionClose.single}`,
+      'Content-Type: application/json', `Content-Length: ${Buffer.byteLength(body)}`, '',
+      body + `DELETE /api/v1/devices/${id} HTTP/1.1`, rawHost(), '', '',
+    ].join('\r\n');
+    try {
+      const { data, closed } = await rawExchange(Number(new URL(baseUrl).port), request);
+      assert.deepEqual([...data.matchAll(/HTTP\/1\.[01] (\d{3})/g)].map((match) => Number(match[1])), [201]);
+      assert.equal(JSON.parse(rawBodyOf(data)).id, id);
+      assert.equal(closed, true);
+      const listed = await api('/api/v1/devices');
+      assert.ok(listed.body.devices.some((device) => device.id === id), 'pipelined DELETE must not run');
+    } finally { await cleanupDevice(id); }
   });
 
   it('rejects a duplicated Origin header rather than checking only the first', async () => {

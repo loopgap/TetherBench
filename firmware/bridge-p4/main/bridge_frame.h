@@ -28,6 +28,7 @@ enum tb_bridge_status {
     TB_BRIDGE_LINK_OFFLINE = 4,
     TB_BRIDGE_BUSY = 5,
     TB_BRIDGE_UNKNOWN = 6,
+    TB_BRIDGE_SCAN_BUSY = 7,
 };
 
 struct tb_bridge_frame {

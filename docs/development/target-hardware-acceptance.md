@@ -1,6 +1,6 @@
 # 目标板人工接入与验收
 
-更新于 2026-12-25。**经 P4 的双 C5 通信已通过，本轮未调试实体目标。** 此前的 F405 接线曾通过真实 SWD/DAP、23,760 B Flash 比对、CPU 停机与单步、硬件断点、DWT 观察点、可恢复 SRAM 写读及 1,000 次实际目标内存读取。其他板卡需单独确认。实测范围见 [C5 验收记录](../../firmware/probe-c5/docs/validation.md#2026-12-13-f405-swd-dap-补充实测与恢复核验)。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)。
+更新于 2026-12-26。**经 P4 的双 C5 通信已通过，本轮未调试实体目标。** 此前的 F405 接线曾通过真实 SWD/DAP、23,760 B Flash 比对、CPU 停机与单步、硬件断点、DWT 观察点、可恢复 SRAM 写读及 1,000 次实际目标内存读取。其他板卡需单独确认。实测范围见 [C5 验收记录](../../firmware/probe-c5/docs/validation.md#2026-12-13-f405-swd-dap-补充实测与恢复核验)。本指南沿用 [Wireless-Tag TINY 引脚配置](../../contracts/wt-tiny-pin-profile.md)、[C5 Gateway API](../../contracts/c5-gateway-api.md) 和 [C5 协议](../../firmware/probe-c5/docs/protocol.md)。
 
 ## 先确认人工条件
 
@@ -24,7 +24,7 @@ node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <
 
 如果预检失败，先检查本次错误记录。仅在请求已完整结束且结果明确时，再核实拥有者/更新状态；超时、网络失败、无法解析响应或报告结果未知时，不继续发 RPC，按下述停止要求处理。不为了让预检通过而清除配置、终止别人的租约或 ABORT 未知更新。TARGET OTA 的持久锁不由此入口完整核实；后续 PINS 仍由固件作最终资源校验，拒绝时停止并按对应更新记录恢复。
 
-12 月 23 日复位 AP 后，双端日志确认 HE20 重连与 DHCP。12 月 25 日，Windows 枚举到 COM7/AP、COM8/STA、COM9/P4 Serial/JTAG 和同一块 P4 的 HUSB 应用 CDC（COM10）。复验前运行 `python -m serial.tools.list_ports -v`，按[实机记录](../../firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)核对端口和角色。原 Flash 应用使用 `303A:4001`。`303A:4021` 仅在临时复合 RAM 固件运行时出现。
+12 月 23 日复位 AP 后，双端日志确认 HE20 重连与 DHCP。12 月 25 日，Windows 枚举到 COM7/AP、COM8/STA、COM9/P4 Serial/JTAG 和同一块 P4 的 HUSB 应用 CDC（COM10）。复验前运行 `python -m serial.tools.list_ports -v`，按[实机记录](../../firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)核对端口和角色。原 Flash 应用使用 `303A:4001`。12 月 26 日[烧录复合应用](../../firmware/bridge-p4/docs/validation.md#2026-12-26-p4-复合固件烧录与无线时延)后，HUSB 变为 `303A:4021`，CDC 为 COM4。
 
 双路预检通过后，去掉 `--preflight-only` 运行主动 HIL，核验租约、DAP INFO、同步与异步 INFO 字节比对、保留引脚拒绝和断开重连。重连后复核身份、租约、OTA、切频和 CONFIG。设备已有其他拥有者或目标引脚已配置时停止。
 
@@ -36,12 +36,12 @@ node firmware/bridge-p4/tools/hil-chain.ts --port <P4应用CDC端口> --config <
 
 | 阶段 | 通过条件 | 当前证据与状态 |
 |---|---|---|
-| 板卡与端口身份 | 核对 AP C5、STA C5、P4 Serial/JTAG 与 P4 应用 CDC 的 VID/PID、序列号和角色。 | 已核实 COM7/AP C5、COM8/STA C5、COM9/P4 Serial/JTAG 与 COM10/P4 应用 CDC `303A:4001`。P4 完整板型丝印仍需现场核实。 |
+| 板卡与端口身份 | 核对 AP C5、STA C5、P4 Serial/JTAG 与 P4 应用 CDC 的 VID/PID、序列号和角色。 | 已核实 COM7/AP C5、COM8/STA C5、COM9/P4 Serial/JTAG 与复合应用的 COM4/P4 CDC `303A:4021`。P4 完整板型丝印仍需现场核实。 |
 | C5 AP/STA 无线链路 | 同时取得 AP 与 STA 原始串口日志，核对 STA MAC、DHCP 地址、HE20/20 MHz 和就绪后的连接记录。 | **2026-12-23 通过**。AP 8,989 B，STA 5,357 B，信道 6、20 MHz、HE20、STA `192.168.4.2`，就绪后至采集结束未记录断连。 |
 | P4 到 AP C5 | 通过 P4 应用 CDC 发送 TBLK PING，确认 SPI link ready，并读取 AP INFO。 | **通过**。经 HUSB 和 SPI 收到 PING 响应并读回 AP INFO。 |
-| Gateway 只读预检 | 核验两块 C5 的身份、角色、STA HE20、无租约/待启动 OTA/切频，并确认四条目标引脚配置为空。 | **通过**。`hil-chain.ts --preflight-only` 在实机上核对两路快照，恢复原应用后再次确认空闲。 |
+| Gateway 只读预检 | 核验两块 C5 的身份、角色、STA HE20、无租约/待启动 OTA/切频，并确认四条目标引脚配置为空。 | **通过**。`hil-chain.ts --preflight-only` 在实机上核对两路快照，烧录复合应用和扫描对照测试后再次确认空闲。 |
 | 租约与 DAP INFO | 完成租约获取、续期和释放，比对同步与分片 INFO 字节，验证保留引脚拒绝且 CONFIG 保持为空。 | **通过**。已验证租约互斥、续期和释放，保留引脚请求被拒绝。两路 INFO 缓存分段读回通过，TCP 顺序与流水线响应逐字节一致。 |
-| 稳定性与重连 | 有界周期内重复 PING/DAP INFO；断连重连后重新核验身份、租约、OTA 与空 CONFIG。 | **通过有界测试**。恢复原 Flash 应用后，两轮各 1,000 次无线 DAP_Info、100 次 PING 和串口重连通过。另一次 STA 重启恢复用时 15.052 秒，预算 90 秒。 |
+| 稳定性与重连 | 有界周期内重复 PING/DAP INFO；断连重连后重新核验身份、租约、OTA 与空 CONFIG。 | **通过有界测试**。两版复合 Flash 应用的三轮 Gateway 测试共完成 4,000 次稳态无线 DAP_Info、2,200 次持续 PING 和三次串口重连。新版另通过[跨会话扫描保护实测](../../firmware/bridge-p4/docs/validation.md#2026-12-26-p4-跨会话扫描保护实测)。另一次 STA 重启恢复用时 15.052 秒，预算 90 秒。 |
 | 目标 SWD | 另行确认目标型号、接线、电压及允许的停机条件，再核对 DP/目标身份；RAM 或 Flash 写入另设备份和恢复方案。 | 不属于本轮 P4/C5 应用链路证据。F405 有既往分项实测记录；其他目标必须单独验收，**不得从 DAP INFO 推断通过**。 |
 
 ## Wi-Fi 直连短测

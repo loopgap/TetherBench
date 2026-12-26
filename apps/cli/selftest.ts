@@ -64,6 +64,14 @@ const statusIs = (expected: number, code?: string): Expectation => (r) => {
   return false;
 };
 
+function deviceList(r: SelftestObservation) {
+  if (!statusIs(200)(r)) return null;
+  const devices = r.body?.devices;
+  if (Array.isArray(devices)) return devices;
+  r.note = 'expected a devices array';
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // The lifecycle: register -> heartbeat -> acquire -> exchange -> release ->
 // unregister, plus the contract error paths around each step.
@@ -173,8 +181,8 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
           () => ctx.send('POST', dev('/sessions')));
         await step('device list shows sessionActive=true without leaking session id',
           (r) => {
-            const d = r.body?.devices?.find((x: GatewayResponse['body']) => x?.id === id);
-            if (!d) { r.note = 'device missing from list'; return false; }
+            const d = deviceList(r)?.find((device) => device?.id === id);
+            if (!d) { r.note ??= 'device missing from list'; return false; }
             if (d.sessionActive !== true) { r.note = `sessionActive is ${d.sessionActive}`; return false; }
             if (Object.keys(d).some((k) => /session[Ii]d/.test(k))) { r.note = 'leaks internal session id'; return false; }
             return true;
@@ -272,8 +280,9 @@ export async function runSelftest(ctx: SelftestContext): Promise<CommandResult> 
         await step('session of deleted device -> 404 session_not_found', statusIs(404, 'session_not_found'),
           () => ctx.send('POST', sess(live.body!.id, '/exchange'), { data: 'x' }));
         await step('deleted device is absent from device list', (r) => {
-          const devices = r.body?.devices;
-          if (Array.isArray(devices) && !devices.some((device: GatewayResponse['body']) => device?.id === id)) return true;
+          const devices = deviceList(r);
+          if (!devices) return false;
+          if (!devices.some((device) => device?.id === id)) return true;
           r.note = 'deleted device is still listed';
           return false;
         }, () => ctx.send('GET', '/api/v1/devices'));

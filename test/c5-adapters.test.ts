@@ -8,7 +8,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { test } from 'node:test';
 import { C5Registry } from '../apps/gateway/c5.ts';
 import type { C5ClientOptions, C5Profile } from '../apps/gateway/c5.ts';
-import { C5Client, encodeFrame } from '../apps/gateway/c5-client.ts';
+import { C5Client, encodeFrame, ProbeError } from '../apps/gateway/c5-client.ts';
 import { C5Adapters, startDapTcp } from '../apps/gateway/c5-adapters.ts';
 import { handleC5 } from '../apps/gateway/c5-routes.ts';
 import { P4Bridge } from '../apps/gateway/p4-bridge.ts';
@@ -53,7 +53,7 @@ function usbAdapterFixture(uartConfigured = true) {
     },
   } as unknown as InstanceType<typeof C5Client>) });
   const adapters = new C5Adapters(registry);
-  return { registry, adapters, calls, expire() { now += 61000; adapters.sweep(); } };
+  return { registry, adapters, calls, advance(ms: number) { now += ms; }, expire() { now += 61000; adapters.sweep(); } };
 }
 
 class HangingTlsSocket extends Duplex {
@@ -92,6 +92,33 @@ test('OpenOCD TCP handles segmentation, rejects a second client and closes malfo
     const extra = connect(adapter.port, '127.0.0.1'); await once(extra, 'close');
     socket.write(Buffer.alloc(8)); await once(socket, 'close'); assert.equal(calls, 1);
   } finally { socket.destroy(); adapter.close(); }
+});
+
+test('a busy STA scan defers adapter startup until a result or the bounded wait expires', async () => {
+  const { registry, adapters, advance } = usbAdapterFixture();
+  try {
+    await registry.refresh();
+    const session = await registry.acquire('test');
+    const scan = (busy: boolean) => registry.command('test', session.id, OP.WIFI_SCAN, Buffer.alloc(0), {
+      transport: async (op) => {
+        assert.equal(op, OP.WIFI_SCAN);
+        if (busy) throw new ProbeError(3);
+        return Buffer.alloc(4);
+      },
+    });
+    const start = () => adapters.start('test', session.id, 'openocd');
+    await assert.rejects(scan(true), { code: 'probe_3' });
+    await assert.rejects(start(), { code: 'wifi_scan_busy' });
+    await scan(false);
+    await start();
+    await assert.rejects(scan(true), { code: 'adapter_active' });
+    adapters.stop('test');
+    await assert.rejects(scan(true), { code: 'probe_3' });
+    advance(29999);
+    await assert.rejects(start(), { code: 'wifi_scan_busy' });
+    advance(1);
+    await start();
+  } finally { adapters.close(); registry.close(); }
 });
 
 test('Adapter owns its C5 resources, waits for maintenance and closes when its session expires', async () => {

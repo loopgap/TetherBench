@@ -126,6 +126,9 @@ export class C5Adapters {
       let server: NonNullable<C5AdapterEntry['server']>;
       const info = record.info;
       if (!info) throw new ControlError(503, 'device_offline', 'C5 device information is unavailable.');
+      if (record.scanBusyUntil !== undefined && this.registry.now() < record.scanBusyUntil) {
+        throw new ControlError(409, 'wifi_scan_busy', 'Read the pending Wi-Fi scan results before starting the adapter.');
+      }
       record.adapter = entry;
       if (type === 'openocd') server = await startDapTcp((payload) => command(OP.DAP, payload));
       else {

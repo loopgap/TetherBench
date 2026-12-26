@@ -507,6 +507,8 @@ export function createGatewayServer({ heartbeatTimeoutMs = 15_000, sweepInterval
   const answered = new WeakSet<Socket>();
   server.on('clientError', (error: Error & { code?: string }, socket: Socket) => {
     if (socket.destroyed || answered.has(socket)) return;
+    // close 后的尾随字节由 llhttp 拒绝，当前请求仍需自行发完响应并关闭连接。
+    if (error.code === 'HPE_CLOSED_CONNECTION') return;
     if (!socket.writable) {
       socket.destroy();
       return;

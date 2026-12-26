@@ -84,11 +84,12 @@
     ],
     "status": 400
   },
-  "duplicateContentLength": {
-    "value": "0",
-    "sameValueStatuses": [400, 404]
-  },
+  "duplicateContentLength": [
+    { "body": "", "statuses": [400, 404] },
+    { "body": "AAAAA", "statuses": [400] }
+  ],
   "connectionClose": {
+    "single": "close",
     "fields": ["keep-alive", "CLOSE"],
     "combined": "keep-alive, ClOsE"
   },

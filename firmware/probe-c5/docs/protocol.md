@@ -175,7 +175,7 @@ C5 使用双频 AUTO，协议能力含 802.11ax，但只有一条射频链路，
 
 INFO 的 `wifi.ap` 标明独立 AP 角色。STA 的 `wifi.ip` 是上行地址，`wifi.rssi` 和 `wifi.phy` 表示关联 AP 的链路；AP 的 `wifi.ip` 是本机 AP 地址，`wifi.rssi` 是关联客户端中最弱的读数，`wifi.phy=-1` 且 `wifi.he20=null`，因为设备自身没有 STA 上行链路。AP 模式要求至少一个关联且都支持 11ax 的客户端，才允许 BAND_CONFIRM。Gateway 自动协商只接受 STA 角色；控制台必须以 `wifi.he20===true` 显示实际协商状态，并把 `wifi.phy` 作为诊断值。AP/STA 配对协商尚未完成端到端验收。
 
-opcode 48 WIFI_SCAN 接受空请求。只有 STA 支持此操作，独立 AP 返回 `TB_UNSUPPORTED`。STA 对配置的目标 SSID 异步进行五轮有界主动扫描，期间返回 `TB_BUSY`。完成后返回 count u32 加最多 16 条记录，每条 16 字节，依次为 BSSID[6]、channel u8、观测的中位 RSSI i8、各次观测均支持时为 1 的 phy_11ax u8、authmode u8、实际观测次数 u8、reserved u8=0、最早样本年龄 age_ms u32。以扫描完成回调的时间为准，单轮耗时恰好 5,000 ms 时仍接受结果。超出这一期限或驱动出错时丢弃整组结果。读取后释放结果，后续请求可发起新扫描。Gateway 可用 sightings/5 估算扫描漏检率，通过信道匹配两台 STA 的共同候选，并用样本年龄拒绝过期记录。当前链路的 RTT 和丢包以另行测量为准。
+opcode 48 WIFI_SCAN 接受空请求。只有 STA 支持此操作，独立 AP 返回 `TB_UNSUPPORTED`。STA 对配置的目标 SSID 异步进行五轮有界主动扫描，期间返回 `TB_BUSY`。完成后返回 count u32 加最多 16 条记录，每条 16 字节，依次为 BSSID[6]、channel u8、观测的中位 RSSI i8、各次观测均支持时为 1 的 phy_11ax u8、authmode u8、实际观测次数 u8、reserved u8=0、最早样本年龄 age_ms u32。以扫描完成回调的时间为准，单轮耗时恰好 5,000 ms 时仍接受结果。超出这一期限或驱动出错时丢弃整组结果。超时停扫成功后，STA 在收到本次 WIFI_EVENT_SCAN_DONE 前对新扫描返回 `TB_BUSY`，仍可重连。该事件只结束旧扫描。读取后释放结果，后续请求可发起新扫描。Gateway 可用 sightings/5 估算扫描漏检率，通过信道匹配两台 STA 的共同候选，并用样本年龄拒绝过期记录。当前链路的 RTT 和丢包以另行测量为准。
 
 opcode 49 BAND_PREPARE：transaction_id u64、candidate_channel u8、current_channel u8、reserved u16=0，再接四条 link，共 60 字节。link 顺序为当前本端、当前对端、候选本端、候选对端；每条 rssi i16、loss_permille u16、rtt_ms u16、samples u16、age_ms u32。至少 5 样本、年龄不超过 30 秒；RSSI -110..-1 dBm、丢包 0..1000 千分比。当前链路 RTT 为 0..5000 ms；候选信道来自相邻扫描结果，rtt_ms=0xffff 表示无主动 RTT 样本，评分只使用 RSSI 和扫描未命中率，不得用该值标记当前链路。当前信道字段必须非零且与设备射频读数一致，否则返回 TB_INVALID。网络未就绪，或 STA 的实际关联信道不符、未协商 HE20 时，设备返回 TB_STATE，不进入准备阶段。
 
@@ -183,7 +183,9 @@ opcode 49 BAND_PREPARE：transaction_id u64、candidate_channel u8、current_cha
 
 opcode 50 BAND_COMMIT 携带 transaction_id u64 和 delay_ms u32（500..3000）。PREPARE 5 秒过期。COMMIT 到期切换，15 秒内无 CONFIRM 则启动回退。opcode 51 BAND_CONFIRM 携带 transaction_id u64。设备要求网络已就绪、射频信道与候选信道匹配、RSSI 至少 -80 dBm，且 STA 与所关联的 AP 在候选信道上协商到 HE20。SoftAP 模式要求至少一个已关联的 11ax 客户端且所有关联客户端均支持 11ax。成功后进入 CONFIRMED，等待 FINALIZE，超时则启动回退。
 
-opcode 52 BAND_CANCEL 携带 transaction_id u64。PREPARED 或 COMMITTED 可立即取消。切换开始后，取消会启动回退并返回 BUSY。同一事务在回退期间重复取消仍返回 BUSY，确认恢复后重复取消返回 OK。opcode 53 BAND_FINALIZE 携带 transaction_id u64，将 CONFIRMED 事务置为 IDLE 并保留 15 秒补偿窗口。释放或到期租约保留该窗口，新租约也可在窗口内发起取消。窗口到期后发起取消返回 STATE，已开始的回退继续执行。
+opcode 52 BAND_CANCEL 携带 transaction_id u64。PREPARED 或 COMMITTED 可立即取消。切换开始后，取消会启动回退并返回 BUSY。同一事务在回退期间重复取消仍返回 BUSY，确认恢复后重复取消返回 OK。
+
+opcode 53 BAND_FINALIZE 携带 transaction_id u64。首次完成前再次核对 CONFIRM 所要求的网络、信道、RSSI 和 HE20。若链路已失效，返回 TB_STATE，保留 CONFIRMED 和原回退期限。成功后进入 IDLE，15 秒补偿窗口内重复完成同一事务返回 OK，不延长窗口。释放或到期租约保留该窗口，新租约也可在窗口内发起取消。窗口到期后发起取消返回 STATE，已开始的回退继续执行。
 
 切频命令失败、确认超时、取消或非 IDLE 阶段的租约释放或到期共用同一回退流程。STA 若已跟随 AP 的信道切换公告（CSA）到达目标信道，且关联、HE20 和有效 IPv4 一直保持，则保留当前连接。STA 仍在其他信道、但连接继续有效时，记录目标信道和请求后 1000 ms 的截止时间，由现有控制任务检查。期间不阻塞 RPC 或租约清理；到达目标信道便保留连接，到期仍未到达则以目标信道为起点快速扫描。等待中断线、丢失 IP 或 HE20 失效时立即执行原有重连流程。断线或丢失 IP 后必须重新关联并收到取址事件，不能仅凭射频当前扫描的信道判定就绪。后来的切频请求替换待执行目标和期限；请求当前已就绪的信道会清除待执行切换。
 

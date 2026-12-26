@@ -20,7 +20,8 @@ export function validateChainPreflight({ info, pins, ota }: ChainDetail, identit
   assert(isIPv4(info.wifi.ip) && info.wifi.ip !== '0.0.0.0', identity + ' must have an assigned IPv4 address');
   assert(Number.isInteger(info.wifi.channel) && info.wifi.channel > 0 && info.wifi.channel <= 255,
     identity + ' must report a valid Wi-Fi channel');
-  if (pingChannel !== undefined) assert.equal(info.wifi.channel, pingChannel, identity + ' channel must match P4 PING');
+  if (pingChannel !== undefined) assert.equal(info.wifi.channel, pingChannel,
+    `${identity} channel must match P4 PING channel ${pingChannel}, got ${info.wifi.channel}`);
   if (!isAp) assert.equal(info.wifi.he20, true, 'STA must negotiate HE20');
   assert.equal(info.leaseActive, lease === 'active', 'Unexpected C5 lease state, expected ' + lease);
   assert.equal(info.pendingBoot, false, 'HIL requires no pending boot');

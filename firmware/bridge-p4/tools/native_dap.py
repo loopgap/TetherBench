@@ -16,8 +16,9 @@ from hil import Bridge, decode_frame, encode_frame
 import hil_native_pyocd
 
 
-INFO, ACQUIRE, PINS, CONFIG, OTA_STATUS = 1, 2, 5, 6, 36
+INFO, ACQUIRE, RELEASE, PINS, CONFIG, OTA_STATUS = 1, 2, 4, 5, 6, 36
 OPEN, KEEP, CLOSE, ERROR = 4, 5, 6, 0x7F
+SCAN_BUSY = 7
 TTL_MS = 60_000
 KEEP_SECONDS = 15
 INFO_CHECKS = ((0xFF, b"\x00\x02\x00\x02"), (0xFE, b"\x00\x01\x01"), (0xF0, b"\x00\x02\x31\x00"),
@@ -38,12 +39,18 @@ def crc16(data):
     return crc
 
 
+class ScanBusy(RuntimeError):
+    pass
+
+
 def control(bridge, op, sequence, lease):
     frame = struct.pack("<BBHHQ16x", 1, op, sequence, 8, lease)
     reply = bridge.exchange_wire(frame + struct.pack("<H", crc16(frame)))
     version, code, seq, size, status, padding, checksum = struct.unpack("<BBHHB23sH", reply)
     if version != 1 or seq != sequence or size != 1 or any(padding) or crc16(reply[:30]) != checksum:
         raise ValueError("Invalid native DAP control response")
+    if op == OPEN and code == ERROR and status == SCAN_BUSY:
+        raise ScanBusy("P4 refused native DAP OPEN (SCAN_BUSY). Read the STA Wi-Fi scan results or wait for expiry.")
     if code == ERROR and status:
         raise RuntimeError(f"Native DAP control {op} failed with status {status}")
     if code != op or status:
@@ -102,7 +109,7 @@ def check_device(bridge, identity, peer, *, channel, swd_f405=False, leased=Fals
     info = json.loads(bridge.rpc(INFO, peer=peer).decode("utf-8"))
     check_info(info, identity, peer, leased=leased)
     if info["wifi"]["channel"] != channel:
-        raise ValueError(f"{identity} channel must match P4 PING channel {channel}")
+        raise ValueError(f"{identity} channel must match P4 PING channel {channel}, got {info['wifi']['channel']}")
     if swd_f405 and info["allowedPins"] & F405_MASK != F405_MASK:
         raise ValueError("STA must allow both GPIO9 (SWCLK) and GPIO8 (SWDIO)")
     if bridge.rpc(CONFIG, peer=peer) != EMPTY_CONFIG:
@@ -189,7 +196,13 @@ def hold_session(bridge, seconds, pyocd_python, *, channel, swd_sta_id=None, int
         if bridge.rpc(CONFIG, peer=True) != F405_PINS + EMPTY_CONFIG[len(F405_PINS):]:
             raise ValueError("STA did not report the expected F405 SWD mapping and three empty maps")
     sequence = secrets.randbelow(0xFFFF) + 1
-    control(bridge, OPEN, sequence, lease)
+    try:
+        control(bridge, OPEN, sequence, lease)
+    except ScanBusy as error:
+        print(error, file=sys.stderr)
+        if bridge.rpc(RELEASE, peer=True, lease=lease) != b"":
+            raise ValueError("Expected an empty STA RELEASE acknowledgement")
+        return SCAN_BUSY
     if dap_samples is not None:
         return sample_info(bridge, interface, dap_samples, lease, sequence)
     if pyocd_python:
@@ -277,6 +290,9 @@ def main():
                                   interface=interface, dap_samples=args.dap_samples)
             session_pending = False
             preflight(bridge, args.ap_id, args.sta_id, expected_channel=channel)
+            if result == SCAN_BUSY:
+                print("STA lease released. Both leases are idle and target pins are unconfigured.", file=sys.stderr)
+                return 1
     except (KeyboardInterrupt, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(str(error) or "Interrupted", file=sys.stderr)
         if session_pending:

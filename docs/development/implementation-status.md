@@ -2,11 +2,11 @@
 
 更新于 2026-12-26。产品版本由根目录 `VERSION` 定义。
 
-**P4 与双 C5 的应用链路已通过实机验收。** 12 月 25 日经 HUSB 应用 CDC 验证 SPI PING、Gateway 双路预检、租约、无线 DAP_Info 和 STA 重启恢复。[P4 实机记录](../../firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)另列复合 RAM 版的 WinUSB 与原生 DAP_Info 实测范围。测试后已恢复仅提供 CDC 的原 Flash 应用。
+**P4 已运行复合 Flash 应用。** 2026-12-26 烧录并独立校验后，HUSB 提供 CDC 与原生 USB DAP。信道 6 上的 6,000 次原生 USB 无线 DAP_Info 为 43.78 次/秒，P99 为 55.13 ms。实机验证了 STA 扫描与 Gateway 适配器互斥，也验证了跨 CDC 会话的原生 DAP 保护。见[P4 实机记录](../../firmware/bridge-p4/docs/validation.md#2026-12-26-p4-跨会话扫描保护实测)。
 
 12 月 23 日，ESP-IDF v6.1.1 在宿主机上完成 P4 HS 隔离全量构建 **817/817**，退出 0，镜像 **274,112 B**，应用分区余 **83%**。该镜像的 SHA-256 为 `5BED640E3BCB4568EAD870C5B9F308AB080FA21673E9E0835DC33EBF2340314E`。从 COM9 独立读回 `0x10000` 起的 **274,112 B**，SHA-256 为 `9CC2F6BD0A6FCCB9F34811F2078A5D9A9CF7AD818795444AAAAF63B3952E4980`，与 12 月 22 日全量构建逐字节相同。当日只读回并正常复位 P4。沙箱内 WinError 623 的底层原因仍待确定。C5 构建因静态板级配置不完整在 `board_profile.h:42` 停止，`idf.py` 退出 2。
 
-12 月 26 日，`npm run check` 通过 **680/680**，集成测试通过 **5/5**。隔离检出的 P4、C5 和已安装的 pyOCD 分别通过 **48/48**、**90/90** 和 **7/7**。P4 在 SPI 传输前取消预留时保留仍然有效的 READY，C5 在 250 ms 期限到达后停止执行后续 DAP 命令。ESP-IDF 6.1.1 已构建两种 P4 应用和 C5 两种角色各四个组件。新版 P4 通过了两种 RAM 应用的无线实测，READY 取消的临界时序仅通过主机模型验证。C5 修复尚未上板。主机日志保存在 `build/p4-timing-20261225/functional-qa/`。详见[共享任务看板](../TASK_BOARD.md#前后端续检与修复验收)、[P4 验收记录](../../firmware/bridge-p4/docs/validation.md)和[C5 验收记录](../../firmware/probe-c5/docs/validation.md)。
+12 月 26 日，`npm run check` 通过 **693/693**，集成测试通过 **5/5**。隔离检出的 P4、C5 和已安装的 pyOCD 分别通过 **51/51**、**90/90** 和 **7/7**。P4 在 SPI 传输前取消预留时保留仍然有效的 READY，C5 在 250 ms 期限到达后停止执行后续 DAP 命令。ESP-IDF 6.1.1 已构建两种 P4 应用和 C5 两种角色各四个组件。新版 P4 通过了两种 RAM 应用及复合 Flash 应用的无线实测，READY 取消的临界时序仅通过主机模型验证。C5 修复尚未上板。本轮结果在 `build/p4-flash-20261226/`，先前日志在 `build/p4-timing-20261225/functional-qa/`。详见[共享任务看板](../TASK_BOARD.md#前后端续检与修复验收)、[P4 验收记录](../../firmware/bridge-p4/docs/validation.md)和[C5 验收记录](../../firmware/probe-c5/docs/validation.md)。
 
 2026-12-16 续检在当前工作区以 Node **24.24.0**、npm **12.2.3** 运行 `npm run check`，**647/647** 通过，0 失败、跳过或取消。Go 与 Rust 分别通过一致性 **47/47**、差分 **20/20**；Go 单测、vet、构建及 Rust 离线单测 **19/19**、fmt、Clippy 和 release 构建通过。Codex 内置浏览器已补齐 **1280×900** 桌面代表页面与 **390×844** 移动页面验收：五个主导航、模拟器注册/会话/中文回显/释放及跳过导航的可见键盘焦点均通过，测量页面无横向溢出；空配置的 P4 显示未连接且连接按钮禁用。没有发现需新增修复的缺陷，本次只更新验收记录。控制台 JavaScript **98,202 / 98,304 B**，gzip 参考 **40,943 / 40,960 B**。Node 日志为忽略目录 `build/continuation-check-20261216.log`，Go/Rust 日志在 `build/backend-verify-20261216/`。当前软件验收以[前后端续检记录](../TASK_BOARD.md#前后端续检与修复验收)为准；本次未新增固件构建、烧录、真实设备运行或文件上传验收。
 
@@ -34,7 +34,7 @@
 | 新旧实体固件组合 | 主代理：构建来源、角色、协议与设备能力记录 | 待验证 | 按 ADR 0009 逐组合验收；同一产品/协议版本不能证明旧二进制具有当前恢复保证 |
 | 真实 SWD/GDB/Flash 与 UART/SPI/I2C | 主代理与目标板负责人 | F405 部分 SWD/DAP 与 SRAM 写读已验证；目标 Flash 写入和其他总线待验证 | 已读 DP/AP、CPUID、DBGMCU、UID、1024 KiB Flash 容量和向量表，23760 B 与 HEX 一致；CPU halt/单步、寄存器、硬件断点、DWT 观察点及 SRAM 8/16/32 位读写通过。目标 Flash 写入、UART/SPI/I2C 和完整 GDB 工作流仍需分别验收 |
 | 目标 OTA bootloader、安装与掉电恢复 | 主代理，目标工程待明确 | 待验证，缺目标端实现及板型 | 先确定目标 Flash 布局、保护和恢复条件，实现独立 bootloader，再验签、续传、试启动及受控掉电；C5 转发不代替它 |
-| P4 原生 USB DAP、Hosted C5、USB/IP 系统枚举 | 主代理，按独立工程与驱动分别推进 | 原生 USB 复合 RAM 版通过 Windows 枚举、WinUSB 绑定及 DAP_Info | 原生 USB 的实体目标调试仍待验收。Hosted C5 独立工程尚缺实现。USB/IP 需实际 VHCI 驱动、系统枚举及工具互操作 |
+| P4 原生 USB DAP、Hosted C5、USB/IP 系统枚举 | 主代理，按独立工程与驱动分别推进 | 原生 USB 复合 RAM 版和 Flash 版通过 Windows 枚举、WinUSB 绑定及 DAP_Info | 原生 USB 的实体目标调试仍待验收。Hosted C5 独立工程尚缺实现。USB/IP 需实际 VHCI 驱动、系统枚举及工具互操作 |
 
 ## 历史验收摘要
 

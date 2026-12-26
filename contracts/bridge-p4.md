@@ -5,8 +5,8 @@ COM10 PING/error smoke test passes on the identified ESP32-P4 setup. The bridge
 firmware is HS-only: P4 High-Speed USB carries DAP RPC and protocol data. P4
 full-speed USB is reserved for flashing and board-level debugging and is not a
 business transport. On 2026-12-25 the composite RAM image served native
-CMSIS-DAP v2 DAP_Info over WinUSB and pyOCD 0.46.1. The resident Flash
-image is CDC-only. Native USB debugging of a physical SWD target is still
+CMSIS-DAP v2 DAP_Info over WinUSB and pyOCD 0.46.1. The composite Flash
+image passed the same checks on 2026-12-26. Native USB debugging of a physical SWD target is still
 open. On 2026-11-29 Windows Hub IOCTL
 confirmed COM10 negotiated High-Speed (480 Mbit/s); the real Gateway/P4/AP/STA
 chain passed identity, session, DAP INFO, TCP adapter, pyOCD INFO and serial
@@ -60,8 +60,18 @@ Only the composite build accepts these 32-byte CDC control frames. Each uses
 a nonzero sequence, an eight-byte little-endian nonzero STA lease, and zero
 padding. Success echoes the opcode and sequence with a single zero status
 byte. ERROR echoes the sequence and carries one status byte. The additional
-statuses are BUSY (5) for an ownership conflict and UNKNOWN (6) for a lost
-or unverified result. A failed session requires fresh preflight.
+statuses are BUSY (5) for an ownership conflict, UNKNOWN (6) for a lost
+or unverified result, and SCAN_BUSY (7) for a declined OPEN while the STA
+may be scanning. A failed session requires fresh preflight.
+
+After observing a matching peer WIFI_SCAN BUSY reply over CDC, the composite
+P4 declines OPEN before RENEW until it observes a complete matching scan result
+or 30 seconds pass since the last BUSY. Changing CDC owners does not end the
+scan. The guard survives CDC reconnects but cannot observe scans on other
+routes or survive P4 reset. It never polls the STA or changes channels.
+Only a verified SCAN_BUSY response to OPEN permits the controller to release
+its newly acquired STA lease once over CDC and verify idle state. Do not
+retry OPEN automatically or infer a refusal from a missing reply.
 
 | Opcode | Action | C5 operation |
 |---|---|---|

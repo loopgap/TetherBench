@@ -121,7 +121,7 @@ class ServicePolicyTests(unittest.TestCase):
                          source.index("static enum tb_status dispatch(")]
         control = source[source.index("    if (f->op == TB_ACQUIRE) {"):
                          source.index("    case TB_DAP:")]
-        band = source[source.index("    case TB_BAND_PREPARE:"):source.index("    case TB_BAND_FINALIZE:")]
+        band = source[source.index("    case TB_BAND_PREPARE:"):source.index("    case TB_REBOOT:")]
         with tempfile.TemporaryDirectory(prefix="tetherbench-target-") as folder:
             directory = pathlib.Path(folder)
             (directory / "probe_control_under_test.inc").write_text(

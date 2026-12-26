@@ -736,6 +736,39 @@ describe('CLI regressions (adversarial review fixes)', () => {
     }
   });
 
+  for (const status of [200, 503]) {
+    const fault = status === 200 ? 'a non-array devices field' : 'an HTTP error with a valid list';
+    it('selftest rejects ' + fault + ' at both device checks', async () => {
+      const server = createGatewayServer();
+      stubs.push(server);
+      const ctx = { baseUrl: await listenUrl(server), timeoutMs: 5000 };
+      await gatewayRequest(ctx, 'POST', '/api/v1/devices', { id: 'other', name: 'Other device', capabilities: [] });
+      const other = await gatewayRequest(ctx, 'POST', '/api/v1/devices/other/sessions');
+      assert.equal(other.status, 201);
+
+      const result = await runSelftest({
+        ...ctx,
+        json: true,
+        send: async (method, path, body) => {
+          const response = await gatewayRequest(ctx, method, path, body);
+          if (method !== 'GET' || path !== '/api/v1/devices') return response;
+          return status === 200 ? { ...response, body: { devices: {} } } : { ...response, status };
+        },
+      });
+
+      assert.equal(result.exitCode, 1);
+      const failures = result.document.steps.filter((step: { result: string }) => step.result === 'FAIL');
+      assert.equal(failures.length, 2);
+      assert.match(failures[0].step, /^device list shows/);
+      assert.match(failures[1].step, /^deleted device is absent/);
+      for (const failure of failures) assert.match(failure.detail, status === 200 ? /array/ : /503/);
+      const health = await gatewayRequest(ctx, 'GET', '/api/v1/health');
+      assert.equal(health.body?.devices, 1);
+      assert.equal(health.body?.sessions, 1);
+      assert.equal((await gatewayRequest(ctx, 'GET', '/api/v1/sessions/' + other.body?.id)).status, 200);
+    });
+  }
+
   it('selftest does not retry or leak a session when the first acquire fails', async () => {
     const server = createGatewayServer();
     stubs.push(server);

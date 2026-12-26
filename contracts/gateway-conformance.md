@@ -18,7 +18,7 @@
 
 ## 传输与边界
 
-- 仅监听 `127.0.0.1`，HTTP/1.1，必须支持 keep-alive 连接复用。`Connection` 按所有同名字段及逗号分隔选项解释（选项不区分大小写）；只要任一选项为 `close`，服务器必须在当前响应后关闭连接，不能再处理该连接上的后续请求，即使也出现 `keep-alive`。
+- 仅监听 `127.0.0.1`，HTTP/1.1，必须支持 keep-alive 连接复用。`Connection` 按所有同名字段及逗号分隔选项解释（选项不区分大小写）。只要任一选项为 `close`，即使也出现 `keep-alive`，服务器也必须完整发送当前响应后关闭连接。即使下一条请求已随当前请求一起到达，也不得执行它、为它另发响应或用解析错误覆盖当前响应。
 - 请求与响应均为 UTF-8。JSON 响应带 `Content-Type: application/json; charset=utf-8`。
 - `Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`，否则 `421 invalid_host`。
 - 存在 `Origin` 头时必须是 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`，否则 `403 origin_not_allowed`。

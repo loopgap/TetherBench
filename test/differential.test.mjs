@@ -523,6 +523,7 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
   it('honors Connection: close in repeated fields and comma-separated options', async () => {
     for (const [label, baseUrl] of [['reference', referenceUrl], ['target', targetUrl]]) {
       const headerForms = [
+        [`Connection: ${vectors.connectionClose.single}`],
         vectors.connectionClose.fields.map((value) => `Connection: ${value}`),
         [`Connection: ${vectors.connectionClose.combined}`],
       ];
@@ -531,6 +532,9 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
           'GET /api/v1/health HTTP/1.1',
           `Host: 127.0.0.1:${portOf(baseUrl)}`,
           ...headers,
+          '',
+          'GET /api/v1/devices HTTP/1.1',
+          `Host: 127.0.0.1:${portOf(baseUrl)}`,
           '',
           '',
         ].join('\r\n');
@@ -921,17 +925,15 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
       `${chunk(payload.slice(0, half))}${chunk(payload.slice(half))}0\r\n\r\n`,
     ];
 
-    // 重复且**相同**的 Content-Length：(a) 去重后接受空体请求（Go/Rust，
-    // 随后因设备不存在给 404）；(b) 对任何重复 CL 一律 400（Node llhttp）。
-    // 使用空体避免与无体 heartbeat 的 unexpected_body 校验优先级冲突。
-    const dupSameClBuild = ({ port }) => [
+    // 重复长度可被直接拒绝。去重后只有空体心跳能进入设备查询，非空体必须先返回 400。
+    const dupSameClBuild = (body) => ({ port }) => [
       'POST /api/v1/devices/ghost/heartbeat HTTP/1.1',
       `Host: 127.0.0.1:${port}`,
-      `Content-Length: ${vectors.duplicateContentLength.value}`,
-      `Content-Length: ${vectors.duplicateContentLength.value}`,
+      `Content-Length: ${Buffer.byteLength(body)}`,
+      `Content-Length: ${Buffer.byteLength(body)}`,
       'Connection: close',
       '',
-      '',
+      body,
     ];
     // 其他 Transfer-Encoding 值（identity）与 CL 并存：Node/Rust 400，Go 501。
     // 契约只强制 chunked 的处置，其余 TE 值同样实现自定。
@@ -948,7 +950,8 @@ describe(`Gateway differential (${diffCommand ? 'reference vs port' : 'reference
     for (const [name, build, allowed] of [
       ['obs-fold header', foldBuild, [400, 200]],
       ['chunked request body', chunkedBuild, [201, 501]],
-      ['duplicate identical Content-Length', dupSameClBuild, vectors.duplicateContentLength.sameValueStatuses],
+      ...vectors.duplicateContentLength.map(({ body, statuses }) =>
+        [`duplicate identical Content-Length ${Buffer.byteLength(body)}`, dupSameClBuild(body), statuses]),
       ['Transfer-Encoding: identity with CL', teIdentityBuild, [400, 501]],
     ]) {
       for (const [label, base] of [['reference', referenceUrl], ['target', targetUrl]]) {

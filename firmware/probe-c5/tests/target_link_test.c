@@ -31,6 +31,7 @@ static struct tb_band band;
 static bool band_restore_requested, wifi_ready;
 static uint8_t wifi_channel, wifi_requested_channel, radio_channel;
 static bool wifi_he20;
+static int wifi_rssi = -60;
 static unsigned wifi_switch_calls;
 static enum tb_status wifi_switch_status;
 static size_t previous_size;
@@ -70,7 +71,7 @@ static uint8_t tb_wifi_channel(void)
 }
 static int tb_wifi_rssi(void)
 {
-    return -60;
+    return wifi_rssi;
 }
 static bool tb_wifi_he20(void)
 {
@@ -712,7 +713,7 @@ static void test_band_requires_matching_association(void)
 {
     reset_mock();
     tb_io_release();
-    lease = (struct tb_lease){.id = 9, .deadline = 5000};
+    lease = (struct tb_lease){.id = 9, .deadline = 20000};
     uint8_t data[60] = {0};
     tb_put64(data, 7);
     data[8] = 40;
@@ -748,6 +749,39 @@ static void test_band_requires_matching_association(void)
     assert(test_service_control(&frame, 605) == TB_STATE);
     wifi_he20 = true;
     assert(test_service_control(&frame, 606) == TB_OK && band.stage == TB_BAND_CONFIRMED);
+
+    frame.op = TB_BAND_FINALIZE;
+    frame.size = 7;
+    assert(test_service_control(&frame, 607) == TB_INVALID);
+    frame.size = 8;
+    wifi_channel = 6;
+    assert(test_service_control(&frame, 607) == TB_STATE);
+    wifi_channel = 40;
+    radio_channel = 6;
+    assert(test_service_control(&frame, 608) == TB_STATE);
+    radio_channel = 40;
+    wifi_ready = false;
+    assert(test_service_control(&frame, 609) == TB_STATE);
+    wifi_ready = true;
+    wifi_he20 = false;
+    assert(test_service_control(&frame, 610) == TB_STATE);
+    wifi_he20 = true;
+    wifi_rssi = -81;
+    assert(test_service_control(&frame, 611) == TB_STATE);
+    tb_put64(data, 8);
+    assert(test_service_control(&frame, 612) == TB_INVALID);
+    tb_put64(data, 7);
+    assert(band.stage == TB_BAND_CONFIRMED && band.deadline == 15606 && band.last_switch == 606);
+    struct tb_band expired = band;
+    assert(tb_band_finalize(&expired, 15606, 7) == TB_STATE);
+    assert(!tb_band_tick(&expired, 15606) && expired.stage == TB_BAND_RESTORING);
+
+    wifi_rssi = -80;
+    assert(test_service_control(&frame, 613) == TB_OK && band.stage == TB_BAND_IDLE);
+    assert(band.last_switch == 606 && band.rollback_until == 15613);
+    wifi_ready = false;
+    assert(test_service_control(&frame, 15612) == TB_OK && band.rollback_until == 15613);
+    assert(test_service_control(&frame, 15613) == TB_STATE);
 }
 
 static void test_band_rollback_continues_after_lease_release(void)

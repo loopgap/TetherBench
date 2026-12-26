@@ -36,6 +36,7 @@ ADR 0001 要求生产 Gateway 语言在 Rust / Go / Node 之间用等价实验�
 | 分歧 | Node | Go | Rust | 裁决 | 依据 |
 |---|---|---|---|---|---|
 | HEAD 响应发体 | 不发 | 不发 | **发 92 字节** | Rust 缺陷 | 客户端不为 HEAD 读体，多发字节被当成下一响应开头 → 帧错乱，守规矩客户端即可触发 |
+| 注册请求带 `Connection: close`，同批紧跟 DELETE | **400** | 201 | 201 | Node 缺陷，已修 | 注册已生效。llhttp 拒绝尾随请求时触发 `HPE_CLOSED_CONNECTION`，通用错误处理抢先写出 400。应让注册操作完整返回 201 并关闭连接，保留已注册的设备。 |
 | CL+TE 并存 | 400 | TE 优先 | ~~CL 优先~~ → 400 fail-closed | Rust 缺陷，已修；Node/Go 的既有选择均合规 | RFC 9112 §6.3：CL 优先会把 TE 字节留在流里 = 请求走私 |
 | 重复冲突 CL | 400 | 400 | **错位** | Rust 缺陷 | RFC 9112 §6.3 |
 | 重复 Origin | 403 | 403 | **200** | Rust 缺陷 | 只查首个 Origin = CSRF 绕过；须拼接全部后 fail-closed |

@@ -55,14 +55,23 @@ test('steady DAP timing separates renewal from request latency and includes main
   assert.deepEqual(progress, [[100, 100, 95, 99], [249, 149, 242, 248]]);
 });
 
-test('DAP sampling stops at a channel mismatch before sending the next window', async () => {
+test('DAP sampling stops when both radios leave the initial PING channel and still allows cleanup', async () => {
   let requests = 0;
+  const sta = detail(false).info.wifi;
+  const http = new HilHttpClient('http://loopback', { fetch: async () => ({ status: 200,
+    json: async () => ({ role: 'AP C5', linkProfile: 1, wifiReady: true, channel: requests ? sta.channel : 6, rssiDbm: -40 }),
+  }) });
+  assert.equal((await http.ping()).channel, 6);
   const run = (count: number) => measureDap(count, async () => {}, async () => { requests++; },
-    async () => { throw Error('channel changed'); });
+    async () => {
+      const ping = await http.ping();
+      return { channel: ping.channel, apRssiDbm: ping.rssiDbm, staRssiDbm: sta.rssi, pingMs: 4 };
+    });
   for (const count of [99, 6001, 101.5]) await assert.rejects(run(count), /dap-samples/);
   assert.equal(requests, 0);
-  await assert.rejects(run(200), /channel changed/);
+  await assert.rejects(run(200), /P4 PING channel changed/);
   assert.equal(requests, 100);
+  assert.equal(http.canContinue, true);
 });
 
 test('pyOCD TCP evidence must match the STA profile and full C5 INFO even after exit zero', () => {

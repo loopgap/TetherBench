@@ -76,7 +76,13 @@ Each completely received TBC5 response, including a C5 error status, is followed
 
 BUS forwards one bounded transaction over the existing wireless RPC. It does not provide continuous or asynchronous serial streaming; repeated requests are not a substitute for flow control. A future streaming transport needs its own versioned contract for duplex framing, backpressure, reconnect behavior, and lease-bound cancellation.
 
-Automatic channel switching currently requires both devices to be idle Wi-Fi 6 HE20 stations using the configured SSID, a common candidate channel seen in at least four of five scans on both ends, and no active protocol pins or adapters. Current-link RTT and loss come from five Gateway TLS INFO probes; candidate RSSI and missed scans come from each C5 radio. These are Gateway-to-device and C5-to-access-point observations, not direct C5-to-C5 packet-loss measurements. C5 AP+STA coordination and Windows hotspot channel control are not managed by this transaction.
+Automatic channel switching requires two idle Wi-Fi 6 HE20 stations with no active protocol pins or adapters. Each C5 scans its configured SSID. Five Gateway INFO probes measure the current path to each C5. Scan misses and median RSSI describe each station's reception of an access point. Neither measurement isolates C5-to-C5 packet loss. This transaction cannot move a C5 AP+STA pair or control a Windows hotspot.
+
+For each station and channel, keep the highest [link score](../firmware/probe-c5/docs/protocol.md#wi-fi-和协商切频) including the penalty for missed scans. Require Wi-Fi 6, four of five sightings, at least −80 dBm and a supported personal network (ESP-IDF auth modes 3, 4, 6 or 7). Only channels 1–11, 36, 40, 44 and 48 outside both current channels qualify. Skip ineligible observations within a valid scan. Malformed frames still fail the operation. Maximize the weaker station's score and break ties by lower channel number, independent of station and record order.
+
+Count time spent waiting for the other station and probing current links toward the 30-second sample limit. Recheck freshness before preparing either station. Abort if a current sample no longer matches the original channel, assigned IPv4, idle state or HE20 requirement. On failure, stop polling and retain both reservations until outstanding operations settle.
+
+An active adapter blocks a manual scan on that C5 with `409 adapter_active`. If a manual or coordinated scan reports BUSY, the Gateway defers adapter startup on that C5 with `409 wifi_scan_busy` until it receives the results or 30 seconds pass since the last BUSY. The guard is local to this Gateway instance. It does not start a scan, interrupt a running scan or queue a later adapter start.
 
 ## OTA and local adapters
 

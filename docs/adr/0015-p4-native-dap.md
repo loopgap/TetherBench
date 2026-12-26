@@ -1,6 +1,6 @@
 # ADR 0015　P4 原生 USB DAP 的设备选择与租约
 
-2026-12-23，暂定。2026-12-25 的[实机验证](../../firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)已覆盖复合 RAM 镜像的系统枚举、WinUSB 绑定和 DAP_Info。经原生 USB 调试实体目标仍待验收。
+2026-12-23，暂定。2026-12-25 的[实机验证](../../firmware/bridge-p4/docs/validation.md#2026-12-25-p4-与双-c5-实机验收)已覆盖复合 RAM 镜像的系统枚举、WinUSB 绑定和 DAP_Info。2026-12-26 [复合 Flash 应用](../../firmware/bridge-p4/docs/validation.md#2026-12-26-p4-复合固件烧录与无线时延)通过相同检查。经原生 USB 调试实体目标仍待验收。
 
 调试器的 Bulk 请求只携带 CMSIS-DAP 命令。它缺少选择 AP 或 STA 所需的硬件身份，也没有 C5 租约。直接按枚举顺序选设备，可能让调试器占用另一台探针。
 
@@ -9,5 +9,7 @@
 默认保留空引脚映射，STA 仅允许独立的 Info、HostStatus 和 Disconnect。确认 F405 接线后，可显式启用 `--swd-f405`。主机在绑定 Bulk 前复核 STA 身份与租约，配置 GPIO9/SWCLK 和 GPIO8/SWDIO，读回确认 1 MHz 上限和其余引脚均未分配。P4 与 C5 共用命令长度校验，支持 C5 的 16 种命令，P4 另行限制 USB 包长为 512 B。目标引脚的控制和回收由 STA 负责。
 
 CDC 与 Bulk 共用已有的 SPI 工作任务和队列。绑定期间拒绝普通 CDC TBLK，避免交叉读取或释放 AP 的单份响应缓存。控制句柄断开、超时或结果未知后停止转发，由 C5 按租期回收。重新使用前再次核对身份和状态。常规 CDC 固件与复合固件使用独立构建目录，便于在同一开发环境复验两个入口。
+
+2026-12-26 已验证 STA 扫描会延续到下一个 CDC 会话。P4 只观察经本机转发的 STA 扫描回复，按 TBLK 序号、RPC 编号和租约核对。收到 BUSY 后，直到读出完整结果或末次 BUSY 后满 30 秒，原生 OPEN 都在续租前返回 `SCAN_BUSY`。该期限独立于 CDC 连接。控制程序核实这项拒绝后，通过 CDC 释放刚申请的租约并复核空闲。其他未确认结果仍按原规则停止，不重试。保护无法覆盖绕过 P4 的扫描，P4 复位也会丢失记录。
 
 线格式、时限和取消规则见 [P4 USB 契约](../../contracts/bridge-p4.md#optional-native-usb-dap-session)。

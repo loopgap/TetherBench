@@ -129,7 +129,8 @@ class NativeDapTests(unittest.TestCase):
                     bridge.ping.return_value = {"channel": 6}
                     change = {"wifi": wifi}
                     bridge.rpc.side_effect = snapshot(False, None if peer else change) + snapshot(True, change if peer else None)
-                    with self.assertRaises(ValueError):
+                    expected = 'PING channel 6, got 36' if wifi.get('channel') == 36 else '.'
+                    with self.assertRaisesRegex(ValueError, expected):
                         dap.preflight(bridge, AP, STA)
                     self.assertEqual(bridge.rpc.call_args_list[-1], call(1, peer=peer))
 
@@ -615,9 +616,43 @@ class NativeDapTests(unittest.TestCase):
             self.assertEqual(result, 1)
             bridge.exchange_wire.assert_not_called()
 
+    def test_scan_busy_open_releases_once_and_checks_both_devices(self):
+        checks = [call(op, peer=peer) for peer in (False, True) for op in (1, 6, 36)]
+        result, bridge, clock = self.run_cli([reply(0x7F, 65535, 7)], setup=[b""])
+        self.assertEqual(result, 1)
+        self.assertEqual(bridge.rpc.call_args_list[7:], [call(4, peer=True, lease=LEASE), *checks])
+        self.assertEqual(bridge.ping.call_count, 2)
+        self.assertEqual(bridge.exchange_wire.call_count, 1)
+        clock.sleep.assert_not_called()
+        self.assertIn("SCAN_BUSY", self.output)
+        self.assertIn("STA lease released", self.output)
+        self.assertNotIn("Wait 60 s", self.output)
+
+    def test_scan_busy_open_does_not_retry_an_unconfirmed_release(self):
+        for failure in (TimeoutError(), b"unexpected"):
+            result, bridge, _ = self.run_cli([reply(0x7F, 65535, 7)], setup=[failure])
+            self.assertEqual(result, 1)
+            self.assertEqual(bridge.rpc.call_args_list[7:], [call(4, peer=True, lease=LEASE)])
+            self.assertEqual(bridge.ping.call_count, 1)
+            self.assertEqual(bridge.exchange_wire.call_count, 1)
+            self.assertIn("Wait 60 s", self.output)
+            self.assertNotIn("STA lease released", self.output)
+
+    def test_only_a_verified_open_scan_busy_allows_peer_release(self):
+        busy = reply(0x7F, 65535, 7)
+        for responses in ([busy[:-1] + bytes([busy[-1] ^ 1])], [reply(0x7F, 1, 7)], [reply(4, 65535, 7)],
+                          [reply(0x7F, 65535, 5)], [reply(0x7F, 65535, 6)], [TimeoutError()],
+                          [reply(4, 65535), reply(5, 1), reply(5, 2), reply(0x7F, 3, 7)]):
+            result, bridge, _ = self.run_cli(responses)
+            self.assertEqual(result, 1)
+            self.assertEqual(bridge.exchange_wire.call_count, len(responses))
+            self.assertEqual(bridge.rpc.call_count, 7)
+            self.assertEqual(bridge.ping.call_count, 1)
+            self.assertIn("Wait 60 s", self.output)
+
     def test_bad_or_uncertain_control_stops_all_requests(self):
         for failure in (TimeoutError(), KeyboardInterrupt(), bytes(32), reply(5, 2), reply(4, 1),
-                        reply(0x7F, 1, 6), reply(5, 1, 5)):
+                        reply(0x7F, 1, 6), reply(0x7F, 1, 7), reply(5, 1, 5)):
             with self.subTest(failure=failure):
                 result, bridge, _ = self.run_cli([reply(4, 65535), failure])
                 self.assertEqual(result, 1)

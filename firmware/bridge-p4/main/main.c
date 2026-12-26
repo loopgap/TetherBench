@@ -66,6 +66,8 @@ static uint8_t link_tx[TB_LINK_FRAME_BYTES], link_rx[TB_LINK_FRAME_BYTES];
 enum { BULK_IDLE = 0, BULK_QUEUED = TB_NATIVE_PACKET + 1, BULK_FAULT };
 static atomic_uint bulk_state;
 static atomic_uint bulk_started;
+/* The STA continues scanning across CDC owner changes. Only the SPI worker observes replies. */
+static int64_t scan_busy_until;
 /* Only the SPI worker owns the lease. USB callbacks invalidate it via connection_epoch. */
 static struct {
     unsigned epoch;
@@ -319,6 +321,44 @@ static enum tb_native_result peer_command(uint64_t lease, uint8_t op, const uint
     return result;
 }
 
+static void observe_peer_scan(const struct tb_link_frame *request, const struct tb_link_frame *reply)
+{
+    enum { HEADER = 24, SCAN_BUSY = 0x8003, SCAN_OK = 0x8000 };
+    static const uint8_t scan[] = {'T', 'B', 'C', '5', 1, 48};
+    static uint32_t sequence;
+    static uint16_t used;
+    static uint8_t header[HEADER];
+    if (reply->flags != TB_LINK_RESPONSE_FLAG) return;
+    if (request->op == TB_LINK_PEER_WRITE || request->op == TB_LINK_LOCAL_WRITE || request->op == TB_LINK_CANCEL) {
+        if (!request->offset) {
+            sequence = request->sequence;
+            used = 0;
+            memset(header, 0, sizeof header);
+        }
+        /* Only empty RPCs can be scans. Count each acknowledged fragment once. */
+        if (request->op == TB_LINK_PEER_WRITE && request->sequence == sequence && request->total == HEADER &&
+            request->offset == used && request->length <= HEADER - used && !reply->length &&
+            reply->offset == used + request->length && reply->total == HEADER) {
+            memcpy(header + used, request->data, request->length);
+            used = reply->offset;
+        }
+        return;
+    }
+    const uint8_t *p = reply->data;
+    if (request->op != TB_LINK_READ || request->sequence != sequence || request->offset || reply->offset ||
+        used != HEADER || memcmp(header, scan, sizeof scan) || tb_link_get16(header + 6) || tb_link_get32(header + 12) ||
+        !(tb_link_get32(header + 16) || tb_link_get32(header + 20)) ||
+        reply->length < HEADER || reply->length != reply->total || memcmp(p, scan, sizeof scan) ||
+        memcmp(p + 8, header + 8, 4) || memcmp(p + 16, header + 16, 8) ||
+        tb_link_get32(p + 12) != reply->length - (unsigned)HEADER) return;
+    if (tb_link_get16(p + 6) == SCAN_BUSY && reply->length == HEADER)
+        scan_busy_until = esp_timer_get_time() + 30000000LL;
+    if (tb_link_get16(p + 6) == SCAN_OK && reply->length >= HEADER + 4) {
+        uint32_t count = tb_link_get32(p + HEADER);
+        if (count <= 16 && reply->length == HEADER + 4 + 16 * count) scan_busy_until = 0;
+    }
+}
+
 static uint8_t control_native(const struct tb_bridge_frame *request)
 {
     if (!request->sequence || request->length != 8) return TB_BRIDGE_BAD_LENGTH;
@@ -330,6 +370,7 @@ static uint8_t control_native(const struct tb_bridge_frame *request)
     if (tud_speed_get() != TUSB_SPEED_HIGH) return TB_BRIDGE_LINK_OFFLINE;
     if (request->opcode == TB_BRIDGE_NATIVE_OPEN) {
         if (native.lease || atomic_load(&bulk_state) != BULK_IDLE) return TB_BRIDGE_BUSY;
+        if (esp_timer_get_time() < scan_busy_until) return TB_BRIDGE_SCAN_BUSY;
     } else if (lease != native.lease) {
         return TB_BRIDGE_BUSY;
     }
@@ -414,8 +455,14 @@ static void process_link(const struct tb_link_frame *request, TickType_t queued_
     }
 #endif
     enum tb_link_status status = exchange_link(request, queued_at, &link_received);
-    if (status == TB_LINK_OK) send_link(&link_received);
-    else send_link_error(request, status);
+    if (status != TB_LINK_OK) {
+        send_link_error(request, status);
+        return;
+    }
+#if CONFIG_TINYUSB_VENDOR_COUNT
+    observe_peer_scan(request, &link_received);
+#endif
+    send_link(&link_received);
 }
 
 static void process_legacy(const struct tb_bridge_frame *request)

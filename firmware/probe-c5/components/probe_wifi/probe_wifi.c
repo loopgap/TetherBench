@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool ready, associated, scanning, scan_done, scan_failed, scanned;
+static bool ready, associated, scanning, scan_done, scan_failed, scan_stop_pending, scanned;
 static bool sta_fast_scan;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint64_t retry_at, associated_at, scan_at, scan_started_at;
@@ -162,9 +162,12 @@ static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
         uint64_t now = (uint64_t)esp_timer_get_time() / 1000;
         portENTER_CRITICAL(&state_lock);
-        scan_done = true;
-        if (scan_expired_locked(now) || !data || ((wifi_event_sta_scan_done_t *)data)->status != 0)
-            scan_failed = true;
+        scan_stop_pending = false;
+        if (scanning) {
+            scan_done = true;
+            if (scan_expired_locked(now) || !data || ((wifi_event_sta_scan_done_t *)data)->status != 0)
+                scan_failed = true;
+        }
         portEXIT_CRITICAL(&state_lock);
     } else if (TB_WIFI_AP && base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         wifi_sta_list_t stations;
@@ -362,6 +365,8 @@ void tb_wifi_tick(uint64_t now)
         if (err == ESP_OK) {
             clear_scan_list("Timed-out scan");
             portENTER_CRITICAL(&state_lock);
+            // ESP-IDF also posts SCAN_DONE on stop. It may arrive before stop returns.
+            scan_stop_pending = !scan_done;
             scanning = false;
             scanned = false;
             scan_done = false;
@@ -493,16 +498,11 @@ enum tb_status tb_wifi_scan(uint8_t *out, size_t *size, uint64_t now)
     if (TB_WIFI_AP)
         return TB_UNSUPPORTED;
     portENTER_CRITICAL(&state_lock);
-    bool busy = scanning, fresh = scanned && now - scan_at <= 30000;
-    portEXIT_CRITICAL(&state_lock);
-    if (busy)
+    if (scanning || scan_stop_pending) {
+        portEXIT_CRITICAL(&state_lock);
         return TB_BUSY;
-    if (!fresh) {
-        portENTER_CRITICAL(&state_lock);
-        if (scanning) {
-            portEXIT_CRITICAL(&state_lock);
-            return TB_BUSY;
-        }
+    }
+    if (!scanned || now - scan_at > 30000) {
         scanning = true;
         scan_done = false;
         scan_failed = false;
@@ -523,6 +523,7 @@ enum tb_status tb_wifi_scan(uint8_t *out, size_t *size, uint64_t now)
         }
         return TB_BUSY;
     }
+    portEXIT_CRITICAL(&state_lock);
     *size = 4;
     tb_put32(out, scan_count);
     for (unsigned i = 0; i < scan_count; i++) {

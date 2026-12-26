@@ -390,8 +390,16 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
     }
     case TB_BAND_CANCEL:
         return f->size == 8 ? tb_band_cancel(&band, now, tb_u64(p)) : TB_INVALID;
-    case TB_BAND_FINALIZE:
-        return f->size == 8 ? tb_band_finalize(&band, now, tb_u64(p)) : TB_INVALID;
+    case TB_BAND_FINALIZE: {
+        if (f->size != 8)
+            return TB_INVALID;
+        uint64_t id = tb_u64(p);
+        if (band.stage == TB_BAND_CONFIRMED && band.id == id && now < band.deadline &&
+            (tb_wifi_channel() != band.channel || !tb_wifi_ready_on_channel(band.channel) ||
+             tb_wifi_rssi() < TB_BAND_CONFIRM_MIN_RSSI || !tb_wifi_he20()))
+            return TB_STATE;
+        return tb_band_finalize(&band, now, id);
+    }
     case TB_REBOOT:
         if (!empty(f))
             return TB_INVALID;

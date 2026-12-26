@@ -64,6 +64,7 @@ export interface C5DeviceRecord {
   error: string | null;
   ota: C5OtaState | null;
   adapter: C5AdapterEntry | null;
+  scanBusyUntil?: number;
   waiter: boolean;
   idle: Promise<void>;
   releaseIdle?: () => void;
@@ -143,7 +144,7 @@ function decodeC5Pins(data: Buffer): C5PinConfiguration[] {
 }
 const median = (values: number[]): number => { const sorted = [...values].sort((a, b) => a - b); return sorted[Math.floor(sorted.length / 2)]; };
 const scoreBandLink = ({ rssi, loss_permille, rtt_ms }: Pick<C5LinkEstimate, 'rssi' | 'loss_permille' | 'rtt_ms'>): number => (rssi < -90 ? 0 : rssi > -40 ? 100 : 2 * (rssi + 90)) - Math.floor(loss_permille / 10) - (rtt_ms === 0xffff ? 0 : Math.floor(rtt_ms / 5));
-function decodeBandScan(data: Buffer): C5ScanSample[] {
+function decodeBandScan(data: Buffer, received: number) {
   if (data.length < 4) reject(502, 'invalid_wifi_scan', 'C5 returned a truncated Wi-Fi scan.');
   const count = data.readUInt32LE(0);
   if (count > 16 || data.length !== 4 + count * 16) reject(502, 'invalid_wifi_scan', 'C5 returned an invalid Wi-Fi scan length.');
@@ -151,28 +152,34 @@ function decodeBandScan(data: Buffer): C5ScanSample[] {
     const offset = 4 + index * 16, bssid = data.subarray(offset, offset + 6).toString('hex');
     const channel = data[offset + 6], rssi = data.readInt8(offset + 7), wifi6 = data[offset + 8], authmode = data[offset + 9], sightings = data[offset + 10];
     const age_ms = data.readUInt32LE(offset + 12);
-    if (bssid === '000000000000' || !((channel >= 1 && channel <= 11) || [36, 40, 44, 48].includes(channel))
-      || rssi < -110 || rssi > -1 || wifi6 > 1 || authmode > 7 || sightings > 5 || !sightings || data[offset + 11] !== 0 || age_ms > 30000) {
+    // A scan may include other 2.4/5 GHz channels and ESP-IDF authentication modes.
+    const validChannel = (channel >= 1 && channel <= 14) || (channel >= 36 && channel <= 144 && channel % 4 === 0)
+      || (channel >= 149 && channel <= 177 && channel % 4 === 1);
+    if (bssid === '000000000000' || !validChannel || rssi < -110 || rssi > -1 || wifi6 > 1
+      || authmode > 17 || sightings > 5 || !sightings || data[offset + 11] !== 0 || age_ms > 30000) {
       reject(502, 'invalid_wifi_scan', 'C5 returned an invalid access-point measurement.');
     }
-    return { bssid, channel, rssi, wifi6: Boolean(wifi6), authmode, sightings, age_ms };
+    return { bssid, channel, rssi, wifi6: Boolean(wifi6), authmode, sightings, age_ms, measured: received - age_ms };
   });
 }
-function chooseBandCandidate(first: C5ScanSample[], second: C5ScanSample[], oldA: number, oldB: number): { channel: number; samples: [C5CandidateLink, C5CandidateLink]; score: number } | null {
-  const byChannel = new Map<number, C5ScanSample>();
-  for (const sample of second) {
-    if (!sample.wifi6 || sample.authmode === 0 || sample.sightings < 4 || sample.age_ms > 30000 || sample.channel === oldA || sample.channel === oldB) continue;
-    const current = byChannel.get(sample.channel);
-    if (!current || sample.rssi > current.rssi) byChannel.set(sample.channel, sample);
-  }
+function chooseBandCandidate(scans: ReturnType<typeof decodeBandScan>[], oldA: number, oldB: number, now: number) {
+  const [first, second] = scans.map((scan) => {
+    const byChannel = new Map<number, C5CandidateLink>();
+    for (const { channel, wifi6, authmode, sightings, rssi, age_ms, measured } of scan) {
+      if (channel === oldA || channel === oldB || (channel > 11 && ![36, 40, 44, 48].includes(channel))) continue;
+      if (!wifi6 || ![3, 4, 6, 7].includes(authmode) || sightings < 4 || rssi < -80 || now < measured || now - measured > 30000) continue;
+      const link = { rssi, loss_permille: (5 - sightings) * 200, rtt_ms: 0xffff, samples: 5, age_ms, measured };
+      const current = byChannel.get(channel);
+      if (!current || scoreBandLink(link) > scoreBandLink(current)) byChannel.set(channel, link);
+    }
+    return byChannel;
+  });
   let best: { channel: number; samples: [C5CandidateLink, C5CandidateLink]; score: number } | null = null;
-  for (const a of first) {
-    const b = byChannel.get(a.channel);
-    if (!b || !a.wifi6 || a.sightings < 4 || a.age_ms > 30000 || a.channel === oldA || a.channel === oldB || a.authmode === 0 || b.authmode === 0) continue;
-    const samples: [C5CandidateLink, C5CandidateLink] = [a, b].map((sample) => ({ rssi: sample.rssi, loss_permille: (5 - sample.sightings) * 200,
-      rtt_ms: 0xffff, samples: 5, age_ms: sample.age_ms })) as [C5CandidateLink, C5CandidateLink];
-    const score = Math.min(...samples.map(scoreBandLink));
-    if (!best || score > best.score) best = { channel: a.channel, samples, score };
+  for (const [channel, a] of first) {
+    const b = second.get(channel);
+    if (!b) continue;
+    const score = Math.min(scoreBandLink(a), scoreBandLink(b));
+    if (!best || score > best.score || (score === best.score && channel < best.channel)) best = { channel, samples: [a, b], score };
   }
   return best;
 }
@@ -186,7 +193,7 @@ function encodeBandPrepare(id: bigint, channel: number, currentChannel: number, 
     const age = now - measured;
     if (age < 0 || age > 30000 || link.samples < 5 || link.rssi < -110 || link.rssi > -1
       || link.loss_permille < 0 || link.loss_permille > 1000 || link.rtt_ms < 0 || (link.rtt_ms > 5000 && link.rtt_ms !== 0xffff)) {
-      reject(409, 'stale_measurement', 'Wi-Fi link measurements are invalid or older than five seconds.');
+      reject(409, 'stale_measurement', 'Wi-Fi link measurements are invalid or older than 30 seconds.');
     }
     payload.writeInt16LE(link.rssi, offset); payload.writeUInt16LE(link.loss_permille, offset + 2);
     payload.writeUInt16LE(link.rtt_ms, offset + 4); payload.writeUInt16LE(link.samples, offset + 6); payload.writeUInt32LE(age, offset + 8);
@@ -246,6 +253,7 @@ export function discoverC5({ broadcast, timeout = 1500 }: { broadcast?: string; 
 }
 
 const SESSION_TTL_MS = 60000;
+const SCAN_TIMEOUT_MS = 30000;
 const LEASE_RENEW_INTERVAL_MS = 20000;
 const OPERATION_WAIT_MS = 6000;
 const FOREGROUND_QUEUE_LIMIT = 8;
@@ -501,31 +509,36 @@ export class C5Registry {
       if (!infoA || !infoB) reject(409, 'wifi_unavailable', 'Both devices need current device information.');
       const oldInfo: [C5DeviceInfo, C5DeviceInfo] = [infoA, infoB];
       if (oldInfo.some((info) => !Number.isInteger(info.wifi.channel) || info.wifi.channel < 1)) reject(409, 'wifi_unavailable', 'Both devices need a current Wi-Fi channel.');
-      await Promise.all([a, b].map((record) => this.renewBandLease(record)));
+      // Keep both reservations until the other station has stopped issuing RPCs.
+      const both = async <T>(work: (record: C5DeviceRecord, signal: AbortSignal, index: number) => Promise<T>) => {
+        const stop = new AbortController();
+        const jobs = [a, b].map(async (record, i) => work(record, stop.signal, i));
+        try { return await Promise.all(jobs); }
+        catch (error) { stop.abort(error); await Promise.allSettled(jobs); throw error; }
+      };
+      await both((record) => this.renewBandLease(record));
       for (const record of [a, b]) {
         const pins = await this.probe(record, () => this.client(record).rpc(OP.CONFIG));
         if (decodeC5Pins(pins).some((configuration) => configuration.count !== 0)) reject(409, 'device_resources_busy', 'Release SWD and all bus pins on both devices before changing channels.');
       }
-      const scans = await Promise.all([a, b].map((record) => this.scanForBand(record)));
-      const candidate = chooseBandCandidate(scans[0], scans[1], oldInfo[0].wifi.channel, oldInfo[1].wifi.channel);
-      if (!candidate) reject(409, 'no_common_candidate', 'No stable Wi-Fi 6 access point on a better common channel was found.');
-      const current = await Promise.all([a, b].map((record) => this.measureCurrentLink(record)));
+      const scans = await both((record, signal) => this.scanForBand(record, signal));
+      const choose = () => chooseBandCandidate(scans, infoA.wifi.channel, infoB.wifi.channel, this.now());
+      if (!choose()) reject(409, 'no_common_candidate', 'No stable Wi-Fi 6 access point on a better common channel was found.');
+      const links = await both((record, signal) => this.measureCurrentLink(record, signal));
+      const candidate = choose();
+      if (!candidate) reject(409, 'stale_measurement', 'No common candidate remained fresh during current-link probing.');
       const transactionId = randomBytes(8).readBigUInt64LE() || 1n;
-      const links = current.map((sample) => ({ ...sample, measured: this.now() }));
-      const next: [C5LinkEstimate, C5LinkEstimate] = [
-        { ...candidate.samples[0], measured: this.now() - candidate.samples[0].age_ms },
-        { ...candidate.samples[1], measured: this.now() - candidate.samples[1].age_ms },
-      ];
+      const next = candidate.samples;
       const currentScore = Math.min(...links.map((sample) => scoreBandLink(sample)));
-      const candidateScore = Math.min(...next.map((sample) => scoreBandLink(sample)));
-      if (candidateScore < currentScore + 10) reject(409, 'candidate_not_better', 'The measured candidate does not improve both current links by at least 10 points.');
+      const candidateScore = candidate.score;
+      if (candidateScore < currentScore + 10) reject(409, 'candidate_not_better', 'The candidate must improve the weaker link score by at least 10 points.');
       const ordered: [
         [C5LinkEstimate, C5LinkEstimate, C5LinkEstimate, C5LinkEstimate],
         [C5LinkEstimate, C5LinkEstimate, C5LinkEstimate, C5LinkEstimate],
       ] = [[links[0], links[1], next[0], next[1]], [links[1], links[0], next[1], next[0]]];
       const confirmed: C5DeviceRecord[] = [];
       const canceled = new Set<C5DeviceRecord>();
-      const payloadFor = (index: 0 | 1) => encodeBandPrepare(transactionId, candidate.channel, oldInfo[index].wifi.channel, ordered[index], this.now());
+      const payloads = ordered.map((samples, index) => encodeBandPrepare(transactionId, candidate.channel, oldInfo[index].wifi.channel, samples, this.now()));
       const cancel = async () => {
         const deadline = Date.now() + 10000; let discoveryAt = Date.now();
         while (canceled.size < 2 && Date.now() < deadline) {
@@ -538,7 +551,7 @@ export class C5Registry {
               if (hint && this.client(record).host !== hint.host) this.replaceClient(record, hint.host);
             }
           }
-          await Promise.all([a, b].map(async (record, index) => {
+          await both(async (record, _signal, index) => {
             if (canceled.has(record)) return;
             try {
               await this.client(record).rpc(OP.BAND_CANCEL, bandId(transactionId)).catch((error: unknown) => {
@@ -550,18 +563,14 @@ export class C5Registry {
             } catch (error) {
               if (!(error instanceof ProbeError)) this.replaceClient(record, record.client?.host ?? record.profile.host);
             }
-          }));
+          });
           if (canceled.size < 2) await this.sleep(150);
         }
         return canceled.size === 2;
       };
       try {
-        const prep = await Promise.allSettled(([a, b] as const).map((record, index) => this.probe(record, () => this.client(record).rpc(OP.BAND_PREPARE, payloadFor(index as 0 | 1)))));
-        const rejectedPrep = prep.find((result) => result.status === 'rejected');
-        if (rejectedPrep) throw rejectedPrep.reason;
-        const commits = await Promise.allSettled([a, b].map((record) => this.probe(record, () => this.client(record).rpc(OP.BAND_COMMIT, bandCommit(transactionId, 3000)))));
-        const rejectedCommit = commits.find((result) => result.status === 'rejected');
-        if (rejectedCommit) throw rejectedCommit.reason;
+        await both((record, _signal, i) => this.probe(record, () => this.client(record).rpc(OP.BAND_PREPARE, payloads[i])));
+        await both((record) => this.probe(record, () => this.client(record).rpc(OP.BAND_COMMIT, bandCommit(transactionId, 3000))));
         const deadline = Date.now() + 12000;
         let discoveryAt = Date.now();
         while (confirmed.length < 2 && Date.now() < deadline) {
@@ -579,7 +588,7 @@ export class C5Registry {
             if (confirmed.includes(record)) continue;
             try {
               const info = await this.readInfo(record); record.info = info;
-              if (info.wifi?.channel === candidate.channel && info.wifi?.he20 === true && info.bandStage === 3) {
+              if (info.wifi?.channel === candidate.channel && info.wifi.he20 === true && info.wifi.ip !== '0.0.0.0' && info.bandStage === 3) {
                 await this.probe(record, () => this.client(record).rpc(OP.BAND_CONFIRM, bandId(transactionId))); confirmed.push(record);
               }
             } catch (error) {
@@ -590,11 +599,9 @@ export class C5Registry {
           if (confirmed.length < 2) await this.sleep(150);
         }
         if (confirmed.length !== 2) throw new ControlError(504, 'band_confirm_timeout', 'Both C5 devices did not confirm the new channel in time.');
-        const finalized = await Promise.allSettled([a, b].map((record) => this.probe(record, () => this.client(record).rpc(OP.BAND_FINALIZE, bandId(transactionId)))));
-        const rejectedFinalize = finalized.find((result) => result.status === 'rejected');
-        if (rejectedFinalize) throw rejectedFinalize.reason;
-        const infos = await Promise.all([a, b].map((record) => this.probe(record, () => this.readInfo(record))));
-        if (infos.some((info) => info.wifi?.channel !== candidate.channel || info.wifi?.he20 !== true || info.bandStage !== 0)) {
+        await both((record) => this.probe(record, () => this.client(record).rpc(OP.BAND_FINALIZE, bandId(transactionId))));
+        const infos = await both((record) => this.probe(record, () => this.readInfo(record)));
+        if (infos.some((info) => info.wifi?.channel !== candidate.channel || info.wifi.he20 !== true || info.wifi.ip === '0.0.0.0' || info.bandStage !== 0)) {
           throw new ControlError(502, 'band_finalize_unverified', 'The devices did not both report an idle, verified Wi-Fi 6 link after finalization.');
         }
         for (const [index, record] of [a, b].entries()) record.info = infos[index];
@@ -607,29 +614,46 @@ export class C5Registry {
       }
     });
   }
-  async scanForBand(record: C5DeviceRecord): Promise<C5ScanSample[]> {
-    const deadline = Date.now() + 30000; let renewAt = Date.now() + 10000;
+  private async scanReply(record: C5DeviceRecord, request: Promise<Buffer>): Promise<Buffer> {
+    try {
+      const data = await request;
+      delete record.scanBusyUntil;
+      return data;
+    } catch (error) {
+      // Scans run on the radio after the BUSY reply releases the RPC slot.
+      if (error instanceof ProbeError && error.status === 3) record.scanBusyUntil = this.now() + SCAN_TIMEOUT_MS;
+      throw error;
+    }
+  }
+  async scanForBand(record: C5DeviceRecord, signal?: AbortSignal) {
+    const deadline = Date.now() + SCAN_TIMEOUT_MS; let renewAt = Date.now() + 10000;
     while (Date.now() < deadline) {
+      signal?.throwIfAborted();
       try {
-        const data = await this.probe(record, () => this.client(record).rpc(OP.WIFI_SCAN));
-        return decodeBandScan(data);
+        const data = await this.probe(record, () => this.scanReply(record, this.client(record).rpc(OP.WIFI_SCAN)));
+        return decodeBandScan(data, this.now());
       } catch (error) {
         if (!(error instanceof ControlError) || error.code !== 'probe_3') throw error;
+        signal?.throwIfAborted();
         if (Date.now() >= renewAt) { await this.renewBandLease(record); renewAt = Date.now() + 10000; }
         await this.sleep(100);
       }
     }
     return reject(504, 'wifi_scan_timeout', 'Five-sample Wi-Fi scan did not finish within 30 seconds.');
   }
-  async measureCurrentLink(record: C5DeviceRecord): Promise<C5LinkEstimate> {
-    const values = [], times = []; let lost = 0, renewAt = Date.now() + 10000;
+  async measureCurrentLink(record: C5DeviceRecord, signal?: AbortSignal): Promise<C5LinkEstimate> {
+    const channel = record.info?.wifi.channel, measured = this.now();
+    const values = []; let lost = 0, renewAt = Date.now() + 10000;
     for (let index = 0; index < 5; index++) {
+      signal?.throwIfAborted();
       if (Date.now() >= renewAt) { await this.renewBandLease(record); renewAt = Date.now() + 10000; }
+      signal?.throwIfAborted();
       const started = performance.now();
       try {
         const info = await this.probe(record, () => this.readInfo(record));
         const elapsed = Math.round(performance.now() - started);
-        if (info.wifi?.ap || info.wifi?.he20 !== true || !Number.isInteger(info.wifi.rssi) || info.wifi.rssi < -110 || info.wifi.rssi > -1 || elapsed > 5000) {
+        if (info.wifi?.ap || info.wifi?.he20 !== true || info.wifi.channel !== channel || info.wifi.ip === '0.0.0.0'
+          || info.bandStage !== 0 || !Number.isInteger(info.wifi.rssi) || info.wifi.rssi < -110 || info.wifi.rssi > -1 || elapsed > 5000) {
           reject(409, 'wifi6_measurement_invalid', 'Current-link samples must come from a live Wi-Fi 6 HE20 station.');
         }
         values.push({ rssi: info.wifi.rssi, rtt_ms: elapsed }); record.info = info;
@@ -638,13 +662,12 @@ export class C5Registry {
         lost++;
         this.replaceClient(record, record.client?.host ?? record.profile.host);
       }
-      times.push(this.now());
+      const age = this.now() - measured;
+      if (age < 0 || age > 5000) reject(409, 'stale_measurement', 'Current-link measurements exceeded the five-second freshness window.');
     }
-      const firstMeasured = times[0], lastMeasured = times.at(-1);
-      if (firstMeasured === undefined || lastMeasured === undefined || lastMeasured - firstMeasured > 5000) reject(409, 'stale_measurement', 'Current-link measurements exceeded the five-second freshness window.');
     if (values.length < 4) reject(409, 'wifi_link_unstable', 'Fewer than four of five current-link probes succeeded.');
     return { rssi: median(values.map((sample) => sample.rssi)), loss_permille: Math.ceil(lost * 1000 / 5),
-      rtt_ms: median(values.map((sample) => sample.rtt_ms)), samples: 5, measured: times.at(-1) };
+      rtt_ms: median(values.map((sample) => sample.rtt_ms)), samples: 5, measured };
   }
   replaceClient(record: C5DeviceRecord, host: string | undefined): void {
     if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
@@ -779,7 +802,7 @@ export class C5Registry {
     return this.run(id, async (record) => {
       this.owner(record, sessionId);
       if (adapter && record.adapter !== adapter) reject(409, 'adapter_stopped', 'The C5 adapter no longer owns this device.');
-      if (record.adapter && record.adapter !== adapter && !new Set<number>([OP.OTA_STATUS, OP.CONFIG, OP.WIFI_SCAN]).has(op)) {
+      if (record.adapter && record.adapter !== adapter && op !== OP.OTA_STATUS && op !== OP.CONFIG) {
         reject(409, 'adapter_active', 'Stop the active adapter before changing device resources.');
       }
       const renewed = this.leaseRenewedAt.get(id);
@@ -790,8 +813,8 @@ export class C5Registry {
       if (adapter?.controller.signal.aborted) throw adapter.controller.signal.reason ?? new ControlError(409, 'adapter_stopped', 'The C5 adapter was stopped.');
       const client = this.client(record);
       const signal = adapter?.controller.signal;
-      const data = transport ? await transport(op, payload, client.lease, signal)
-        : await client.rpc(op, payload, client.lease, signal);
+      const request = transport ? transport(op, payload, client.lease, signal) : client.rpc(op, payload, client.lease, signal);
+      const data = await (op === OP.WIFI_SCAN ? this.scanReply(record, request) : request);
       if (this.closed) reject(503, 'gateway_stopping', 'Gateway is stopping.');
       switch (op) {
         case OP.CONFIG: decodeC5Pins(data); break;

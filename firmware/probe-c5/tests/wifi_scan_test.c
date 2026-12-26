@@ -146,6 +146,7 @@ esp_err_t esp_wifi_get_config(wifi_interface_t interface, wifi_config_t *config)
 }
 
 static bool ap_list_allocated;
+static bool notify_during_stop;
 static unsigned scan_starts, scan_stops, record_reads, list_clears;
 static esp_err_t start_result, stop_result, records_result, clear_result;
 static esp_err_t phymode_result;
@@ -155,7 +156,7 @@ static uint64_t timer_us;
 
 static void reset_test_state(void)
 {
-    ready = scanning = scan_done = scan_failed = scanned = associated = false;
+    ready = scanning = scan_done = scan_failed = scan_stop_pending = scanned = associated = false;
     sta_fast_scan = false;
     netif = &test_netif;
     saw_lost_ip_registration = false;
@@ -169,6 +170,7 @@ static void reset_test_state(void)
     scan_count = 0;
     memset(scan_records, 0, sizeof scan_records);
     ap_list_allocated = false;
+    notify_during_stop = false;
     scan_starts = scan_stops = record_reads = list_clears = 0;
     disconnect_calls = connect_calls = sta_ap_info_calls = sta_config_calls = 0;
     connect_result = ESP_OK;
@@ -205,6 +207,10 @@ esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *config, bool block)
 esp_err_t esp_wifi_scan_stop(void)
 {
     scan_stops++;
+    if (notify_during_stop) {
+        wifi_event_sta_scan_done_t done = {.status = 1};
+        event(NULL, WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &done);
+    }
     return stop_result;
 }
 
@@ -307,6 +313,28 @@ static void test_timeout_stop_clears_list(void)
     assert(scan_stops == 1);
     assert(list_clears == 1);
     assert(!ap_list_allocated);
+    assert(tb_wifi_scan(output, &size, 5102) == TB_BUSY);
+    assert(scan_starts == 1);
+    retry_at = 5102;
+    tb_wifi_tick(5102);
+    assert(connect_calls == 1 && scan_stops == 1);
+    finish_scan(0, 5103);
+    assert(record_reads == 0 && list_clears == 1);
+    assert(tb_wifi_scan(output, &size, 5104) == TB_BUSY && scan_starts == 2);
+    finish_scan(0, 5105);
+    assert(record_reads == 1 && scan_round == 1);
+}
+
+static void test_scan_done_during_stop_allows_restart(void)
+{
+    reset_test_state();
+    uint8_t output[512];
+    size_t size = 0;
+    assert(tb_wifi_scan(output, &size, 100) == TB_BUSY);
+    notify_during_stop = true;
+    tb_wifi_tick(5101);
+    assert(scan_stops == 1 && list_clears == 1 && record_reads == 0);
+    assert(tb_wifi_scan(output, &size, 5102) == TB_BUSY && scan_starts == 2);
 }
 
 static void test_scan_deadline_uses_event_time_before_tick(void)
@@ -837,6 +865,7 @@ int main(void)
     test_get_records_failure_clears_list();
     test_failed_event_clears_without_reading_records();
     test_timeout_stop_clears_list();
+    test_scan_done_during_stop_allows_restart();
     test_scan_deadline_uses_event_time_before_tick();
     test_timeout_stop_failure_waits_to_clear_list();
     test_start_failure_does_not_clear_unallocated_list();

@@ -62,7 +62,7 @@ test('P4 peer never sends DAP before confirming empty pin maps', async () => {
 
 test('P4 peer refuses to certify DAP after a change from the PING channel', async () => {
   const { run } = fixture(undefined, { finalChannel: 11 });
-  await assert.rejects(run(), /channel must match P4 PING/);
+  await assert.rejects(run(), /channel must match P4 PING channel 6, got 11/);
 });
 
 test('P4 peer stops immediately on corrupt INFO, wrong probe status or an unknown transfer', async () => {

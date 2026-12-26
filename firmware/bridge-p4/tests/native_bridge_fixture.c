@@ -1,6 +1,7 @@
 /* Included by the bridge_main host harness. Exercise real USB callbacks and SPI framing. */
 static unsigned usb_speed = TUSB_SPEED_HIGH, writes, reads, cancels, bulk_length, step_ms;
 static uint8_t bulk[TB_NATIVE_PACKET], last_op, dap_status;
+static unsigned scan_count;
 static bool short_bulk_write;
 static struct tb_link_frame ack, rpc;
 static const uint64_t owner = UINT64_C(0xf123456789abcdef);
@@ -38,10 +39,24 @@ static bool native_spi(const uint8_t *tx, uint8_t *rx)
         memcpy(ack.data, (uint8_t[]){1, 1, 1, 6, 0, 0, 0, 0}, 8);
     } else if (frame.op == TB_LINK_PEER_WRITE) {
         ++writes;
+        if (frame.total == 24 && frame.length == 12) {
+            ack.total = 24;
+            ack.offset = frame.offset + 12;
+            if (!frame.offset) {
+                rpc = frame;
+                memset(rx, 0, TB_LINK_FRAME_BYTES);
+                return true;
+            }
+            assert(frame.offset == 12 && frame.sequence == rpc.sequence);
+            memcpy(frame.data + 12, frame.data, 12);
+            memcpy(frame.data, rpc.data, 12);
+            frame.offset = 0;
+            frame.length = 24;
+        }
         assert(frame.length >= 24 && frame.total == frame.length);
         assert(tb_link_get32(frame.data + 16) == (uint32_t)owner);
         assert(tb_link_get32(frame.data + 20) == owner >> 32);
-        assert(tb_link_get32(frame.data + 8) == frame.sequence);
+        if (frame.data[5] != 48) assert(tb_link_get32(frame.data + 8) == frame.sequence);
         ack.total = ack.offset = frame.length;
         rpc = frame;
         last_op = frame.data[5];
@@ -63,12 +78,19 @@ static bool native_spi(const uint8_t *tx, uint8_t *rx)
                 payload[3] = 4;
                 size += payload[1];
             }
+        } else if (last_op == 48) {
+            assert(frame.length == 24);
+            if (scan_count) {
+                size = 20;
+                tb_link_put32(payload, scan_count);
+            }
         } else if (last_op == 3) {
             assert(frame.length == 28 && tb_link_get32(payload) == 60000);
         } else {
             assert(last_op == 4 && frame.length == 24);
         }
-        tb_link_put16(rpc.data + 6, 0x8000 | (last_op == C5_DAP ? dap_status : 0));
+        unsigned status = last_op == 48 && !scan_count ? 3 : last_op == C5_DAP ? dap_status : 0;
+        tb_link_put16(rpc.data + 6, 0x8000 | status);
         tb_link_put32(rpc.data + 12, size);
         rpc.total = rpc.length = 24 + size;
     } else if (frame.op == TB_LINK_READ) {
@@ -181,6 +203,33 @@ static void exercise_dap_commands(void)
     reject_bulk(batch.request, 19);
 }
 
+static void scan_reply(unsigned count, bool mismatch, bool split)
+{
+    static uint32_t sequence = 30;
+    scan_count = count;
+    struct tb_link_frame frame = {.op = TB_LINK_PEER_WRITE, .sequence = ++sequence, .total = 24, .length = 24,
+                                  .data = {'T','B','C','5',1,48}};
+    tb_link_put32(frame.data + 8, split ? 0 : frame.sequence + 1);
+    tb_link_put32(frame.data + 16, (uint32_t)owner);
+    tb_link_put32(frame.data + 20, owner >> 32);
+    output_size = 0;
+    if (split) {
+        frame.length = 12;
+        process_link(&frame, ticks);
+        frame.offset = 12;
+        memcpy(frame.data, frame.data + 12, 12);
+        process_link(&frame, ticks); /* The final fragment may be acknowledged again. */
+    }
+    process_link(&frame, ticks);
+    if (mismatch) rpc.data[8]++;
+    frame.op = TB_LINK_READ;
+    frame.total = frame.length = frame.offset = 0;
+    process_link(&frame, ticks);
+    frame.op = TB_LINK_CANCEL;
+    process_link(&frame, ticks);
+    assert(output_size == (split ? 5 : 3) * TB_LINK_FRAME_BYTES);
+}
+
 static void exercise_native(void)
 {
     uint8_t info[512] = {0, 0xff};
@@ -234,6 +283,24 @@ static void exercise_native(void)
     control(6, owner, TB_BRIDGE_OK);
     assert(last_op == 4 && !native.lease && writes == before + 2 && writes == reads && writes == cancels);
 
+    scan_reply(0, false, true);
+    cdc_line_state(0, NULL);
+    before = transfer_calls;
+    control(4, owner, 7);
+    assert(transfer_calls == before && !native.lease && !native.fault);
+    scan_reply(2, false, false); /* Truncated result */
+    control(4, owner, 7);
+    scan_reply(1, true, false);
+    control(4, owner, 7);
+    scan_reply(1, false, true);
+    control(4, owner, TB_BRIDGE_OK);
+    control(6, owner, TB_BRIDGE_OK);
+    scan_reply(0, false, false);
+    ticks += 20000;
+    scan_reply(0, false, false);
+    ticks += 29999;
+    control(4, owner, 7);
+    ++ticks;
     control(4, owner, TB_BRIDGE_OK);
     ticks += 45000;
     before = transfer_calls;
