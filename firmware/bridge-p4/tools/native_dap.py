@@ -43,6 +43,10 @@ class ScanBusy(RuntimeError):
     pass
 
 
+class StaChannelMismatch(ValueError):
+    pass
+
+
 def control(bridge, op, sequence, lease):
     frame = struct.pack("<BBHHQ16x", 1, op, sequence, 8, lease)
     reply = bridge.exchange_wire(frame + struct.pack("<H", crc16(frame)))
@@ -109,7 +113,8 @@ def check_device(bridge, identity, peer, *, channel, swd_f405=False, leased=Fals
     info = json.loads(bridge.rpc(INFO, peer=peer).decode("utf-8"))
     check_info(info, identity, peer, leased=leased)
     if info["wifi"]["channel"] != channel:
-        raise ValueError(f"{identity} channel must match P4 PING channel {channel}, got {info['wifi']['channel']}")
+        error = StaChannelMismatch if peer else ValueError
+        raise error(f"{identity} channel must match P4 PING channel {channel}, got {info['wifi']['channel']}")
     if swd_f405 and info["allowedPins"] & F405_MASK != F405_MASK:
         raise ValueError("STA must allow both GPIO9 (SWCLK) and GPIO8 (SWDIO)")
     if bridge.rpc(CONFIG, peer=peer) != EMPTY_CONFIG:
@@ -289,7 +294,14 @@ def main():
                                   swd_sta_id=args.sta_id if args.swd_f405 else None,
                                   interface=interface, dap_samples=args.dap_samples)
             session_pending = False
-            preflight(bridge, args.ap_id, args.sta_id, expected_channel=channel)
+            try:
+                preflight(bridge, args.ap_id, args.sta_id, expected_channel=channel)
+            except StaChannelMismatch as error:
+                if result != SCAN_BUSY:
+                    raise
+                # STA INFO reports the instantaneous radio channel during a scan.
+                print(f"{error}. Rechecking both devices once after scan refusal.", file=sys.stderr)
+                preflight(bridge, args.ap_id, args.sta_id, expected_channel=channel)
             if result == SCAN_BUSY:
                 print("STA lease released. Both leases are idle and target pins are unconfigured.", file=sys.stderr)
                 return 1

@@ -12,4 +12,6 @@ CDC 与 Bulk 共用已有的 SPI 工作任务和队列。绑定期间拒绝普�
 
 2026-12-26 已验证 STA 扫描会延续到下一个 CDC 会话。P4 只观察经本机转发的 STA 扫描回复，按 TBLK 序号、RPC 编号和租约核对。收到 BUSY 后，直到读出完整结果或末次 BUSY 后满 30 秒，原生 OPEN 都在续租前返回 `SCAN_BUSY`。该期限独立于 CDC 连接。控制程序核实这项拒绝后，通过 CDC 释放刚申请的租约并复核空闲。其他未确认结果仍按原规则停止，不重试。保护无法覆盖绕过 P4 的扫描，P4 复位也会丢失记录。
 
+扫描期间 STA 可能短暂报告其他射频信道。仅在 OPEN 明确返回 `SCAN_BUSY` 且 RELEASE 确认成功后，若 STA 的 INFO 通过校验但信道与原始 PING 不一致，控制程序记录两端读数并重新只读核对一次 PING 和两台 C5。仍不一致就停止。此流程不重发 OPEN 或 RELEASE，也不改变会话建立前的检查。
+
 线格式、时限和取消规则见 [P4 USB 契约](../../contracts/bridge-p4.md#optional-native-usb-dap-session)。

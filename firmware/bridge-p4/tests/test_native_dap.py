@@ -219,9 +219,9 @@ class NativeDapTests(unittest.TestCase):
             factory.assert_not_called()
 
     def run_cli(self, responses, grant=GRANT, *, argv=ARGS, serial=None, sta_case=None, setup=(), final_channel=6,
-                monotonic=None):
+                monotonic=None, extra_pings=()):
         bridge = Mock(serial_number=serial)
-        bridge.ping.side_effect = [{"channel": 6}, {"channel": final_channel}]
+        bridge.ping.side_effect = [{"channel": c} for c in (6, final_channel, *extra_pings)]
         snapshots = snapshot(False) + snapshot(True, sta_case)
         bridge.rpc.side_effect = snapshots + [grant, *setup] + snapshots
         bridge.exchange_wire.side_effect = responses
@@ -627,6 +627,43 @@ class NativeDapTests(unittest.TestCase):
         self.assertIn("SCAN_BUSY", self.output)
         self.assertIn("STA lease released", self.output)
         self.assertNotIn("Wait 60 s", self.output)
+
+    def test_scan_busy_rechecks_only_a_valid_off_channel_sta_after_release(self):
+        away = snapshot(True, {"wifi": {"channel": 100}})[0]
+        checks = [call(op, peer=peer) for peer in (False, True) for op in (1, 6, 36)]
+        for second in ([], [*snapshot(False), away]):
+            with self.subTest(persistent=bool(second)):
+                result, bridge, _ = self.run_cli([reply(0x7F, 65535, 7)], extra_pings=(6,),
+                                                 setup=[b"", *snapshot(False), away, *second])
+                self.assertEqual(result, 1)
+                self.assertEqual(bridge.exchange_wire.call_count, 1)
+                self.assertEqual(bridge.ping.call_count, 3)
+                self.assertEqual(bridge.rpc.call_args_list[7:], [call(4, peer=True, lease=LEASE),
+                                 *checks[:4], *(checks[:4] if second else checks)])
+                self.assertIn("PING channel 6, got 100", self.output)
+                self.assertEqual("Both leases are idle" in self.output, not second)
+
+    def test_scan_busy_stops_on_ap_mismatch_or_unconfirmed_sta_info(self):
+        for invalid in ([snapshot(False, {"wifi": {"channel": 100}})[0]],
+                        [*snapshot(False), TimeoutError()],
+                        [*snapshot(False), snapshot(True, {"wifi": {"channel": 100, "he20": False}})[0]]):
+            result, bridge, _ = self.run_cli([reply(0x7F, 65535, 7)], setup=[b"", *invalid])
+            self.assertEqual(result, 1)
+            self.assertEqual(bridge.ping.call_count, 2)
+            self.assertEqual(bridge.rpc.call_count, 8 + len(invalid))
+            self.assertNotIn("Both leases are idle", self.output)
+
+    def test_scan_recheck_keeps_original_channel_and_never_runs_after_close(self):
+        away = [*snapshot(False), snapshot(True, {"wifi": {"channel": 100}})[0]]
+        result, bridge, _ = self.run_cli([reply(0x7F, 65535, 7)], setup=[b"", *away], extra_pings=(11,))
+        self.assertEqual(result, 1)
+        self.assertIn("PING channel changed from 6 to 11", self.output)
+        self.assertEqual(bridge.rpc.call_count, 12)
+        controls = [reply(4, 65535), reply(5, 1), reply(5, 2), reply(6, 3)]
+        result, bridge, _ = self.run_cli(controls, setup=away)
+        self.assertEqual(result, 1)
+        self.assertEqual(bridge.ping.call_count, 2)
+        self.assertIn("PING channel 6, got 100", self.output)
 
     def test_scan_busy_open_does_not_retry_an_unconfirmed_release(self):
         for failure in (TimeoutError(), b"unexpected"):
