@@ -28,7 +28,7 @@ class HilToolTests(unittest.TestCase):
             serial.Serial.assert_not_called()
             for name in ("COM10", "COM11"):
                 bridge = hil.Bridge(name, timeout=7)
-                serial.Serial.assert_called_with(port=None, baudrate=115200, timeout=0, write_timeout=7)
+                serial.Serial.assert_called_with(port=None, baudrate=115200, timeout=0.020, write_timeout=7)
                 self.assertEqual(bridge.port.port, name)
                 self.assertFalse(bridge.port.dtr)
                 self.assertFalse(bridge.port.rts)
@@ -43,6 +43,26 @@ class HilToolTests(unittest.TestCase):
             bridge.exchange(1, 17)
         bridge.port.write.assert_called_once()
         bridge.port.read.assert_not_called()
+
+    def test_short_reads_share_one_deadline_without_extra_sleep_or_replay(self):
+        bridge = hil.Bridge.__new__(hil.Bridge)
+        bridge.port = Mock()
+        bridge.timeout = 8
+        frame = hil.encode_frame(1, 17)
+        bridge.port.write.return_value = len(frame)
+        for end in (7.999, 8):
+            bridge.port.reset_mock()
+            bridge.port.read.side_effect = [frame[:20], b"", frame[20:]]
+            with patch.object(hil, "time") as clock:
+                clock.monotonic.side_effect = [0, 1, 2, 3, end]
+                if end < 8:
+                    self.assertEqual(bridge.exchange_wire(frame), frame)
+                else:
+                    with self.assertRaises(TimeoutError):
+                        bridge.exchange_wire(frame)
+                clock.sleep.assert_not_called()
+            bridge.port.write.assert_called_once_with(frame)
+            self.assertEqual([c.args[0] for c in bridge.port.read.call_args_list], [1024, 1004, 1004])
 
     def test_ping_validates_ap_profile_channel_and_signed_rssi(self):
         bridge = hil.Bridge.__new__(hil.Bridge)

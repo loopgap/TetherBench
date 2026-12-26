@@ -68,7 +68,8 @@ class Bridge:
             raise ValueError(f"{port} must be the P4 CDC interface {vid:04X}:{pid:04X}")
 
         self.serial_number = selected.serial_number
-        self.port = serial.Serial(port=None, baudrate=115200, timeout=0, write_timeout=timeout)
+        # A full reply wakes the reader immediately. Idle reads recheck the deadline every 20 ms.
+        self.port = serial.Serial(port=None, baudrate=115200, timeout=0.020, write_timeout=timeout)
         if native:
             self.port.exclusive = True
         self.port.dtr = native
@@ -91,10 +92,7 @@ class Bridge:
             raise TimeoutError("Incomplete P4 CDC write; do not replay the request")
         wire = bytearray()
         while len(wire) < len(request) and time.monotonic() < deadline:
-            chunk = self.port.read(len(request) - len(wire))
-            if not chunk:
-                time.sleep(0.002)
-            wire.extend(chunk)
+            wire.extend(self.port.read(len(request) - len(wire)))
         if len(wire) != len(request) or time.monotonic() >= deadline:
             raise TimeoutError("P4 CDC response timed out; write result may be unknown")
         return bytes(wire)
