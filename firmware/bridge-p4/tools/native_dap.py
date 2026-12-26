@@ -20,7 +20,9 @@ INFO, ACQUIRE, RELEASE, PINS, CONFIG, OTA_STATUS = 1, 2, 4, 5, 6, 36
 OPEN, KEEP, CLOSE, ERROR = 4, 5, 6, 0x7F
 SCAN_BUSY = 7
 TTL_MS = 60_000
-KEEP_SECONDS = 15
+# Leave 3 s before the AP reaps an idle peer connection. Sampling keeps it busy.
+INTERACTIVE_KEEP_SECONDS = 12
+SAMPLE_KEEP_SECONDS = 15
 INFO_CHECKS = ((0xFF, b"\x00\x02\x00\x02"), (0xFE, b"\x00\x01\x01"), (0xF0, b"\x00\x02\x31\x00"),
                (1, b"\x00\x0cTetherBench\0"), (2, b"\x00\x16C5 wireless CMSIS-DAP\0"))
 EMPTY_CONFIG = b"".join(struct.pack("<BBHI4b", protocol, 0, 0, 0, -1, -1, -1, -1)
@@ -144,7 +146,7 @@ def sample_info(bridge, interface, count, lease, sequence):
             now = time.monotonic()
             if now - start >= 600:
                 raise TimeoutError("600 s limit before next request")
-            if now - last_keep >= KEEP_SECONDS:
+            if now - last_keep >= SAMPLE_KEEP_SECONDS:
                 stage = "KEEP"
                 sequence = sequence % 0xFFFF + 1
                 control(bridge, KEEP, sequence, lease)
@@ -228,7 +230,7 @@ def hold_session(bridge, seconds, pyocd_python, *, channel, swd_sta_id=None, int
     now = time.monotonic()
     deadline = now + seconds
     while True:
-        wake = min(now + KEEP_SECONDS, deadline)
+        wake = min(now + INTERACTIVE_KEEP_SECONDS, deadline)
         time.sleep(max(0, wake - time.monotonic()))
         now = time.monotonic()
         sequence = sequence % 0xFFFF + 1

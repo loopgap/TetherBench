@@ -76,7 +76,7 @@ retry OPEN automatically or infer a refusal from a missing reply.
 | Opcode | Action | C5 operation |
 |---|---|---|
 | 4 OPEN | Bind one STA lease after acknowledgment | RENEW for 60 s |
-| 5 KEEP | Same owner, every 15 s in interactive mode | RENEW for 60 s |
+| 5 KEEP | Same owner, every 12 s in interactive mode | RENEW for 60 s |
 | 6 CLOSE | Stop forwarding and release the matching lease | RELEASE |
 
 By default the controller leaves all target pins unconfigured. The STA then

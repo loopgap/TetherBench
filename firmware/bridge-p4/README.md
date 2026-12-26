@@ -121,4 +121,6 @@ The test accepts 100–6,000 requests. It alternates two-byte and zero-padded 51
 
 `writeMs` and `readMs` measure time in the host calls. The read includes waiting for the bridge and both C5s. `samplesMs` excludes KEEP, while `seconds` includes KEEP and loop overhead. `keepAfterSamples` and `keepMs` locate renewals. The bridge removes padding before forwarding, so these measurements only apply to short INFO payloads.
 
-For an interactive debugger, replace `--pyocd-python <path>` with `--seconds 60`. Exit the debugger before the window closes. Normal completion releases the lease and checks both devices again. On an unknown outcome, stop the debugger, wait 60 s for lease expiry and verify INFO and CONFIG before rewiring. A short or missing Bulk IN transfer requires HUSB re-enumeration. See the [session contract](../../contracts/bridge-p4.md#optional-native-usb-dap-session).
+For an interactive debugger, replace `--pyocd-python <path>` with `--seconds 60`. The controller sends KEEP every 12 s to stay below the AP's 15 s idle timeout. Continuous INFO sampling keeps the connection busy and retains its 15 s renewal interval.
+
+Exit the debugger before the window closes. Normal completion releases the lease and checks both devices again. On an unknown outcome, stop the debugger, wait 60 s for lease expiry and verify INFO and CONFIG before rewiring. A short or missing Bulk IN transfer requires HUSB re-enumeration. See the [session contract](../../contracts/bridge-p4.md#optional-native-usb-dap-session).

@@ -231,7 +231,7 @@ class NativeDapTests(unittest.TestCase):
                 patch.object(dap, "Bridge", return_value=bridge) as factory, patch.object(dap, "time") as clock, \
                 patch("sys.argv", argv), patch("native_dap.secrets.randbelow", return_value=65534), \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            clock.monotonic.side_effect = monotonic or [0, 0, 15, 15, 30, 30, 31]
+            clock.monotonic.side_effect = monotonic or [0, 0, 12, 12, 24, 24, 31]
             result = dap.main()
         if "--pyocd-python" in argv:
             check_python.assert_called_once_with(pathlib.Path(sys.executable))
@@ -600,7 +600,7 @@ class NativeDapTests(unittest.TestCase):
         controls = [(4, 65535), (5, 1), (5, 2), (6, 3)]
         result, bridge, clock = self.run_cli([reply(op, seq) for op, seq in controls])
         self.assertEqual(result, 0)
-        self.assertEqual(clock.sleep.call_args_list, [call(15), call(15), call(1)])
+        self.assertEqual(clock.sleep.call_args_list, [call(12), call(12), call(7)])
         self.assertEqual(bridge.ping.call_count, 2)
         checks = [call(op, peer=peer) for peer in (False, True) for op in (1, 6, 36)]
         self.assertEqual(bridge.rpc.call_args_list, checks + [call(2, struct.pack("<I", 60000), peer=True)] + checks)
