@@ -67,6 +67,20 @@ test('chain preflight rejects the shared unsafe-state matrix', () => {
   }
 });
 
+test('reconnected devices must retain the lease until release and still meet every other preflight check', () => {
+  for (const scenario of matrix.cases) {
+    const value = matrixDetail(scenario);
+    const isAp = value.info.wifi.ap;
+    const expectsSafeState = scenario.accept || scenario.info?.leaseActive === true;
+    value.info.leaseActive = true;
+    if (expectsSafeState) validateChainPreflight(value, identity, isAp, 'active');
+    else assert.throws(() => validateChainPreflight(value, identity, isAp, 'active'), scenario.name);
+    assert.throws(() => validateChainPreflight(value, identity, isAp), scenario.name);
+    value.info.leaseActive = false;
+    assert.throws(() => validateChainPreflight(value, identity, isAp, 'active'), scenario.name);
+  }
+});
+
 test('chain preflight retains P4-specific identity, route and capability checks', () => {
   const value = detail();
   const changes: Array<(value: ChainDetail) => void> = [
@@ -81,6 +95,19 @@ test('chain preflight retains P4-specific identity, route and capability checks'
     assert.throws(() => validateChainPreflight(snapshot, identity, false));
   }
   assert.throws(() => validateChainPreflight(detail(true), identity, false), /role must match/);
+});
+
+test('HIL preflight requires an assigned IPv4 address and a reported channel', () => {
+  for (const isAp of [false, true]) for (const lease of ['idle', 'active'] as const) {
+    const value = detail(isAp);
+    value.info.leaseActive = lease === 'active';
+    validateChainPreflight(value, identity, isAp, lease);
+    value.info.wifi.channel = 0;
+    assert.throws(() => validateChainPreflight(value, identity, isAp, lease), /channel/);
+    value.info.wifi.channel = 36;
+    value.info.wifi.ip = '0.0.0.0';
+    assert.throws(() => validateChainPreflight(value, identity, isAp, lease), /IPv4/);
+  }
 });
 
 test('preflight CLI rejects debugger and OTA modes before loading credentials or opening a port', () => {

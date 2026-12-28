@@ -43,6 +43,14 @@ $env:CC='D:/mingw64/bin/gcc.exe'
 npm run check
 ```
 
+双 C5 无线验收时先按角色核对当前串口，使用 `hil_two_c5.py` 被动采集。它和离线验证器 `verify_two_c5_link.py` 均输出两份日志的路径和字节数。通过时返回 `passed` 并退出 0。缺少关联或就绪证据（包括空日志）返回 `inconclusive`，身份冲突或就绪后断连返回 `failed`，两者均退出 1。
+
+```powershell
+& '<你的 IDF Python>/Scripts/python.exe' firmware/probe-c5/tools/hil_two_c5.py --ap-port <AP端口> --sta-port <STA端口> --seconds 60
+```
+
+使用三块板时，按[一台 SoftAP 和两台 STA 的实测流程](../../docs/development/multi-device.md#三块-c5-独立测量一对二无线链路)重复指定 `--sta-port`。加上 `--require-tcp` 可要求两站都完成单站和并发 ICMP、TCP 对照。
+
 以下命令单独用于实际设备发现和验收：
 
 ```powershell
