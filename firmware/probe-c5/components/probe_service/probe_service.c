@@ -353,10 +353,12 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
             return TB_BUSY;
         return tb_wifi_scan(out, size, now);
     case TB_BAND_PREPARE: {
-        if (f->size != 60 || tb_u16(p + 10) || p[9] != tb_wifi_channel())
+        if (f->size != 60 || tb_u16(p + 10) || !p[9] || p[9] != tb_wifi_channel())
             return TB_INVALID;
         if (tb_ota_busy() || tb_target_ota_busy())
             return TB_BUSY;
+        if (!tb_wifi_ready_on_channel(p[9]))
+            return TB_STATE;
         bool busy;
         enum tb_status status = io_busy_except(0, &busy);
         if (status != TB_OK)
@@ -379,15 +381,25 @@ static enum tb_status dispatch(const struct tb_frame *f, uint8_t *out, size_t *s
     }
     case TB_BAND_COMMIT:
         return f->size == 12 ? tb_band_commit(&band, now, tb_u64(p), tb_u32(p + 8)) : TB_INVALID;
-    case TB_BAND_CONFIRM:
+    case TB_BAND_CONFIRM: {
         if (f->size != 8)
             return TB_INVALID;
-        return tb_band_confirm(&band, now, tb_u64(p), tb_wifi_ready(), tb_wifi_channel(), tb_wifi_rssi(),
+        uint8_t channel = tb_wifi_channel();
+        return tb_band_confirm(&band, now, tb_u64(p), tb_wifi_ready_on_channel(channel), channel, tb_wifi_rssi(),
                                tb_wifi_he20());
+    }
     case TB_BAND_CANCEL:
         return f->size == 8 ? tb_band_cancel(&band, now, tb_u64(p)) : TB_INVALID;
-    case TB_BAND_FINALIZE:
-        return f->size == 8 ? tb_band_finalize(&band, now, tb_u64(p)) : TB_INVALID;
+    case TB_BAND_FINALIZE: {
+        if (f->size != 8)
+            return TB_INVALID;
+        uint64_t id = tb_u64(p);
+        if (band.stage == TB_BAND_CONFIRMED && band.id == id && now < band.deadline &&
+            (tb_wifi_channel() != band.channel || !tb_wifi_ready_on_channel(band.channel) ||
+             tb_wifi_rssi() < TB_BAND_CONFIRM_MIN_RSSI || !tb_wifi_he20()))
+            return TB_STATE;
+        return tb_band_finalize(&band, now, id);
+    }
     case TB_REBOOT:
         if (!empty(f))
             return TB_INVALID;

@@ -517,6 +517,8 @@ bool tb_scan_merge(struct tb_scan_ap *records, size_t *count, size_t capacity, c
         return true;
     }
     struct tb_scan_ap *record = &records[index];
+    if (record->authmode != sample->authmode)
+        record->authmode_changed = true;
     if (record->sightings >= 5)
         return true;
     record->rssi[record->sightings++] = sample->rssi[0];
@@ -540,13 +542,16 @@ int8_t tb_scan_median_rssi(const struct tb_scan_ap *record)
     }
     return sorted[record->sightings / 2];
 }
+static bool band_channel_allowed(uint8_t channel)
+{
+    return (channel >= 1 && channel <= 11) || channel == 36 || channel == 40 || channel == 44 || channel == 48;
+}
 enum tb_status tb_band_prepare(struct tb_band *b, uint64_t now, uint64_t id, uint8_t channel, uint8_t previous,
                                const struct tb_link current[2], const struct tb_link next[2])
 {
     if (b->stage != TB_BAND_IDLE)
         return TB_BUSY;
-    if (!id || !((channel >= 1 && channel <= 11) || channel == 36 || channel == 40 || channel == 44 || channel == 48) ||
-        channel == previous)
+    if (!id || !band_channel_allowed(channel) || !band_channel_allowed(previous) || channel == previous)
         return TB_INVALID;
     if (current[0].rtt_ms == UINT16_MAX || current[1].rtt_ms == UINT16_MAX)
         return TB_INVALID;

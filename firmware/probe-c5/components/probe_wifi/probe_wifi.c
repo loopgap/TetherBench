@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool ready, associated, scanning, scan_done, scan_failed, scanned;
+static bool ready, associated, scanning, scan_done, scan_failed, scan_stop_pending, scanned;
 static bool sta_fast_scan;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint64_t retry_at, associated_at, scan_at, scan_started_at;
@@ -39,6 +39,16 @@ static void schedule_retry_locked(uint64_t now)
     retry_at = now + retry_ms;
     if (retry_ms < STA_RETRY_MAX_MS)
         retry_ms = retry_ms * 2 > STA_RETRY_MAX_MS ? STA_RETRY_MAX_MS : retry_ms * 2;
+}
+
+static bool dhcp_expired_locked(uint64_t now)
+{
+    return associated && !ready && now >= associated_at && now - associated_at >= STA_DHCP_TIMEOUT_MS;
+}
+
+static bool scan_expired_locked(uint64_t now)
+{
+    return now >= scan_started_at && now - scan_started_at > 5000;
 }
 
 static void request_sta_connection(uint64_t now)
@@ -128,7 +138,7 @@ static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
         char address[16] = {0};
         snprintf(address, sizeof address, IPSTR, IP2STR(&got->ip_info.ip));
         portENTER_CRITICAL(&state_lock);
-        if (!associated) {
+        if (!associated || dhcp_expired_locked(now)) {
             portEXIT_CRITICAL(&state_lock);
             return;
         }
@@ -150,9 +160,14 @@ static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
         portEXIT_CRITICAL(&state_lock);
         ESP_LOGI("wifi", "%s connected, IP=%s, PHY=HE20", identity, address);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        uint64_t now = (uint64_t)esp_timer_get_time() / 1000;
         portENTER_CRITICAL(&state_lock);
-        scan_done = true;
-        scan_failed = !data || ((wifi_event_sta_scan_done_t *)data)->status != 0;
+        scan_stop_pending = false;
+        if (scanning) {
+            scan_done = true;
+            if (scan_expired_locked(now) || !data || ((wifi_event_sta_scan_done_t *)data)->status != 0)
+                scan_failed = true;
+        }
         portEXIT_CRITICAL(&state_lock);
     } else if (TB_WIFI_AP && base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         wifi_sta_list_t stations;
@@ -209,7 +224,7 @@ esp_err_t tb_wifi_init(void)
         memcpy(config.ap.ssid, TB_WIFI_SSID, sizeof TB_WIFI_SSID - 1);
         memcpy(config.ap.password, TB_WIFI_PASSWORD, sizeof TB_WIFI_PASSWORD - 1);
         config.ap.ssid_len = sizeof TB_WIFI_SSID - 1;
-        config.ap.channel = 6;
+        config.ap.channel = TB_WIFI_AP_CHANNEL;
         config.ap.max_connection = 4;
         config.ap.authmode = WIFI_AUTH_WPA2_WPA3_PSK;
         config.ap.pmf_cfg.required = true;
@@ -288,13 +303,25 @@ static enum tb_status switch_sta(uint8_t channel)
     return esp_wifi_connect() == ESP_OK ? TB_OK : TB_IO;
 }
 
+static bool sta_ready(void)
+{
+    return tb_wifi_ready() && tb_wifi_he20();
+}
+
+static bool sta_on_channel(uint8_t channel)
+{
+    wifi_ap_record_t ap;
+    return esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.primary == channel;
+}
+
 void tb_wifi_tick(uint64_t now)
 {
     if (sta_switch_channel) {
         uint8_t channel = sta_switch_channel;
-        if (tb_wifi_ready_on_channel(channel) && tb_wifi_he20())
+        bool connected = sta_ready();
+        if (connected && sta_on_channel(channel))
             sta_switch_channel = 0;
-        else if (!tb_wifi_ready() || !tb_wifi_he20() || now >= sta_switch_at) {
+        else if (!connected || now >= sta_switch_at) {
             sta_switch_channel = 0;
             if (switch_sta(channel) != TB_OK) {
                 ESP_LOGW("wifi", "STA channel switch failed");
@@ -306,8 +333,7 @@ void tb_wifi_tick(uint64_t now)
         }
     }
     portENTER_CRITICAL(&state_lock);
-    bool dhcp_timeout =
-        !TB_WIFI_AP && associated && !ready && now >= associated_at && now - associated_at >= STA_DHCP_TIMEOUT_MS;
+    bool dhcp_timeout = !TB_WIFI_AP && dhcp_expired_locked(now);
     if (dhcp_timeout) {
         associated = false;
         associated_at = 0;
@@ -318,9 +344,11 @@ void tb_wifi_tick(uint64_t now)
     bool retry = !TB_WIFI_AP && !ready && retry_at && now >= retry_at && !scanning;
     if (retry)
         retry_at = 0;
-    bool timed_out = scanning && !scan_done && now >= scan_started_at && now - scan_started_at > 5000;
-    if (timed_out)
+    bool timed_out = scanning && !scan_done && scan_expired_locked(now);
+    if (timed_out) {
+        scan_failed = true; // A failed stop can still deliver SCAN_DONE after the deadline.
         scan_started_at = now;
+    }
     bool completed = scanning && scan_done;
     bool failed = completed && scan_failed;
     if (completed) {
@@ -337,6 +365,8 @@ void tb_wifi_tick(uint64_t now)
         if (err == ESP_OK) {
             clear_scan_list("Timed-out scan");
             portENTER_CRITICAL(&state_lock);
+            // ESP-IDF also posts SCAN_DONE on stop. It may arrive before stop returns.
+            scan_stop_pending = !scan_done;
             scanning = false;
             scanned = false;
             scan_done = false;
@@ -405,8 +435,7 @@ bool tb_wifi_ready_on_channel(uint8_t channel)
 {
     if (TB_WIFI_AP)
         return tb_wifi_ready() && tb_wifi_channel() == channel;
-    wifi_ap_record_t ap;
-    return tb_wifi_ready() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.primary == channel;
+    return sta_ready() && sta_on_channel(channel);
 }
 bool tb_wifi_is_ap(void)
 {
@@ -426,8 +455,7 @@ uint8_t tb_wifi_channel(void)
 {
     uint8_t channel = 0;
     wifi_second_chan_t secondary;
-    esp_wifi_get_channel(&channel, &secondary);
-    return channel;
+    return esp_wifi_get_channel(&channel, &secondary) == ESP_OK ? channel : 0;
 }
 int tb_wifi_rssi(void)
 {
@@ -470,16 +498,11 @@ enum tb_status tb_wifi_scan(uint8_t *out, size_t *size, uint64_t now)
     if (TB_WIFI_AP)
         return TB_UNSUPPORTED;
     portENTER_CRITICAL(&state_lock);
-    bool busy = scanning, fresh = scanned && now - scan_at <= 30000;
-    portEXIT_CRITICAL(&state_lock);
-    if (busy)
+    if (scanning || scan_stop_pending) {
+        portEXIT_CRITICAL(&state_lock);
         return TB_BUSY;
-    if (!fresh) {
-        portENTER_CRITICAL(&state_lock);
-        if (scanning) {
-            portEXIT_CRITICAL(&state_lock);
-            return TB_BUSY;
-        }
+    }
+    if (!scanned || now - scan_at > 30000) {
         scanning = true;
         scan_done = false;
         scan_failed = false;
@@ -500,9 +523,11 @@ enum tb_status tb_wifi_scan(uint8_t *out, size_t *size, uint64_t now)
         }
         return TB_BUSY;
     }
+    portEXIT_CRITICAL(&state_lock);
     *size = 4;
-    tb_put32(out, scan_count);
     for (unsigned i = 0; i < scan_count; i++) {
+        if (scan_records[i].authmode_changed)
+            continue;
         uint8_t *p = out + *size;
         memcpy(p, scan_records[i].bssid, 6);
         p[6] = scan_records[i].channel;
@@ -514,6 +539,7 @@ enum tb_status tb_wifi_scan(uint8_t *out, size_t *size, uint64_t now)
         tb_put32(p + 12, (uint32_t)(now >= scan_records[i].first_seen ? now - scan_records[i].first_seen : UINT32_MAX));
         *size += 16;
     }
+    tb_put32(out, (*size - 4) / 16);
     portENTER_CRITICAL(&state_lock);
     scanned = false;
     portEXIT_CRITICAL(&state_lock);
@@ -525,8 +551,8 @@ enum tb_status tb_wifi_switch(uint8_t channel)
         return esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) == ESP_OK ? TB_OK : TB_IO;
     }
     sta_switch_channel = 0;
-    if (tb_wifi_ready() && tb_wifi_he20()) {
-        if (tb_wifi_ready_on_channel(channel))
+    if (sta_ready()) {
+        if (sta_on_channel(channel))
             return TB_OK;
         sta_switch_channel = channel;
         sta_switch_at = (uint64_t)esp_timer_get_time() / 1000 + STA_CSA_WAIT_MS;

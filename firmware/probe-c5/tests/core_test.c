@@ -135,14 +135,24 @@ static void bands(void)
 {
     struct tb_band b = {0};
     struct tb_link old[2] = {{-80, 20, 15, 10, 1000}, {-78, 10, 10, 10, 1000}};
-    struct tb_link next[2] = {{-55, 5, UINT16_MAX, 5, 1000}, {-58, 10, UINT16_MAX, 5, 1000}};
+    struct tb_link next[2] = {{-55, 5, UINT16_MAX, 5, 1000}, {-77, 20, UINT16_MAX, 5, 1000}};
+    assert(tb_band_prepare(&b, 1100, 1, 40, 0, old, next) == TB_INVALID);
+    assert(tb_band_prepare(&b, 1100, 1, 40, 12, old, next) == TB_INVALID);
+    assert(tb_band_prepare(&b, 1100, 1, 12, 40, old, next) == TB_INVALID);
+    assert(b.stage == TB_BAND_IDLE && !b.id);
     next[0].samples = 4;
     assert(tb_band_prepare(&b, 1100, 1, 40, 6, old, next) == TB_INVALID);
     next[0].samples = 5;
     next[0].rtt_ms = 5001;
     assert(tb_band_prepare(&b, 1100, 1, 40, 6, old, next) == TB_INVALID);
     next[0].rtt_ms = UINT16_MAX;
+    // The weaker endpoint improves from 15 to 24, then to exactly 25.
+    assert(tb_band_prepare(&b, 1100, 1, 40, 6, old, next) == TB_STATE);
+    next[1].loss_permille = 10;
     assert(tb_band_prepare(&b, 1100, 1, 40, 6, old, next) == TB_OK);
+    struct tb_band uncommitted = b;
+    assert(tb_band_commit(&uncommitted, 6100, 1, 500) == TB_STATE);
+    assert(!tb_band_tick(&uncommitted, 6100) && uncommitted.stage == TB_BAND_IDLE);
     assert(tb_band_commit(&b, 1200, 2, 1000) == TB_STATE);
     assert(tb_band_commit(&b, 1200, 1, 100) == TB_INVALID);
     assert(tb_band_commit(&b, 1200, 1, 1000) == TB_OK);
@@ -184,6 +194,9 @@ static void bands(void)
     struct tb_band expired = b;
     assert(!tb_band_tick(&expired, 48001));
     assert(tb_band_cancel(&expired, 48001, 2) == TB_STATE);
+    old[0].measured = old[1].measured = next[0].measured = next[1].measured = 33000;
+    assert(tb_band_prepare(&expired, 62999, 3, 6, 40, old, next) == TB_STATE);
+    assert(tb_band_prepare(&expired, 63000, 3, 6, 40, old, next) == TB_OK);
     assert(tb_band_prepare(&b, 33002, 3, 6, 40, old, next) == TB_STATE);
     next[1].loss_permille = 1001;
     assert(tb_band_prepare(&b, 33002, 3, 6, 40, old, next) == TB_INVALID);

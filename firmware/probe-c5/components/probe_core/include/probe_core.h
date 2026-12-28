@@ -169,6 +169,7 @@ struct tb_scan_ap
 {
     uint8_t bssid[6], channel, wifi6, authmode, sightings;
     int8_t rssi[5];
+    bool authmode_changed;
     uint64_t first_seen;
 };
 enum tb_band_stage
