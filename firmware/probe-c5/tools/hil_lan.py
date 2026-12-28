@@ -249,6 +249,7 @@ def read_arrivals(server, row, bssid, channel):
         raise ValueError("Missing traced C5 receive timing")
     run = row["stream_id"]
     previous = -1
+    previous_seq = previous_echo = 0
     for stall in row["stalls"]:
         seq = stall["seq"]
         server.write(packet(struct.pack("<cII", b"G", seq, run)))
@@ -257,10 +258,18 @@ def read_arrivals(server, row, bssid, channel):
         if (not previous < offset < lan_echo.SOAK_SECONDS * 1_000_000 + 1_000_000
                 or not (offset == gap == 0 if seq == 1 else 0 < gap <= offset)
                 or not (gap == row["recv_gap_us"] if seq == row["gap_seq"] else gap <= row["recv_gap2_us"])
-                or not (echo == row["echo_max_us"] if seq == row["echo_seq"] else echo <= row["echo_max_us"])):
+                or not (echo == row["echo_max_us"] if seq == row["echo_seq"] else echo <= row["echo_max_us"])
+                # These orderings use only the receiver's integer timestamps, without cross-board clock assumptions.
+                or (row["gap_seq"] <= seq and offset < row["recv_gap_us"])
+                or (row["echo_seq"] < seq and offset < row["echo_max_us"])
+                or (row["echo_seq"] == seq - 1 and gap < row["echo_max_us"])
+                or (previous >= 0 and (offset - previous < previous_echo
+                                      or gap > offset - previous
+                                      or (seq == previous_seq + 1 and gap != offset - previous)))):
             raise ValueError("Inconsistent C5 arrival timing")
         stall.update(recv_offset_us=offset, recv_gap_us=gap, echo_us=echo)
         previous = offset
+        previous_seq, previous_echo = seq, echo
         server.ready(bssid, channel)
 
 

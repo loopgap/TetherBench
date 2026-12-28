@@ -139,6 +139,85 @@ class PeerTrialsTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 hil_lan.read_arrivals(board(3, [bad]), row, BSSID, 6)
 
+    def test_arrivals_require_receiver_clock_causality(self):
+        row = dict(stream_id=8, gap_seq=2861, recv_gap_us=96222, recv_gap2_us=93105,
+                   echo_seq=839, echo_max_us=530,
+                   stalls=[dict(seq=2860, offset_us=59920272, rtt_us=102021,
+                                gap_us=112097, prev_rtt_us=9990)])
+        for changes, arrivals in [
+                ({}, [(1, 1, 443)]),
+                ({}, [(529, 1, 443)]),
+                (dict(gap_seq=2), [(96221, 19842, 443)]),
+                (dict(echo_seq=2859), [(59926546, 529, 443)]),
+                (dict(stalls=[dict(seq=10), dict(seq=11)]),
+                 [(100000, 20000, 443), (120000, 19999, 443)]),
+                (dict(stalls=[dict(seq=10), dict(seq=12)]),
+                 [(100000, 20000, 443), (120000, 20001, 443)]),
+                (dict(stalls=[dict(seq=10), dict(seq=12)]),
+                 [(100000, 20000, 443), (100442, 1, 443)])]:
+            server = Mock(expect=Mock(side_effect=[tuple(map(str, a)) for a in arrivals]))
+            with self.subTest(changes=changes, arrivals=arrivals), self.assertRaises(ValueError):
+                hil_lan.read_arrivals(server, {**row, **changes}, BSSID, 6)
+
+    def test_arrivals_do_not_assume_equal_station_clock_rates(self):
+        row = dict(stream_id=8, gap_seq=2, recv_gap_us=1000, recv_gap2_us=900,
+                   echo_seq=1, echo_max_us=300,
+                   stalls=[dict(seq=10, offset_us=59920272, rtt_us=102021,
+                                gap_us=112097, prev_rtt_us=9990), dict(seq=11)])
+        server = Mock(expect=Mock(side_effect=[('8000', '900', '300'), ('8900', '900', '300')]))
+        hil_lan.read_arrivals(server, row, BSSID, 6)
+        self.assertEqual([s['recv_offset_us'] for s in row['stalls']], [8000, 8900])
+
+    def test_stall_trace_reads_at_most_sixteen_and_keeps_overflow_peak(self):
+        for count, replaced in ((16, False), (17, False), (17, True)):
+            replies, fps = [], [0] * 90
+            start = last = 0
+            while start < 90000000:
+                seq = len(replies) + 1
+                rtt = 104000 if (seq - 1) % 40 == 0 and (seq - 1) // 40 < count else 1000
+                if count == 17 and seq == 641:
+                    rtt = 204000 if replaced else 84000
+                finish = start + rtt
+                if finish >= 90000000:
+                    break
+                replies.append(dict(seq=seq, offset_us=start, send_us=120, rtt_us=rtt,
+                                    gap_us=finish - last, prev_rtt_us=replies[-1]['rtt_us'] if replies else 0))
+                fps[finish // 1000000] += 1
+                last, start = finish, max(start + 20000, finish)
+            stalls = [s for s in replies if s['gap_us'] > 100000]
+            self.assertEqual(len(stalls), count)
+            retained = stalls[:15] + [max(stalls[15:], key=lambda s: s['gap_us'])]
+            self.assertEqual(retained[-1]['seq'], 641 if replaced else 601)
+            for a, b in zip(retained, retained[1:]):
+                self.assertGreaterEqual(b['offset_us'] - a['offset_us'],
+                                        a['rtt_us'] + (b['seq'] - a['seq'] - 1) * 20000)
+            slow = max(replies, key=lambda s: s['rtt_us'])
+            ranked = sorted(s['rtt_us'] for s in replies)
+            row = dict(frames=len(replies), echoes=len(replies), max_us=slow['rtt_us'],
+                       p50_us=ranked[(len(replies) - 1) // 2], p95_us=ranked[(95 * len(replies) - 1) // 100],
+                       gap_us=max(s['gap_us'] for s in replies), tail_us=90000000 - last,
+                       first_us=replies[0]['rtt_us'], elapsed_us=max(90000000, finish), fps=fps,
+                       slow_seq=slow['seq'], slow_offset_us=slow['offset_us'], slow_send_us=120)
+            hil_lan.peer_bounds(row, 0, (row['elapsed_us'] + 10000) * 1000, seconds=90)
+            hil_lan.lan_echo.check_window([row], 90000000, seconds=90)
+            def line(s):
+                return ('hil: STALL run=8 ' + ' '.join(f'{k}={v}' for k, v in s.items()) + '\n').encode()
+            lines = [f'hil: STALLS run=8 count={count}\n'.encode(), *map(line, retained)]
+            client = board(2, lines + [b'hil: READY sentinel\n'])
+            with self.subTest(count=count, replaced=replaced):
+                hil_lan.read_stalls(client, 8, row)
+                self.assertEqual(row['stall_count'], count)
+                self.assertEqual(len(row['stalls']), 16)
+                self.assertEqual(row['stalls'], retained)
+                self.assertEqual(row['stalls'][-1]['gap_us'], row['gap_us'])
+                self.assertEqual(client.port.read_until.call_count, 17)
+                client.expect('READY sentinel')
+            if replaced:
+                missing_peak = lines.copy()
+                missing_peak[-1] = line(stalls[15])
+                with self.assertRaisesRegex(ValueError, 'Missing longest'):
+                    hil_lan.read_stalls(board(2, missing_peak), 8, row.copy())
+
     def test_scan_rejects_incomplete_records_and_link_changes(self):
         header = b"hil: SCAN count=1 elapsed_us=1000000\n"
         record = b"hil: SCAN record=02000000000106d601030500e8030000\n"
