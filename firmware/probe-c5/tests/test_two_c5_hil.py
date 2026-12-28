@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import io
 import json
 import pathlib
@@ -7,7 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
+import test_multi_link as pair
 from hil_two_c5 import capture_and_verify, main
 from verify_two_c5_link import LinkVerificationError
 
@@ -25,12 +28,14 @@ STA = (
 class FakeClock:
     def __init__(self):
         self.now = 0.0
+        self.wakes = 0
 
     def monotonic(self):
         return self.now
 
     def sleep(self, duration):
         assert duration >= 0
+        self.wakes += 1
         self.now += duration
 
 
@@ -44,7 +49,7 @@ class FakePort:
         assert self.dtr is False and self.rts is False
         assert self.timeout == 0
         self.owner.opened.append(self.port)
-        self.data = AP if self.port == "COM7" else STA
+        self.data = self.owner.logs[self.port]
 
     def read(self, size):
         data, self.data = self.data[:size], self.data[size:]
@@ -58,6 +63,7 @@ class FakeSerialModule:
     def __init__(self):
         self.opened = []
         self.ports = []
+        self.logs = {"COM7": AP, "COM8": STA}
 
     def Serial(self):
         port = FakePort(self)
@@ -66,6 +72,88 @@ class FakeSerialModule:
 
 
 class TwoC5HILTests(unittest.TestCase):
+    def test_cli_captures_three_ports_in_one_window_and_preserves_single_default(self):
+        for dual in (False, True):
+            clock = FakeClock()
+            serial = FakeSerialModule()
+            if dual:
+                serial.logs = {"COM7": pair.AP.encode(), "COM8": pair.STA.encode(), "COM5": pair.STA2.encode()}
+            capture = functools.partial(capture_and_verify, serial_module=serial,
+                                        monotonic=clock.monotonic, sleep=clock.sleep)
+            with self.subTest(dual=dual), tempfile.TemporaryDirectory() as output:
+                args = ["hil_two_c5.py", "--ap-port", "COM7", "--output-dir", output]
+                if dual:
+                    args += ["--sta-port", "COM8", "--sta-port", "COM5", "--seconds", "1"]
+                with patch.object(sys, "argv", args), patch("hil_two_c5.capture_and_verify", capture), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(), 0)
+                result = json.loads(out.getvalue())
+                self.assertEqual(result["staPort"], ["COM8", "COM5"] if dual else "COM8")
+                self.assertEqual(serial.opened, list(serial.logs))
+                self.assertEqual(clock.now, 1 if dual else 60)
+                self.assertLessEqual(clock.wakes, clock.now * 50 + 2)
+                self.assertTrue(all(port.closed for port in serial.ports))
+                if dual:
+                    self.assertEqual(len(result["stations"]), 2)
+                    self.assertEqual([pathlib.Path(p).read_bytes() for p in result["logs"]["sta"]],
+                                     [pair.STA.encode(), pair.STA2.encode()])
+
+    def test_cli_requires_complete_tcp_in_one_shared_capture_window(self):
+        for trace, seconds, duration, code, status in (
+            (pair.TCP, None, 2, 0, "passed"), (pair.TCP, 60, 60, 0, "passed"),
+            ("", None, 105, 1, "inconclusive"), (pair.TCP_START, 90, 90, 1, "inconclusive"),
+            ("hil: TCP incomplete\n", None, 2, 1, "failed"), ("hil: ICMP incomplete\n", None, 2, 1, "failed"),
+        ):
+            clock, serial = FakeClock(), FakeSerialModule()
+            serial.logs = {"COM7": (pair.AP + pair.ICMP + trace).encode(),
+                           "COM8": pair.STA.encode(), "COM5": pair.STA2.encode()}
+            capture = functools.partial(capture_and_verify, serial_module=serial,
+                                        monotonic=clock.monotonic, sleep=clock.sleep)
+            with self.subTest(trace=trace), tempfile.TemporaryDirectory() as output:
+                args = ["hil_two_c5.py", "--ap-port", "COM7", "--sta-port", "COM8", "--sta-port", "COM5",
+                        "--require-tcp", "--output-dir", output]
+                if seconds is not None:
+                    args += ["--seconds", str(seconds)]
+                with patch.object(sys, "argv", args), patch("hil_two_c5.capture_and_verify", capture), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(), code)
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["result"], status)
+                self.assertEqual("tcp" in report, code == 0)
+                self.assertEqual(report["durationSeconds"], duration)
+                self.assertEqual(clock.now, report["durationSeconds"])
+                self.assertTrue(all(port.closed for port in serial.ports))
+
+    def test_auto_capture_waits_for_split_terminal_line_and_catches_late_disconnect(self):
+        clock, serial = FakeClock(), FakeSerialModule()
+        serial.logs = {"COM7": (pair.AP + pair.ICMP + pair.TCP.removesuffix("plete\n")).encode(),
+                       "COM8": pair.STA.encode(), "COM5": pair.STA2.encode()}
+
+        def tick(duration):
+            clock.sleep(duration)
+            if clock.wakes == 5:
+                serial.ports[0].data = b"plete\x1b[0m\r"
+            elif clock.wakes == 10:
+                serial.ports[0].data = b"\n"
+            elif clock.wakes == 108:
+                serial.ports[2].data = b"wifi: Disconnected (reason=201)\n"
+
+        with tempfile.TemporaryDirectory() as output, self.assertRaises(LinkVerificationError) as caught:
+            capture_and_verify("COM7", "COM8", None, output, sta2_port="COM5", require_tcp=True,
+                               serial_module=serial, monotonic=clock.monotonic, sleep=tick)
+        self.assertEqual(caught.exception.report["result"], "failed")
+        self.assertEqual(caught.exception.report["durationSeconds"], 2.2)
+        self.assertAlmostEqual(clock.now, 2.2)
+
+    def test_cli_rejects_invalid_sta_count_before_open(self):
+        args = ["hil_two_c5.py", "--ap-port", "COM7", "--sta-port", "COM8"]
+        for extra in (["--sta-port", "COM5", "--sta-port", "COM6"], ["--require-tcp"]):
+            with patch.object(sys, "argv", args + extra), patch("hil_two_c5.capture_and_verify") as capture, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 2)
+            capture.assert_not_called()
+
     def test_captures_both_ports_without_reset_and_verifies_pair(self):
         clock = FakeClock()
         serial = FakeSerialModule()
@@ -93,6 +181,11 @@ class TwoC5HILTests(unittest.TestCase):
             for args in (("COM7", "COM8", 0), ("COM7", "COM7", 1)):
                 with self.subTest(args=args), self.assertRaises(ValueError):
                     capture_and_verify(*args, output_dir=output, serial_module=serial)
+            with self.assertRaisesRegex(ValueError, "two STA ports"):
+                capture_and_verify("COM7", "COM8", require_tcp=True, output_dir=output, serial_module=serial)
+            for second in ("", "  ", "com7", " COM8 ", r"\\.\COM8"):
+                with self.subTest(second=second), self.assertRaises(ValueError):
+                    capture_and_verify("COM7", "COM8", sta2_port=second, output_dir=output, serial_module=serial)
         self.assertEqual(serial.opened, [])
 
     def test_reads_past_deadline_do_not_sleep_for_negative_time(self):
@@ -121,23 +214,29 @@ class TwoC5HILTests(unittest.TestCase):
         self.assertEqual(result["result"], "passed")
         self.assertTrue(all(port.closed for port in serial.ports))
 
-    def test_second_port_open_failure_closes_both_ports(self):
+    def test_open_failure_closes_all_ports(self):
+        original = FakePort.open
+        for failed, second in (("COM8", None), ("COM5", "COM5")):
+            serial = FakeSerialModule()
+
+            def failing_open(port):
+                if port.port == failed:
+                    raise OSError(f"{failed} unavailable")
+                original(port)
+
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as output, \
+                    patch.object(FakePort, "open", failing_open), self.assertRaisesRegex(OSError, failed):
+                capture_and_verify("COM7", "COM8", sta2_port=second, output_dir=output, serial_module=serial)
+            self.assertEqual(serial.opened, ["COM7", "COM8"] if second else ["COM7"])
+            self.assertTrue(all(port.closed for port in serial.ports))
+
+    def test_capture_error_closes_three_ports(self):
         serial = FakeSerialModule()
-        serial_factory = serial.Serial
-
-        def failing_serial():
-            port = serial_factory()
-            if len(serial.ports) == 2:
-                def fail_open():
-                    raise OSError("COM8 unavailable")
-                port.open = fail_open
-            return port
-
-        serial.Serial = failing_serial
-        with tempfile.TemporaryDirectory() as output:
-            with self.assertRaisesRegex(OSError, "COM8 unavailable"):
-                capture_and_verify("COM7", "COM8", output_dir=output, serial_module=serial)
-        self.assertEqual(serial.opened, ["COM7"])
+        serial.logs["COM5"] = b""
+        with tempfile.TemporaryDirectory() as output, patch.object(FakePort, "read", side_effect=OSError("lost")), \
+                self.assertRaisesRegex(OSError, "lost"):
+            capture_and_verify("COM7", "COM8", sta2_port="COM5", output_dir=output, serial_module=serial)
+        self.assertEqual(serial.opened, ["COM7", "COM8", "COM5"])
         self.assertTrue(all(port.closed for port in serial.ports))
 
     def test_empty_capture_is_inconclusive_and_keeps_both_logs(self):

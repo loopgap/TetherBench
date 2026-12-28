@@ -382,7 +382,8 @@ function bandScan(...records: [channel: number, rssi: number, sightings?: number
   return scan;
 }
 
-function bandFixtures({ failConfirm = null, apRole = null }: { failConfirm?: number | null; apRole?: number | null } = {}) {
+function bandFixtures({ failConfirm = null, apRole = null, probeLosses = 0 }:
+  { failConfirm?: number | null; apRole?: number | null; probeLosses?: number } = {}) {
   const clients: Array<Record<string, any>> = [], events: Array<[string, number]> = []; let registry: C5Registry, transactionId: bigint | null = null;
   const profiles: C5Profile[] = [1, 2].map((number) => ({ id: 'band-' + number, name: 'Band C5 ' + number, host: '192.168.137.' + number,
     fingerprint: String(number).repeat(64), token: String(number).repeat(64), certificate: Buffer.from('cert-' + number) }));
@@ -390,7 +391,11 @@ function bandFixtures({ failConfirm = null, apRole = null }: { failConfirm?: num
     const number = Number(options.id.slice(-1)), currentChannel = 6, identity = 'c5-00000000000' + number;
     const client: Record<string, any> = { ...options, lease: 0n, closed: false, renewCount: 0, wifi: { ap: apRole === number, channel: currentChannel, rssi: number === 1 ? -80 : -78, phy: 6, he20: true }, bandStage: 0,
       close() { this.closed = true; },
-      async info() { return deviceInfo(identity, { bandStage: this.bandStage, wifi: { ...this.wifi } }); },
+      async info() {
+        // Keep the loss count across replacement clients and skip the initial discovery read.
+        if (number === 1 && this.lease && probeLosses > 0) { probeLosses--; throw new Error('INFO connection lost'); }
+        return deviceInfo(identity, { bandStage: this.bandStage, wifi: { ...this.wifi } });
+      },
       async acquire() { this.lease = BigInt(number); }, async renew() { this.renewCount++; }, async release() { this.lease = 0n; },
       async rpc(op: number, data: Buffer = Buffer.alloc(0)) {
         if (op === OP.CONFIG) return emptyPins();
@@ -426,8 +431,8 @@ function bandFixtures({ failConfirm = null, apRole = null }: { failConfirm?: num
   return { registry, clients, events };
 }
 
-async function readyBand() {
-  const fixture = bandFixtures(), { registry } = fixture;
+async function readyBand(probeLosses = 0) {
+  const fixture = bandFixtures({ probeLosses }), { registry } = fixture;
   await registry.refresh();
   const a = await registry.acquire('band-1'), b = await registry.acquire('band-2');
   return { ...fixture, negotiate: () => registry.negotiateBand('band-1', a.id, 'band-2', b.id) };
@@ -458,6 +463,26 @@ test('dual-C5 skips ineligible observations without discarding a usable channel'
   } finally { registry.close(); }
 });
 
+test('dual-C5 skips link probes until both stations see a stable alternative', async (t) => {
+  const { registry, clients, events, negotiate } = await readyBand();
+  const measure = t.mock.method(registry, 'measureCurrentLink');
+  const current = bandScan([6, -30]), stable = bandScan([6, -30], [40, -40, 4]);
+  try {
+    for (const [a, b] of [[current, current], [stable, current], [bandScan([6, -30], [40, -40, 3]), stable]]) {
+      clients[0].scan = () => a;
+      clients[1].scan = () => b;
+      await assert.rejects(negotiate(), { code: 'no_common_candidate' });
+      assert.equal(measure.mock.callCount(), 0);
+      assert.deepEqual(events, []);
+      assert.deepEqual(clients.map((client) => client.wifi.channel), [6, 6]);
+      for (const id of ['band-1', 'band-2']) assert.equal(registry.record(id).busy, false);
+    }
+    for (const client of clients) client.scan = () => stable;
+    assert.equal((await negotiate()).channel, 40);
+    assert.equal(measure.mock.callCount(), 2);
+  } finally { registry.close(); }
+});
+
 test('dual-C5 refuses candidates below the firmware confirmation threshold', async () => {
   const { registry, clients, events, negotiate } = await readyBand();
   try {
@@ -484,8 +509,49 @@ test('dual-C5 keeps the current channel below ten points of improvement', async 
   } finally { registry.close(); }
 });
 
+test('dual-C5 ignores two latency spikes but responds to a slower median on the weaker link', async (t) => {
+  const { registry, clients, events, negotiate } = await readyBand();
+  let now = 0, slow = 2;
+  t.mock.method(performance, 'now', () => now);
+  try {
+    // Channel 44 has stronger RSSI but only four sightings on one station. Its weaker score is 18.
+    clients[0].scan = () => bandScan([44, -71, 4], [40, -80]);
+    clients[1].scan = () => bandScan([44, -45], [40, -60]);
+    const info = clients[0].info.bind(clients[0]);
+    clients[0].info = () => { if (slow-- > 0) now += 50; return info(); };
+    await assert.rejects(negotiate(), { code: 'candidate_not_better' });
+    assert.deepEqual(events, []);
+    slow = 3;
+    const result = await negotiate();
+    assert.equal(result.channel, 40);
+    assert.deepEqual(result.score, { current: 10, candidate: 20 });
+  } finally { registry.close(); }
+});
+
+test('dual-C5 penalizes one lost INFO reply but refuses to switch after two losses in five probes', async (t) => {
+  t.mock.method(performance, 'now', () => 0);
+  for (const losses of [0, 1, 2]) {
+    const { registry, clients, events, negotiate } = await readyBand(losses);
+    try {
+      for (const client of clients) client.scan = () => bandScan([40, -80]);
+      if (losses === 1) {
+        const result = await negotiate();
+        assert.deepEqual(result.score, { current: 0, candidate: 20 });
+        assert.equal(result.channel, 40);
+        assert.deepEqual(events.filter(([kind]) => kind === 'finalize'), [['finalize', 1], ['finalize', 2]]);
+      } else {
+        await assert.rejects(negotiate(), { status: 409, code: losses ? 'wifi_link_unstable' : 'candidate_not_better' });
+        assert.deepEqual(events, []);
+      }
+      const records = [registry.record('band-1'), registry.record('band-2')];
+      assert.deepEqual(records.map((r) => r.client?.lease), [1n, 2n]);
+      assert.ok(records.every((r) => !r.busy && r.connected));
+    } finally { registry.close(); }
+  }
+});
+
 test('dual-C5 aborts before preparation when a current probe loses its original link', async () => {
-  for (const change of [{ channel: 11 }, { ip: '0.0.0.0' }, { bandStage: 1 }]) {
+  for (const change of [{ channel: 11 }, { ip: '0.0.0.0' }, { ip: '192.168.1.250' }, { bandStage: 1 }]) {
     const { registry, clients, events, negotiate } = await readyBand();
     try {
       const info = clients[0].info.bind(clients[0]);
@@ -523,6 +589,21 @@ for (const phase of ['peer scan', 'current probes']) {
     } finally { registry.close(); }
   });
 }
+
+test('dual-C5 prepares only the next best common channel when the leader expires during probing', async (t) => {
+  const { registry, clients, events, negotiate } = await readyBand();
+  let now = 1000;
+  t.mock.method(registry, 'now', () => now);
+  try {
+    for (const client of clients) client.scan = () => bandScan([44, -41, 5, 3, 29999], [40, -52]);
+    const info = clients[0].info.bind(clients[0]);
+    clients[0].info = () => { now = 1002; return info(); };
+    const result = await negotiate();
+    assert.equal(result.channel, 40);
+    assert.equal(result.score.candidate, 76);
+    assert.deepEqual(events.filter(([kind]) => kind === 'prepare'), [['prepare', 1], ['prepare', 2]]);
+  } finally { registry.close(); }
+});
 
 test('dual-C5 keeps both reservations through a failed scan and stops further polling', async () => {
   const { registry, clients, negotiate } = await readyBand();
@@ -636,6 +717,33 @@ test('dual-C5 coordinator compensates both devices after one confirmation fails'
     assert.equal(events.filter(([kind]) => kind === 'cancel').length, 2);
   } finally { registry.close(); }
 });
+
+for (const recovered of [true, false]) {
+  test('dual-C5 confirmation timeout with ' + (recovered ? 'verified' : 'unverified') + ' rollback', async (t) => {
+    const { registry, clients, events, negotiate } = await readyBand();
+    let clock = 0;
+    t.mock.method(Date, 'now', () => clock);
+    t.mock.method(registry, 'sleep', async (ms: number) => { clock += ms; });
+    try {
+      const second = clients[1], rpc = second.rpc.bind(second);
+      second.rpc = async (op: number, data: Buffer) => {
+        const result = await rpc(op, data);
+        if (op === OP.BAND_COMMIT) second.wifi.ip = '0.0.0.0';
+        if (op === OP.BAND_CANCEL && recovered) second.wifi.ip = '192.168.4.2';
+        return result;
+      };
+      await assert.rejects(negotiate(), recovered ? { status: 504, code: 'band_confirm_timeout' }
+        : { status: 502, code: 'band_rollback_unconfirmed' });
+      assert.ok(clock >= (recovered ? 12000 : 22000));
+      assert.deepEqual(events.filter(([kind]) => kind === 'confirm' || kind === 'finalize'), [['confirm', 1]]);
+      const cancellations = events.filter(([kind]) => kind === 'cancel').map(([, number]) => number);
+      assert.equal(cancellations.filter((number) => number === 1).length, 1);
+      assert.ok(recovered ? cancellations.length === 2 : cancellations.length > 2);
+      assert.deepEqual(clients.map((client) => client.wifi.channel), [6, 6]);
+      for (const id of ['band-1', 'band-2']) assert.equal(registry.record(id).busy, false);
+    } finally { registry.close(); }
+  });
+}
 
 test('dual-C5 starts both compensations while one reply is pending and verifies expired cancellations', async (t) => {
   const { registry, clients } = bandFixtures({ failConfirm: 2 });

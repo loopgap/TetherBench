@@ -2,6 +2,8 @@
 #include "probe_core.h"
 #include "esp_err.h"
 
+#define TB_WIFI_AP_CHANNEL 6
+
 #ifdef __cplusplus
 extern "C" {
 #endif

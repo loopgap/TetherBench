@@ -179,7 +179,9 @@ opcode 48 WIFI_SCAN 接受空请求。只有 STA 支持此操作，独立 AP 返
 
 opcode 49 BAND_PREPARE：transaction_id u64、candidate_channel u8、current_channel u8、reserved u16=0，再接四条 link，共 60 字节。link 顺序为当前本端、当前对端、候选本端、候选对端；每条 rssi i16、loss_permille u16、rtt_ms u16、samples u16、age_ms u32。至少 5 样本、年龄不超过 30 秒；RSSI -110..-1 dBm、丢包 0..1000 千分比。当前链路 RTT 为 0..5000 ms；候选信道来自相邻扫描结果，rtt_ms=0xffff 表示无主动 RTT 样本，评分只使用 RSSI 和扫描未命中率，不得用该值标记当前链路。当前信道字段必须非零且与设备射频读数一致，否则返回 TB_INVALID。网络未就绪，或 STA 的实际关联信道不符、未协商 HE20 时，设备返回 TB_STATE，不进入准备阶段。
 
-采用两端最差分数：RSSI 在 -90..-40 dBm 映射到 0..100，减去 loss_permille/10 和 rtt_ms/5，整数截断。候选至少改善 10 分；成功后驻留 30 秒。允许信道 1..11、36、40、44、48，仍受地区规则和驱动约束。
+扫描按 BSSID 和信道合并观测。五轮中同一接入点在同一信道的认证方式只要发生过变化，STA 就从本次 WIFI_SCAN 结果中排除该记录。同信道其他接入点仍独立统计。返回的 count 只包含实际输出的记录。
+
+选频采用两端较低的分数。RSSI 在 -90..-40 dBm 映射到 0..100，减去 loss_permille/10 和 rtt_ms/5，整数截断。候选至少改善 10 分，成功后驻留 30 秒。允许信道 1..11、36、40、44、48，仍受地区规则和驱动约束。
 
 opcode 50 BAND_COMMIT 携带 transaction_id u64 和 delay_ms u32（500..3000）。PREPARE 5 秒过期。COMMIT 到期切换，15 秒内无 CONFIRM 则启动回退。opcode 51 BAND_CONFIRM 携带 transaction_id u64。设备要求网络已就绪、射频信道与候选信道匹配、RSSI 至少 -80 dBm，且 STA 与所关联的 AP 在候选信道上协商到 HE20。SoftAP 模式要求至少一个已关联的 11ax 客户端且所有关联客户端均支持 11ax。成功后进入 CONFIRMED，等待 FINALIZE，超时则启动回退。
 

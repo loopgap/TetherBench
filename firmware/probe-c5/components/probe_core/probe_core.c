@@ -382,6 +382,8 @@ bool tb_scan_merge(struct tb_scan_ap *records, size_t *count, size_t capacity, c
         return true;
     }
     struct tb_scan_ap *record = &records[index];
+    if (record->authmode != sample->authmode)
+        record->authmode_changed = true;
     if (record->sightings >= 5)
         return true;
     record->rssi[record->sightings++] = sample->rssi[0];

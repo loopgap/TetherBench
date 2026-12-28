@@ -20,7 +20,7 @@ static bool saw_lost_ip_registration;
 static esp_err_t connect_result, config_result, channel_result, station_list_result;
 static wifi_sta_list_t ap_stations;
 static wifi_config_t sta_config;
-static uint8_t radio_channel, sta_ap_channel;
+static uint8_t radio_channel, sta_ap_channel, configured_ap_channel;
 
 esp_err_t esp_netif_init(void)
 {
@@ -86,6 +86,8 @@ esp_err_t esp_wifi_set_config(wifi_interface_t interface, wifi_config_t *config)
         sta_config_calls++;
     if (config_result == ESP_OK && interface == WIFI_IF_STA)
         sta_config = *config;
+    if (config_result == ESP_OK && interface == WIFI_IF_AP)
+        configured_ap_channel = config->ap.channel;
     return config_result;
 }
 esp_err_t esp_wifi_start(void)
@@ -147,6 +149,7 @@ esp_err_t esp_wifi_get_config(wifi_interface_t interface, wifi_config_t *config)
 
 static bool ap_list_allocated;
 static bool notify_during_stop;
+static const uint8_t *scan_authmodes;
 static unsigned scan_starts, scan_stops, record_reads, list_clears;
 static esp_err_t start_result, stop_result, records_result, clear_result;
 static esp_err_t phymode_result;
@@ -171,6 +174,7 @@ static void reset_test_state(void)
     memset(scan_records, 0, sizeof scan_records);
     ap_list_allocated = false;
     notify_during_stop = false;
+    scan_authmodes = NULL;
     scan_starts = scan_stops = record_reads = list_clears = 0;
     disconnect_calls = connect_calls = sta_ap_info_calls = sta_config_calls = 0;
     connect_result = ESP_OK;
@@ -220,13 +224,19 @@ esp_err_t esp_wifi_scan_get_ap_records(uint16_t *number, wifi_ap_record_t *recor
     if (records_result != ESP_OK)
         return records_result;
     assert(ap_list_allocated);
-    assert(*number > 0);
-    *number = 1;
+    assert(*number >= (scan_authmodes ? 2 : 1));
+    *number = scan_authmodes ? 2 : 1;
     memset(records, 0, sizeof *records);
     records[0].bssid[5] = 1;
     records[0].primary = 6;
     records[0].phy_11ax = true;
     records[0].rssi = -42;
+    if (scan_authmodes) {
+        records[0].authmode = scan_authmodes[scan_round];
+        records[1] = records[0];
+        records[1].bssid[5] = 2;
+        records[1].authmode = 3;
+    }
     ap_list_allocated = false;
     return ESP_OK;
 }
@@ -400,6 +410,25 @@ static void test_five_successful_rounds_do_not_clear_twice(void)
     assert(size == 20);
     assert(output[0] == 1);
     assert(list_clears == 0);
+}
+
+static void test_scan_omits_only_candidates_with_changing_authmode(void)
+{
+    static const uint8_t modes[][5] = {{3, 5, 5, 5, 5}, {5, 5, 5, 5, 3}, {3, 3, 5, 3, 3}};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        reset_test_state();
+        scan_authmodes = modes[i];
+        uint8_t output[512];
+        size_t size = 0;
+        assert(tb_wifi_scan(output, &size, 100) == TB_BUSY);
+        for (uint64_t round = 0; round < 5; round++)
+            finish_scan(0, 101 + round);
+        assert(tb_wifi_scan(output, &size, 110) == TB_OK);
+        assert(size == 20 && tb_u32(output) == 1);
+        const uint8_t *ap = output + 4;
+        assert(ap[5] == 2 && ap[6] == 6 && (int8_t)ap[7] == -42 && ap[8] == 1 && ap[9] == 3 && ap[10] == 5);
+        assert(ap[11] == 0 && tb_u32(ap + 12) == 9);
+    }
 }
 
 static void test_non_he20_link_is_rejected_before_dhcp(void)
@@ -860,6 +889,10 @@ static void test_sta_inflight_switch_does_not_increase_retry_backoff(void)
 
 int main(void)
 {
+    reset_test_state();
+    tb_test_wifi_ap = 1;
+    assert(tb_wifi_init() == ESP_OK && configured_ap_channel == TB_WIFI_AP_CHANNEL);
+    tb_test_wifi_ap = 0;
     test_ap_scan_is_unsupported();
     test_ap_confirm_requires_all_clients_ax_and_adequate_rssi();
     test_get_records_failure_clears_list();
@@ -870,6 +903,7 @@ int main(void)
     test_timeout_stop_failure_waits_to_clear_list();
     test_start_failure_does_not_clear_unallocated_list();
     test_five_successful_rounds_do_not_clear_twice();
+    test_scan_omits_only_candidates_with_changing_authmode();
     test_non_he20_link_is_rejected_before_dhcp();
     test_associated_sta_without_dhcp_retries_after_deadline();
     test_immediate_connect_error_uses_backoff();

@@ -642,7 +642,7 @@ export class C5Registry {
     return reject(504, 'wifi_scan_timeout', 'Five-sample Wi-Fi scan did not finish within 30 seconds.');
   }
   async measureCurrentLink(record: C5DeviceRecord, signal?: AbortSignal): Promise<C5LinkEstimate> {
-    const channel = record.info?.wifi.channel, measured = this.now();
+    const original = record.info?.wifi, measured = this.now();
     const values = []; let lost = 0, renewAt = Date.now() + 10000;
     for (let index = 0; index < 5; index++) {
       signal?.throwIfAborted();
@@ -652,7 +652,8 @@ export class C5Registry {
       try {
         const info = await this.probe(record, () => this.readInfo(record));
         const elapsed = Math.round(performance.now() - started);
-        if (info.wifi?.ap || info.wifi?.he20 !== true || info.wifi.channel !== channel || info.wifi.ip === '0.0.0.0'
+        if (info.wifi?.ap || info.wifi?.he20 !== true || info.wifi.channel !== original?.channel
+          || info.wifi.ip === '0.0.0.0' || info.wifi.ip !== original.ip
           || info.bandStage !== 0 || !Number.isInteger(info.wifi.rssi) || info.wifi.rssi < -110 || info.wifi.rssi > -1 || elapsed > 5000) {
           reject(409, 'wifi6_measurement_invalid', 'Current-link samples must come from a live Wi-Fi 6 HE20 station.');
         }

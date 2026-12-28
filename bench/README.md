@@ -1,5 +1,7 @@
 # 基准测试
 
+无 P4 的 C5 直连测试使用 [c5-wifi.ts](c5-wifi.ts)。`--config-only` 离线核对配置，省略时长则只做在线预检。`--matrix --seconds 30` 按指定顺序测各站基线和并发，四站时追加原三站复测。原始结果存入 `bench/results/`。接法、命令和指标见[多设备验收](../docs/development/multi-device.md#去掉-p4-后的多站测试)。
+
 ADR 0001（Gateway 运行时选型）要求的等价实验工具。零第三方依赖，仅 Node 内置模块。
 
 ## 文件

@@ -47,6 +47,8 @@ python -B firmware/probe-c5/tools/test_core.py
 & '<你的 IDF Python>/Scripts/python.exe' firmware/probe-c5/tools/hil_two_c5.py --ap-port <AP端口> --sta-port <STA端口> --seconds 60
 ```
 
+使用三块板时，按[一台 SoftAP 和两台 STA 的实测流程](../../docs/development/multi-device.md#三块-c5-独立测量一对二无线链路)重复指定 `--sta-port`。加上 `--require-tcp` 可要求两站都完成单站和并发 ICMP、TCP 对照。
+
 单板直连验收需要电脑能访问设备，并备好该设备的 `device.json` 和同目录的 `server.crt`。先运行只读预检，依次验证 INFO、CONFIG 和 OTA_STATUS。
 
 ```powershell

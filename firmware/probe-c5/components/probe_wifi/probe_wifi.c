@@ -224,7 +224,7 @@ esp_err_t tb_wifi_init(void)
         memcpy(config.ap.ssid, TB_WIFI_SSID, sizeof TB_WIFI_SSID - 1);
         memcpy(config.ap.password, TB_WIFI_PASSWORD, sizeof TB_WIFI_PASSWORD - 1);
         config.ap.ssid_len = sizeof TB_WIFI_SSID - 1;
-        config.ap.channel = 6;
+        config.ap.channel = TB_WIFI_AP_CHANNEL;
         config.ap.max_connection = 4;
         config.ap.authmode = WIFI_AUTH_WPA2_WPA3_PSK;
         config.ap.pmf_cfg.required = true;
@@ -525,8 +525,9 @@ enum tb_status tb_wifi_scan(uint8_t *out, size_t *size, uint64_t now)
     }
     portEXIT_CRITICAL(&state_lock);
     *size = 4;
-    tb_put32(out, scan_count);
     for (unsigned i = 0; i < scan_count; i++) {
+        if (scan_records[i].authmode_changed)
+            continue;
         uint8_t *p = out + *size;
         memcpy(p, scan_records[i].bssid, 6);
         p[6] = scan_records[i].channel;
@@ -538,6 +539,7 @@ enum tb_status tb_wifi_scan(uint8_t *out, size_t *size, uint64_t now)
         tb_put32(p + 12, (uint32_t)(now >= scan_records[i].first_seen ? now - scan_records[i].first_seen : UINT32_MAX));
         *size += 16;
     }
+    tb_put32(out, (*size - 4) / 16);
     portENTER_CRITICAL(&state_lock);
     scanned = false;
     portEXIT_CRITICAL(&state_lock);
