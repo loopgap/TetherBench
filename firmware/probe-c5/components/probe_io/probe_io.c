@@ -2,18 +2,22 @@
 #include "probe_io_dap.h"
 #include "device_config.h"
 #include "driver/gpio.h"
+#ifndef TB_SWD_ONLY
 #include "driver/uart.h"
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
+#endif
 #include "soc/soc_caps.h"
 #include <string.h>
 
 static struct tb_pins pin_config[TB_PROTOCOL_COUNT];
 const struct tb_pins *const tb_io_swd_config = &pin_config[TB_SWD];
+#ifndef TB_SWD_ONLY
 static bool uart_ready, spi_ready;
 static spi_device_handle_t spi_device;
 static i2c_master_bus_handle_t i2c_bus;
+#endif
 
 uint32_t tb_allowed_pins(void)
 {
@@ -48,6 +52,7 @@ void tb_swd_on(void)
 }
 static void release_protocol(unsigned protocol)
 {
+#ifndef TB_SWD_ONLY
     if (protocol == TB_UART && uart_ready) {
         uart_driver_delete(UART_NUM_1);
         uart_ready = false;
@@ -63,6 +68,7 @@ static void release_protocol(unsigned protocol)
         i2c_del_master_bus(i2c_bus);
         i2c_bus = NULL;
     }
+#endif
     struct tb_pins *p = &pin_config[protocol];
     for (unsigned i = 0; i < p->count; i++) {
         gpio_reset_pin(p->pin[i]);
@@ -80,6 +86,10 @@ enum tb_status tb_io_configure(const struct tb_pins *p)
 {
     if (!p)
         return TB_INVALID;
+#ifdef TB_SWD_ONLY
+    if (p->protocol != TB_SWD)
+        return TB_UNSUPPORTED;
+#endif
     uint32_t occupied = 0;
     for (unsigned i = 1; i < TB_PROTOCOL_COUNT; i++) {
         if (i == p->protocol)
@@ -93,8 +103,13 @@ enum tb_status tb_io_configure(const struct tb_pins *p)
     release_protocol(p->protocol);
     if (!p->count)
         return TB_OK;
-    esp_err_t err = ESP_OK;
     pin_config[p->protocol] = *p;
+    if (p->protocol == TB_SWD) {
+        tb_swd_off();
+        return TB_OK;
+    }
+#ifndef TB_SWD_ONLY
+    esp_err_t err = ESP_OK;
     if (p->protocol == TB_UART) {
         uart_config_t cfg = {.baud_rate = (int)p->hz,
                              .data_bits = UART_DATA_8_BITS,
@@ -131,14 +146,15 @@ enum tb_status tb_io_configure(const struct tb_pins *p)
                                        .glitch_ignore_cnt = 7,
                                        .flags.enable_internal_pullup = false};
         err = i2c_new_master_bus(&cfg, &i2c_bus);
-    } else
-        tb_swd_off();
+    }
     if (err != ESP_OK) {
         release_protocol(p->protocol);
         return TB_IO;
     }
+#endif
     return TB_OK;
 }
+#ifndef TB_SWD_ONLY
 enum tb_status tb_io_bus(const uint8_t *input, size_t size, uint8_t *output, size_t *length)
 {
     if (!length)
@@ -203,3 +219,4 @@ enum tb_status tb_io_bus(const uint8_t *input, size_t size, uint8_t *output, siz
     *length = rx;
     return TB_OK;
 }
+#endif

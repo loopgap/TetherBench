@@ -13,7 +13,7 @@ if not compiler:
     raise SystemExit("Install or select a host C compiler with CC; no firmware check was run.")
 with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
     executable = pathlib.Path(folder) / ("core_test.exe" if os.name == "nt" else "core_test")
-    # Only the Wi-Fi harness needs section GC. The same core object works for all six harnesses.
+    # Only the Wi-Fi harness needs section GC. The same core object works for all seven harnesses.
     core_object = pathlib.Path(folder) / "probe_core.o"
     subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                     "-ffunction-sections", "-fdata-sections", "-I", str(CORE / "include"),
@@ -28,6 +28,14 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     "-I", str(io_stubs), "-I", str(io / "include"), "-I", str(CORE / "include"),
                     core_object, str(io / "probe_io.c"),
                     str(ROOT / "tests/probe_io_host_test.c"), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True, timeout=15)
+    com = ROOT / "dap_com/main"
+    subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-I", str(com), "-I", str(io / "include"), "-I", str(CORE / "include"),
+                    "-I", str(ROOT / "components/probe_dap/include"), "-I", str(ROOT / "tests/wifi_stubs/include"),
+                    "-I", str(io_stubs), "-I", str(ROOT / "tests/stubs"),
+                    core_object, str(io / "probe_io.c"), str(com / "rpc.c"),
+                    str(ROOT / "tests/dap_com_test.c"), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
     service = ROOT / "components/probe_service"
     subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
@@ -80,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix="tetherbench-core-") as folder:
                     str(ROOT / "tests/probe_dap_host_test.c"), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True, timeout=15)
 
-for suite in ("test_pyocd_transport.py", "test_hil_swd.py"):
+for suite in ("test_pyocd_transport.py", "test_hil_swd.py", "test_dap_com.py"):
     subprocess.run([sys.executable, "-B", ROOT / "tools" / suite], check=True, timeout=15)
 subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
                 "-p", "test_*.py", "-v"], check=True, timeout=90)

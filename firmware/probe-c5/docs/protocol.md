@@ -41,6 +41,20 @@ RPC 通过认证、长度和 Content-Type 检查后设置 `TCP_NODELAY`，减少
 
 最近一次成功修改及回复最多保留 60 秒。完全相同的帧回复缓存；同一 opcode/request_id/lease 内容不同返回 CONFLICT。查询不替换缓存，另一成功修改会替换它；租约过期清空缓存。这不是持久化的全局 exactly-once 保证。同一租约修改必须串行提交，结果不明时不得自动重放 DAP/BUS。OTA WRITE 另有重复块比较规则。
 
+## 临时 RAM COM 传输
+
+`dap_com/` 是独立的 ESP32-C5 RAM 实验工程，不启动 HTTPS、Wi-Fi、OTA 或 BUS，也不改变生产固件的板级配置。上文的 HTTPS bearer、4096 字节负载和修改回复缓存规则不适用于此传输。USB Serial/JTAG 串行收发 `24 字节 TBC5 头 + payload + 32 字节 HMAC-SHA-256`；标签覆盖完整头和负载，负载最多 1024 字节，请求和响应都验证标签。构建目录中的 `com.key` 是独立生成的 32 字节临时密钥，不得复用生产令牌或提交到 Git。
+
+主机先按 USB VID/PID `303a:1001`、USB 序列号和 INFO 的 `c5-<MAC>` 匹配身份，再核对 `transport=usb-serial-jtag`、`protocol=1`、`dapPacket=1024` 和空 CONFIG。INFO 仅含 `id`、`board`、上述传输字段、`leaseActive`、`allowedPins`。支持 INFO、CONFIG、ACQUIRE、RENEW、RELEASE、PINS、DAP 和 REBOOT；其他命令在有效租约下返回 UNSUPPORTED。
+
+ACQUIRE 的 TTL 为 5000..60000 ms，Python 工具使用 10000 ms，在命令边界约每 5 秒续租。取得租约后，下一个携带该租约的请求必须使用 ACQUIRE 的 `request_id + 1`，之后按 u32 连续递增；通过租约和序号检查的请求即使操作返回错误也消耗序号。重复或跳号返回 CONFLICT，没有回复缓存，主机不得重放结果未知的事务。lease=0 的 INFO、CONFIG 查询不消耗该序号。释放、到期和退出 RAM 均清空引脚并复位 DAP；关闭本机串口本身不证明设备已释放。
+
+此实验只允许已确认的 WT9932C5-TINY/F405 双线接法：SWCLK=GPIO9、SWDIO=GPIO8，`allowedPins=0x300`。PINS 只能配置该顺序的两脚或释放 SWD；nRESET 未连接，不支持其他目标接法。`hil_swd.py --com` 还要求显式 `--swd-f405`。连接前仍须核对 3.3 V 电平、共地和目标身份。
+
+设备等首字节最多 300 秒，首字节之后整帧共用 1 秒期限，并在分片等待期间清理到期租约。鉴权失败、非法帧、收帧超时、短写或发送完成失败都会停止帧循环、释放引脚并请求返回 Flash 启动。成功 REBOOT 先返回确认再走同一退出路径。主机收到不完整或无法验证的响应立即停止后续请求；等待原租约到期并重新核对设备。`--return-to-flash` 的确认不证明原程序已启动，仍需单独核对启动身份。
+
+`tests/dap_ram/` 在 RAM 中运行同一 CMSIS-DAP 解析器和模拟 SWD 模型，不操作真实目标，不能证明实际调试、烧录速度或电气行为。主机 RPC、COM 传输和设备帧循环回归由现有 `tools/test_core.py` 收集；USB/PSA 的主机替身只验证调用和故障处理，不验证真实 USB 时序或 HMAC 实现。
+
 ## 租约与查询
 
 | opcode | 名称 | 请求负载 | 成功响应 |

@@ -55,6 +55,15 @@ TETHERBENCH_INTEGRATION=1 node --test test/integration.test.mjs
 | Differential | `test/differential.test.mjs` | yes (reference vs itself) | a port is *equivalent* to the reference, field by field |
 | Stability | `test/stability.test.mjs` | yes | concurrent load + hostile input leaves no leaked state |
 | Integration | `test/integration.test.mjs` | no (opt-in) | components work together end to end |
+| C5 host | `firmware/probe-c5/tools/test_core.py` | no; firmware CI job | core, CMSIS-DAP, COM RPC, device frame-loop fault handling, SWD models and Python transports |
+| P4 host | `python -B -m unittest discover -s firmware/bridge-p4/tests -v` | no; firmware CI job | native USB descriptors, RPC, bridge tasks and controller failure handling |
+| pyOCD | `firmware/probe-c5/tools/test_pyocd_installed.py` with `TB_REQUIRE_PYOCD=1` | no; firmware CI job | installed pyOCD integration against a local responder |
+
+For DAP changes, run the focused transport or parser test first, then the C5
+and P4 host entries above plus `npm run check` once the changes converge. The
+existing firmware CI job already discovers the COM frame-loop regression; do
+not add a second runner. RAM image builds and physical DAP/SWD tests remain
+separate acceptance layers; see the [C5 build and test guide](firmware/probe-c5/README.md).
 
 See [ADR 0010](docs/adr/0010-conformance-and-differential-testing.md) for why
 the contract/conformance/differential trio exists and how to interpret a
@@ -64,6 +73,9 @@ difference that belongs in the contract rather than a defect in the port.
 ## Changes
 
 - Work on a focused branch; use separate Git worktrees for concurrent tasks that touch overlapping files.
+- Give parallel reviewers explicit file ownership and keep merge, flashing and network changes with one coordinator. Compare both merge parents when resolving shared validation code.
+- If using gstack review, review the full base diff and new source, check failure paths and test-gate changes, fix demonstrated defects, then rerun the affected checks. Record helper failures as incomplete automation; an independent review does not turn a failed helper into a passing gate.
+- Refresh the remote base before integration, preserve both histories, and delete only branches whose tips are proven ancestors of the accepted result. Preserve dirty worktrees and branches with unique commits; remote deletion needs its own authorization.
 - `contracts/` is the authority for cross-project behavior. Change the contract first, then update every implementation, the test vectors, and the tests in the same change.
 - A differential divergence is a decision point, not automatically a bug: decide whether it is a defect (fix the implementation) or a conformant difference (refine the contract and, if needed, mark that corpus case `statusOnly`). Record the reasoning in an ADR.
 - Do not check in local SDK configuration, secrets, build artifacts (`target/`, `bin/`, `*.exe`, `bench/results/`, `build/`), or unverified hardware claims.

@@ -41,6 +41,25 @@ AP 向 STA 发起 TLS RPC 时，可在被忽略的 `.local/peer.json` 配置对�
 python -B firmware/probe-c5/tools/test_core.py
 ```
 
+该入口也编译 COM RPC 的 C harness，运行 `tools/test_dap_com.py` 并发现设备端帧循环回归。P4 主机验证沿用 `python -B -m unittest discover -s firmware/bridge-p4/tests -v`；Node、CLI 和公共契约沿用 `npm run check`。这些命令已接入现有 CI，无需另建测试入口。
+
+`dap_com/` 和 `tests/dap_ram/` 是独立的纯 RAM 实验工程，使用激活的 ESP-IDF 6.1.1 构建。前者通过 USB Serial/JTAG 提供临时认证 DAP，后者在 C5 上运行模拟 SWD 自测。二者不填写或绕过生产工程的板级引脚保护。从仓库根目录构建，生成文件放入忽略提交的 `build/`：
+
+```powershell
+$comBuild = Join-Path $PWD 'build/c5-dap-com'
+idf.py -C firmware/probe-c5/dap_com -B $comBuild -D IDF_TARGET=esp32c5 -D "SDKCONFIG=$comBuild/sdkconfig" build
+$ramBuild = Join-Path $PWD 'build/c5-dap-ram'
+idf.py -C firmware/probe-c5/tests/dap_ram -B $ramBuild -D IDF_TARGET=esp32c5 -D "SDKCONFIG=$ramBuild/sdkconfig" build
+```
+
+RAM 加载和设备重启需在核对板卡身份及独占状态后单独执行。COM 镜像运行后，使用该构建目录生成的独立 `com.key` 检查身份、租约和无目标 I/O 的 DAP_Info：
+
+```powershell
+python -B firmware/probe-c5/tools/dap_com.py --identity <c5-USB序列号> --com <C5端口> --key <构建目录>/com.key
+```
+
+真实 F405 只读检查使用 `hil_swd.py --identity <c5-USB序列号> --com <C5端口> --key <构建目录>/com.key --swd-f405`，仅适用于已确认的 GPIO9=SWCLK、GPIO8=SWDIO、共地且 NRST 断开的接线。工具不烧录目标 Flash；`--hex` 只比较已有内容。此 COM 传输的序号、鉴权、退出和恢复规则见[临时 RAM COM 协议](docs/protocol.md#临时-ram-com-传输)。构建成功与模拟 SWD 自测不能代替真实目标验收。
+
 双 C5 无线验收时先按角色核对当前串口，使用 `hil_two_c5.py` 被动采集。它和离线验证器 `verify_two_c5_link.py` 均输出两份日志的路径和字节数。通过时返回 `passed` 并退出 0。缺少关联或就绪证据（包括空日志）返回 `inconclusive`，身份冲突或就绪后断连返回 `failed`，两者均退出 1。
 
 ```powershell

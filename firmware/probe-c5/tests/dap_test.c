@@ -288,8 +288,20 @@ static void swd_target_model(void)
     assert(response[0] == 0x05 && response[1] == 0 && response[2] == DAP_TRANSFER_FAULT);
 }
 
+#ifdef ESP_PLATFORM
+#include "ram_return.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+void app_main(void)
+#else
 int main(void)
+#endif
 {
+#ifdef ESP_PLATFORM
+    /* Give the serial monitor time to reopen after the ROM RAM loader exits. */
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    puts("C5 DAP RAM self-test starting with simulated SWD");
+#endif
     DAP_Setup();
     tb_dap_model_reset();
     interrupted_posted_read();
@@ -353,4 +365,10 @@ int main(void)
         }
     }
     printf("DAP: pinned Arm parser, bounded responses and %u accepted fuzz inputs passed\n", accepted);
+#ifdef ESP_PLATFORM
+    puts("C5 DAP RAM self-test passed with simulated SWD");
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    tb_ram_return_to_flash();
+#endif
 }

@@ -1,6 +1,6 @@
 """Read STM32F405 identity and optionally compare existing Flash over CMSIS-DAP.
 
-TCP uses a preconfigured STA session.
+TCP uses a preconfigured STA session. Direct COM maps the confirmed SWD pair.
 Target writes are limited to DP/AP access registers.
 """
 import argparse
@@ -12,6 +12,8 @@ import struct
 import sys
 import time
 
+from client import RpcError
+from dap_com import ComInterface
 from pyocd_probe import TcpInterface
 
 
@@ -371,8 +373,8 @@ def compare_flash(reader, segments, flash_kib):
 
 
 def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInterface, duration_seconds=0,
-           full_dap=False, *, native_usb=None, power_clock=None):
-    """Own the TCP session. The caller manages an existing 512-byte native USB interface."""
+           full_dap=False, *, native_usb=None, com=None, key=None, swd_f405=False, power_clock=None):
+    """Own TCP and COM sessions. The caller manages an existing 512-byte native USB interface."""
     evidence = {"result": "failed", "identity": identity, "clockHzConfigured": hz, "targetIo": False,
                 "applicationWrites": False, "haltRequested": False, "resetRequested": False,
                 "stage": "input validation", "trace": [], "disconnect": "not connected"}
@@ -392,7 +394,20 @@ def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInter
             segments = parse_ihex(path.read_text(encoding="ascii"))
         if type(full_dap) is not bool:
             raise ValueError("Full DAP mode must be explicitly enabled with a boolean")
-        if native_usb is None:
+        if com is not None:
+            if not com or port is not None or native_usb is not None or not key or swd_f405 is not True:
+                raise ValueError("Select --com alone and provide --key and explicit --swd-f405 confirmation")
+            interface = ComInterface(identity, com, key)
+            evidence["com"] = com
+            evidence["stage"] = "COM preflight and lease"
+            evidence["before"] = interface.open()
+            evidence["stage"] = "COM SWD configuration"
+            interface.configure_swd(hz)
+            evidence["pins"] = [9, 8]
+            reader = SwdReader(interface, evidence)
+        elif key is not None or swd_f405 is not False:
+            raise ValueError("--key and --swd-f405 require --com")
+        elif native_usb is None:
             interface = interface_factory(identity, port)
             reader = SwdReader(interface, evidence)
             evidence["stage"] = "TCP open"
@@ -422,7 +437,7 @@ def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInter
         if full_dap:
             reader.verify_full_dap()
         evidence["result"] = "passed"
-    except (OSError, ValueError, SwdError) as error:
+    except (OSError, ValueError, RpcError, SwdError) as error:
         evidence["error"] = str(error)
         evidence["failedStage"] = evidence["stage"]
     finally:
@@ -431,14 +446,22 @@ def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInter
                 try:
                     reader.status(b"\x03", "DAP disconnect")
                     evidence["disconnect"] = "acknowledged"
-                except (OSError, ValueError, SwdError) as error:
+                except (OSError, ValueError, RpcError, SwdError) as error:
                     evidence["result"], evidence["disconnect"] = "failed", "unconfirmed"
                     evidence["disconnectError"] = str(error)
             else:
                 evidence["disconnect"] = "not sent after unknown outcome"
         if interface:
-            interface.close()
-        evidence["outcomeKnown"] = reader.safe if reader else True
+            try:
+                if com is not None and reader and reader.safe:
+                    evidence["after"] = interface.release()
+                    evidence["configCleared"] = True
+            except (OSError, ValueError, RpcError) as error:
+                reader.safe = False
+                evidence["result"], evidence["releaseError"] = "failed", str(error)
+            finally:
+                interface.close()
+        evidence["outcomeKnown"] = reader.safe if reader else interface is None
         if "fullDap" in evidence:
             evidence["fullDap"]["result"] = evidence["result"]
             evidence["fullDap"]["opcodesSent"] = sorted({entry["request"][:2] for entry in evidence["trace"]})
@@ -447,8 +470,13 @@ def verify(identity, port, hz=1000000, hex_path=None, interface_factory=TcpInter
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--identity", required=True, help="Gateway STA profile ID")
-    parser.add_argument("--port", type=int, required=True, help="Existing loopback DAP adapter port")
+    parser.add_argument("--identity", required=True, help="Gateway STA profile ID or c5-<USB serial> for COM")
+    endpoint = parser.add_mutually_exclusive_group(required=True)
+    endpoint.add_argument("--port", type=int, help="Existing loopback DAP adapter port")
+    endpoint.add_argument("--com", help="Direct C5 USB Serial/JTAG port")
+    parser.add_argument("--key", help="32-byte direct COM session key")
+    parser.add_argument("--swd-f405", action="store_true",
+                        help="Explicitly confirm the verified F405 mapping [SWCLK,SWDIO]=[9,8]")
     parser.add_argument("--hz", type=int, default=1000000)
     parser.add_argument("--hex", dest="hex_path", help="Compare existing Flash; never program it")
     parser.add_argument("--duration-seconds", type=int, default=0,
